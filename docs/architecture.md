@@ -2123,18 +2123,24 @@ the optional `HwConstraints` pins -> write the config + reports.
 `compile` flow: load model+config -> `Bundle::compile` (lower -> plan ->
 schedule -> stage the off-chip image; `.gguf`: `Bundle::compile_gguf`
 additionally stages the requantized tensor weights) -> one
-`.sdac-bin` artifact. The lower goes through `lowering::lower_dispatch` (doc
-§5.4): a graph with `max_seq_len` (from the `.toml` or `--max-seq-len`)
+`.sdac-bin` artifact. `compile` and `verify` both report the uop ROM usage
+(`scheduler::uop_rom_report`: the total uop count + the per-subroutine
+breakdown, e.g. `617 uops (boot 3, prefill 309, decode 305)`) — the uop
+ROM is provisioned to the schedule's uop count, so this is the number the
+loop lowerings keep **O(layers)** (doc §5.1/§5.2). The lower goes through
+`lowering::lower_dispatch` (doc §5.4): a graph with `max_seq_len` (from the
+`.toml` or `--max-seq-len`)
 lowers to the cached prefill + decode program, else single-pass. `--seq-len`
 is the `.gguf` prefill-length knob (default 128, stamps the graph's `m`); for
 a `.toml` model the prefill length is the model's own `m` and a conflicting
 `--seq-len` is an error.
 `verify` flow: load bundle -> `golden::run` (the image-backed golden over
 the bundle's staged image, doc §5.3) -> `Harness::run_to_halt` ->
-compare the output tensor bit-for-bit -> report (cycles, DSE prediction,
-utilization, DMA/SRAM/MAC counters). Mismatch = hard error with the first
-diverging offset. `serve`/`verify` pick their cycle-sim backend from
-`--backend`, falling back to `SDAC_SIM_BACKEND` (`auto` default).
+compare the output tensor bit-for-bit -> report (the uop ROM usage,
+cycles, DSE prediction, utilization, DMA/SRAM/MAC counters). Mismatch =
+hard error with the first diverging offset. `serve`/`verify` pick their
+cycle-sim backend from `--backend`, falling back to `SDAC_SIM_BACKEND`
+(`auto` default).
 
 GGUF weight staging: a bundle's `weights` section is the authoritative
 weight source for a run, and for a `.gguf` model `compile` stages the

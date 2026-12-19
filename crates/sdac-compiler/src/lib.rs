@@ -34,7 +34,7 @@ pub use golden::{
 pub use lowering::{lower, lower_cached, lower_dispatch};
 pub use plan::{Region, RegionLayout, TensorPlan, build_plan};
 pub use program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Subroutine, Tensor, VecOp};
-pub use scheduler::{Schedule, est_cycles, schedule};
+pub use scheduler::{Schedule, est_cycles, schedule, uop_rom_report};
 
 /// The compiler entry points (doc §5): graph -> Program -> Schedule.
 pub struct Compiler;

@@ -30,7 +30,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use sdac_arch::{Harness, SimStats};
 use sdac_compiler::bundle::Bundle;
-use sdac_compiler::{est_cycles, golden_run};
+use sdac_compiler::{est_cycles, golden_run, uop_rom_report};
 use sdac_dse::explore;
 use sdac_hdl::sim::SimBackend;
 use sdac_ir::model::{ModelFile, ModelGraph};
@@ -525,11 +525,11 @@ fn cmd_compile(
         None => String::new(),
     };
     println!(
-        "compile `{}`{}{}: {} uops, {}-byte off-chip image, output {}x{} -> {}",
+        "compile `{}`{}{}: {}, {}-byte off-chip image, output {}x{} -> {}",
         graph.name,
         source_note(gguf.is_some(), seq_len_eff),
         cached_note,
-        bundle.uops.len(),
+        uop_rom_report(bundle.uops.len(), &bundle.subroutines),
         bundle.ext_image.len(),
         out_t.rows,
         out_t.cols,
@@ -780,6 +780,10 @@ fn cmd_verify(bundle_path: &Path, backend_flag: Option<&str>, cap: u64) -> Resul
         "verify `{}`: BIT-EXACT vs golden ({} elements)",
         bundle.graph.name,
         golden.len()
+    );
+    println!(
+        "  uop ROM: {}",
+        uop_rom_report(bundle.uops.len(), &bundle.subroutines)
     );
     let dse_label = if bundle.cfg.dse.total_cycles > 0 {
         format!("DSE prediction {}, ", bundle.cfg.dse.total_cycles)

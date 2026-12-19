@@ -4358,6 +4358,21 @@ pub fn est_cycles(uops: &[MicroOp], cfg: &HwConfig) -> u64 {
     est_range(uops, cfg)
 }
 
+/// The uop ROM usage report (plan Decision 8): the total uop count plus a
+/// per-subroutine breakdown (`name len`, in uop order). The uop ROM is
+/// provisioned to the schedule's uop count (`build_npu(ctx, cfg,
+/// uop_count)`), so this is the number that must stay **O(layers)**: every
+/// repetition factor (heads, KV groups, query/KV tiles, GDN steps) lives in
+/// a loop `count`, never in the uop stream. A hard capacity gate lands when
+/// a target ROM budget parameter exists.
+pub fn uop_rom_report(uops: usize, subroutines: &[ScheduledSubroutine]) -> String {
+    let parts: Vec<String> = subroutines
+        .iter()
+        .map(|s| format!("{} {}", s.name, s.len))
+        .collect();
+    format!("{} uops ({})", uops, parts.join(", "))
+}
+
 /// Like [`est_cycles`], but stops at the first `LOOP_END` of the current
 /// nesting level (it belongs to the enclosing `LOOP_BEGIN`, which accounts
 /// for it).
@@ -5434,6 +5449,36 @@ mod tests {
         let mixed = vec![(0, 16), (0, 8)];
         let err = frame_delta(&mixed, 0).expect_err("must bail").to_string();
         assert!(err.contains("do not step by one uniform"), "{err}");
+    }
+
+    /// [`uop_rom_report`]: the total uop count + the per-subroutine
+    /// breakdown (the uop ROM usage report, plan Decision 8).
+    #[test]
+    fn uop_rom_report_format() {
+        let subs = vec![
+            ScheduledSubroutine {
+                name: "boot".into(),
+                start_pc: 0,
+                len: 3,
+                est_cycles: 0,
+            },
+            ScheduledSubroutine {
+                name: "main".into(),
+                start_pc: 3,
+                len: 39,
+                est_cycles: 0,
+            },
+        ];
+        assert_eq!(uop_rom_report(42, &subs), "42 uops (boot 3, main 39)");
+        // A single subroutine (no comma) and an empty program (no parts).
+        let one = vec![ScheduledSubroutine {
+            name: "main".into(),
+            start_pc: 0,
+            len: 7,
+            est_cycles: 0,
+        }];
+        assert_eq!(uop_rom_report(7, &one), "7 uops (main 7)");
+        assert_eq!(uop_rom_report(0, &[]), "0 uops ()");
     }
 
     /// Phase 3b: the RoPE head loop (column stream). A depth-1 loop over

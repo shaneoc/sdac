@@ -166,6 +166,13 @@ fn design_compile_verify_serve_tiny_model() {
         String::from_utf8_lossy(&c.stdout)
     );
     assert!(bin.exists(), "the bundle was written");
+    // The uop ROM usage report (plan Decision 8): the total + the
+    // per-subroutine breakdown, on both compile and verify.
+    let cstdout = String::from_utf8_lossy(&c.stdout);
+    assert!(
+        cstdout.contains("uops (boot "),
+        "the compile uop ROM report: {cstdout}"
+    );
 
     // verify: the harness run is bit-exact against the golden.
     let v = sdac()
@@ -181,6 +188,10 @@ fn design_compile_verify_serve_tiny_model() {
     assert!(
         vstdout.contains("BIT-EXACT"),
         "bit-exact vs golden: {vstdout}"
+    );
+    assert!(
+        vstdout.contains("uop ROM:"),
+        "the verify uop ROM report: {vstdout}"
     );
     assert!(
         vstdout.contains("DSE prediction"),
