@@ -83,6 +83,17 @@ impl Tensor {
 ///
 /// `b` is always a *weight* tensor: the golden and the offchip plan draw
 /// its values from `XorShift64::new(weight_seed(seed, op_index))`.
+///
+/// `zero_acc` is the C accumulation contract (doc §5.1/§5.2): `true`
+/// (every non-loop matmul and every v1 loop-body matmul) — a loop-body
+/// matmul's C is fresh every iteration (the golden's `c_reset` zeroes it
+/// at the iteration start; the scheduler emits a zero-accumulate
+/// compute). `false` — a **resident cross-iteration accumulator** (the
+/// in-loop pass B `Y`, the flash `O_acc`): the golden's `c_reset`
+/// excludes it (it carries across iterations) and the scheduler keeps
+/// its C tenant resident. Loop-body-only: a top-level `false` bails
+/// (outside a frame there are no iterations — the non-loop accumulation
+/// is driven by the C tenant's residency instead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatMul {
     pub a: u32,
@@ -96,6 +107,8 @@ pub struct MatMul {
     pub b_off: u32,
     pub c_off: u32,
     pub weight: Precision,
+    /// The C accumulation contract (the struct doc above).
+    pub zero_acc: bool,
 }
 
 /// One vector-post op (doc §4.3/§5.1). `in1`/`in2` are sub-viewed by

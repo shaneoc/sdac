@@ -1448,6 +1448,14 @@ impl<'a> Ctx<'a> {
 
     fn matmul(&mut self, i: usize, mm: &MatMul) -> Result<()> {
         let p = self.program;
+        // `zero_acc` is a loop-body contract (doc §5.1): outside a frame
+        // there are no iterations — the non-loop accumulation is driven by
+        // the C tenant's residency, and a `false` here is a lowering bug.
+        ensure!(
+            mm.zero_acc,
+            "op {i}: zero_acc = false is only meaningful inside a loop body \
+             (a resident accumulator)"
+        );
         let a_t = p.tensor(mm.a)?;
         let b_t = p.tensor(mm.b)?;
         ensure!(
@@ -1807,6 +1815,19 @@ impl<'a> Ctx<'a> {
         for (j, b) in body.iter().enumerate() {
             match b {
                 PrimOp::MatMul(mm) => {
+                    // A resident accumulator (`zero_acc == false`): the
+                    // resident-C emission (tenant persists across
+                    // iterations, not evicted) lands with the GDN head
+                    // loop (Phase 5) — until then the v1 body zero-
+                    // accumulates every C, and a `false` would silently
+                    // miscompile against the golden's carrying contract.
+                    ensure!(
+                        mm.zero_acc,
+                        "op {i}.{j}: the body matmul with zero_acc = false \
+                         (resident accumulator) is not schedulable yet — the \
+                         resident-C emission lands with the GDN head loop \
+                         (Phase 5)"
+                    );
                     mm_c.push(mm.c);
                     let t = matmul_tiles(mm.m, mm.n, mm.k, self.cfg)?;
                     ensure!(
@@ -4703,6 +4724,7 @@ mod tests {
                 b_off: 0,
                 c_off: 0,
                 weight: Precision::Int8,
+                zero_acc: true,
             })
         };
         let v = |kind: VecKind, in1: u32, out: u32| {
@@ -4834,6 +4856,7 @@ mod tests {
                 b_off: 0,
                 c_off: 0,
                 weight: Precision::Int8,
+                zero_acc: true,
             })
         };
         let mut ops = vec![
@@ -5196,6 +5219,7 @@ mod tests {
                     b_off: 0,
                     c_off: 0,
                     weight: Precision::Int8,
+                    zero_acc: true,
                 }),
                 PrimOp::Vec(VecOp {
                     kind: VecKind::ScaleShift,
@@ -5231,6 +5255,65 @@ mod tests {
             .expect_err("must bail")
             .to_string();
         assert!(err.contains("weight_off_step"), "{err}");
+    }
+
+    /// A body matmul with `zero_acc == false` (a resident accumulator, plan
+    /// Phase 5a) bails: the resident-C emission lands with the GDN head
+    /// loop (Phase 5) — until then the v1 body zero-accumulates every C,
+    /// and a `false` would silently miscompile against the golden's
+    /// carrying contract.
+    #[test]
+    fn scheduler_rejects_zero_acc_false_body_matmul() {
+        let mut p = dot_loop_program(0);
+        match &mut p.ops_mut()[0] {
+            PrimOp::Loop { body, .. } => match &mut body[0] {
+                PrimOp::MatMul(mm) => mm.zero_acc = false,
+                _ => panic!("the body's first op is the matmul"),
+            },
+            _ => panic!("the program's first op is the loop"),
+        }
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let err = schedule(&p, &plan, &e2e_cfg())
+            .expect_err("must bail")
+            .to_string();
+        assert!(err.contains("zero_acc = false"), "{err}");
+    }
+
+    /// A top-level matmul with `zero_acc == false` bails: the contract is
+    /// loop-body-only (outside a frame there are no iterations — the
+    /// non-loop accumulation is driven by the C tenant's residency).
+    #[test]
+    fn scheduler_rejects_zero_acc_false_top_level_matmul() {
+        let tensors = vec![
+            Tensor::new(0, "x", 8, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 8, 8, 8, Domain::W),
+            Tensor::new(2, "c", 8, 8, 32, Domain::C),
+        ];
+        let p = Program::single(
+            "top-acc",
+            7,
+            tensors,
+            vec![PrimOp::MatMul(MatMul {
+                a: 0,
+                b: 1,
+                c: 2,
+                m: 8,
+                n: 8,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+                zero_acc: false,
+            })],
+            0,
+            2,
+        );
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let err = schedule(&p, &plan, &e2e_cfg())
+            .expect_err("must bail")
+            .to_string();
+        assert!(err.contains("zero_acc = false"), "{err}");
     }
 
     /// Phase 3a: nested loop levels frame recursively. An outer level
@@ -5320,6 +5403,7 @@ mod tests {
                     b_off: 0,
                     c_off: 0,
                     weight: Precision::Int8,
+                    zero_acc: true,
                 }),
                 outer,
             ],
@@ -5685,6 +5769,7 @@ mod tests {
                     b_off: 0,
                     c_off: 0,
                     weight: Precision::Int8,
+                    zero_acc: true,
                 }),
                 PrimOp::Vec(VecOp {
                     kind: VecKind::ScaleShift,
@@ -5805,6 +5890,7 @@ mod tests {
                     b_off: 0,
                     c_off: 0,
                     weight: Precision::Int8,
+                    zero_acc: true,
                 }),
                 outer,
             ],
@@ -5883,6 +5969,7 @@ mod tests {
                     b_off: 0,
                     c_off: 0,
                     weight: Precision::Int8,
+                    zero_acc: true,
                 }),
                 outer,
             ],
@@ -5921,6 +6008,7 @@ mod tests {
                 b_off: 0,
                 c_off: 0,
                 weight: Precision::Int8,
+                zero_acc: true,
             }),
             PrimOp::Vec(VecOp {
                 kind: VecKind::ScaleShift,
@@ -6061,6 +6149,7 @@ mod tests {
                 b_off: 0,
                 c_off: 0,
                 weight: Precision::Int8,
+                zero_acc: true,
             }),
             PrimOp::Vec(VecOp {
                 kind: VecKind::Softmax,

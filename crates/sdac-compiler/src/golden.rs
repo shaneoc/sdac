@@ -930,11 +930,13 @@ fn body_view(
 /// (`b_off_extra` = this level's contribution, `Σ_outer iter ·
 /// weight_off_step`).
 ///
-/// The body matmul's C outputs are fresh every iteration (the zero-acc
-/// contract: the scheduler zero-accumulates a body matmul on every
-/// iteration — there is no C zero-init between iterations, doc
-/// §5.1/§5.2); every other tensor (the unproduced state, the streams)
-/// carries across iterations.
+/// The body matmul's C outputs are fresh every iteration unless the matmul
+/// is a resident accumulator (`zero_acc == false` — the in-loop pass B `Y`,
+/// the flash `O_acc`): the scheduler zero-accumulates a fresh-C body matmul
+/// on every iteration and the `c_reset` below zeroes it at the iteration
+/// start (there is no C zero-init between iterations, doc §5.1/§5.2); a
+/// resident accumulator carries across iterations instead. Every other
+/// tensor (the unproduced state, the streams) carries across iterations.
 #[allow(clippy::too_many_arguments)]
 fn run_loop(
     program: &Program,
@@ -954,7 +956,12 @@ fn run_loop(
     let c_reset: Vec<(u32, usize)> = body
         .iter()
         .filter_map(|op| match op {
-            PrimOp::MatMul(mm) => Some((mm.c, (mm.m * mm.n) as usize)),
+            // A resident accumulator (`zero_acc == false`) carries across
+            // iterations — excluded from the per-iteration reset; the
+            // fresh-C reset applies to every other body matmul's C
+            // (doc §5.1). The exclusion is per-level: each `run_loop`
+            // resets only its own body's fresh C's.
+            PrimOp::MatMul(mm) if mm.zero_acc => Some((mm.c, (mm.m * mm.n) as usize)),
             _ => None,
         })
         .collect();
@@ -1027,9 +1034,11 @@ fn run_body_op(
                 )?
             };
             // A body matmul with a non-stream C is fresh every iteration
-            // (the Loop arm resets it at the iteration start); a second
-            // body matmul onto the same C within one iteration
-            // accumulates onto the first's result.
+            // (the Loop arm resets it at the iteration start) unless it is a
+            // resident accumulator (`zero_acc == false` — the reset excludes
+            // it, so `c_old` carries the previous iterations' sum); a second
+            // body matmul onto the same C within one iteration accumulates
+            // onto the first's result.
             let c_old = data[mm.c as usize].clone().unwrap_or_default();
             let mut c = vec![0i32; (mm.m * mm.n) as usize];
             for r in 0..mm.m {
@@ -1597,6 +1606,7 @@ mod tests {
                     b_off: 0,
                     c_off: 0,
                     weight: Precision::Int8,
+                    zero_acc: true,
                 }),
                 ss,
                 extend,
@@ -1634,6 +1644,7 @@ mod tests {
                 b_off: 0,
                 c_off: 0,
                 weight: Precision::Int8,
+                zero_acc: true,
             }),
             PrimOp::Vec(VecOp {
                 kind: VecKind::ScaleShift,
@@ -1907,6 +1918,7 @@ mod tests {
                     b_off: 0,
                     c_off: 0,
                     weight: Precision::Int8,
+                    zero_acc: true,
                 }),
                 PrimOp::Vec(VecOp {
                     kind: VecKind::ScaleShift,
@@ -1948,6 +1960,151 @@ mod tests {
             want[r * 2] = fp::scale_shift(x0 * x0 + x1 * x1, 10, 0, 8);
         }
         assert_eq!(got, want);
+    }
+
+    /// Resident accumulator (`zero_acc == false`, plan Phase 5a): the body
+    /// matmul's C carries across iterations — each iteration adds the row's
+    /// square onto the running sum, and the ScaleShift writes the running
+    /// sum back into the stream row. A per-iteration reset (the zero-acc
+    /// contract) would quantize only the current row's square; the expected
+    /// values pin the carrying sum.
+    #[test]
+    fn golden_zero_acc_false_resident_accumulator() {
+        let tensors = vec![
+            Tensor::new(0, "x", 3, 1, 8, Domain::A8),
+            Tensor::new(1, "acc", 1, 1, 32, Domain::C),
+        ];
+        let body = PrimOp::Loop {
+            count: 3,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 1,
+                col_advance: 0,
+            }],
+            weight_off_step: 0,
+            body: vec![
+                PrimOp::MatMul(MatMul {
+                    a: 0,
+                    b: 0,
+                    c: 1,
+                    m: 1,
+                    n: 1,
+                    k: 1,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: Precision::Int8,
+                    zero_acc: false,
+                }),
+                PrimOp::Vec(VecOp {
+                    kind: VecKind::ScaleShift,
+                    in1: 1,
+                    in2: NO_TENSOR,
+                    out: 0,
+                    m: 1,
+                    n: 1,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
+                    shift: 8,
+                    in1_bits: 32,
+                    in2_bits: 0,
+                    out_bits: 8,
+                    pos: 0,
+                    kv_mask: false,
+                }),
+            ],
+        };
+        let p = Program::single("acc", 7, tensors, vec![body], 0, 0);
+        let got = run_seeded(&p, &cfg()).expect("runs");
+        // Each row becomes SS(Σ_{t <= r} x_t²) — the running sum of the
+        // squares, quantized after every addition (the reads happen before
+        // the write-back of the same row, so the draws are the operands).
+        let x = input_draws(&p, 3, 1);
+        let mut acc = 0i64;
+        let mut want = Vec::new();
+        for v in &x {
+            acc += i64::from(*v) * i64::from(*v);
+            want.push(fp::scale_shift(acc as i32, 8, 0, 8));
+        }
+        assert_eq!(got, want);
+    }
+
+    /// The resident accumulator's exclusion is per-level (plan Phase 5a):
+    /// an outer level's `c_reset` never sees the nested body's matmuls, and
+    /// the inner level's reset excludes `zero_acc == false` — the
+    /// accumulator carries across every outer·inner visit. The expected
+    /// values mirror the visit order explicitly (the outer level has no
+    /// streams, so the stream rows revisit under it and the written-back
+    /// sums feed the later reads).
+    #[test]
+    fn golden_zero_acc_resident_across_nested_levels() {
+        let tensors = vec![
+            Tensor::new(0, "x", 2, 1, 8, Domain::A8),
+            Tensor::new(1, "acc", 1, 1, 32, Domain::C),
+        ];
+        let inner = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 1,
+                col_advance: 0,
+            }],
+            weight_off_step: 0,
+            body: vec![
+                PrimOp::MatMul(MatMul {
+                    a: 0,
+                    b: 0,
+                    c: 1,
+                    m: 1,
+                    n: 1,
+                    k: 1,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: Precision::Int8,
+                    zero_acc: false,
+                }),
+                PrimOp::Vec(VecOp {
+                    kind: VecKind::ScaleShift,
+                    in1: 1,
+                    in2: NO_TENSOR,
+                    out: 0,
+                    m: 1,
+                    n: 1,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
+                    shift: 8,
+                    in1_bits: 32,
+                    in2_bits: 0,
+                    out_bits: 8,
+                    pos: 0,
+                    kv_mask: false,
+                }),
+            ],
+        };
+        let outer = PrimOp::Loop {
+            count: 2,
+            streams: vec![],
+            weight_off_step: 0,
+            body: vec![inner],
+        };
+        let p = Program::single("nested-acc", 7, tensors, vec![outer], 0, 0);
+        let got = run_seeded(&p, &cfg()).expect("runs");
+        // Visit order: outer h, then the stream rows in order (the outer
+        // has no streams: the inherited base is 0, so the rows revisit
+        // under it). The accumulator never resets; each visit adds the
+        // current row's square and writes the running sum back into it.
+        let mut x = input_draws(&p, 2, 1);
+        let mut acc = 0i64;
+        for _h in 0..2 {
+            for v in x.iter_mut() {
+                acc += i64::from(*v) * i64::from(*v);
+                *v = fp::scale_shift(acc as i32, 8, 0, 8);
+            }
+        }
+        assert_eq!(got, x);
     }
 
     /// RoPE head loop (plan Phase 3b): a depth-1 loop over the heads of
@@ -2028,6 +2185,7 @@ mod tests {
             b_off: 0,
             c_off: 0,
             weight: Precision::Int8,
+            zero_acc: true,
         })];
         let p = Program::single("persist", 7, tensors, ops, 0, 3);
         let plan = crate::plan::build_plan(&p, &cfg()).expect("plans");
@@ -2073,6 +2231,7 @@ mod tests {
                 b_off: 0,
                 c_off: 0,
                 weight: Precision::Int8,
+                zero_acc: true,
             }),
             PrimOp::MatMul(MatMul {
                 a: 1,
@@ -2085,6 +2244,7 @@ mod tests {
                 b_off: 0,
                 c_off: 0,
                 weight: Precision::Int8,
+                zero_acc: true,
             }),
         ];
         let p = Program::single("persist2", 7, tensors, ops, 0, 4);
@@ -2186,6 +2346,7 @@ mod tests {
                 b_off: 0,
                 c_off: 0,
                 weight: Precision::Int8,
+                zero_acc: true,
             }),
             PrimOp::Vec(VecOp {
                 kind: VecKind::ScaleShift,
@@ -2221,6 +2382,7 @@ mod tests {
             b_off: 0,
             c_off: 0,
             weight: Precision::Int8,
+            zero_acc: true,
         })];
         let p = Program {
             model: "cw2".into(),
@@ -2295,6 +2457,7 @@ mod tests {
                 b_off: 0,
                 c_off: 0,
                 weight: Precision::Int8,
+                zero_acc: true,
             }),
             PrimOp::Vec(VecOp {
                 kind: VecKind::Softmax,

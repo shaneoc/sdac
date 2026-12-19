@@ -1234,7 +1234,13 @@ pub enum Domain { A8 /*Int8 A-bank bytes*/, C /*8/16/32-bit values in 32-bit
                        C words*/, W /*RNG-drawn weights*/ }
 pub struct Tensor { id, name, rows, cols, bits /*8|16|32*/, domain }
 pub enum PrimOp {
-    MatMul { a, b, c, m, n, k, a_off, b_off, c_off, weight: Precision },
+    // zero_acc: the C accumulation contract — true (every non-loop and
+    // every v1 body matmul): a body matmul's C is fresh every iteration
+    // (zero-accumulated); false: a resident cross-iteration accumulator
+    // (the in-loop pass B Y, the flash O_acc) — the golden's per-iteration
+    // C reset excludes it (loop-body-only; a top-level false bails).
+    MatMul { a, b, c, m, n, k, a_off, b_off, c_off, weight: Precision,
+             zero_acc: bool },
     Vec { kind: VecKind, in1, in2, out, m, n, off1, off2, off_out,
           shift, in1_bits, in2_bits, out_bits, pos },
     Loop { count: u32, streams: Vec<StreamSpec>, weight_off_step: u32,
@@ -1734,8 +1740,12 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    same way). **Body class:** every body op is single-tile and
    in-bank — a body `MatMul` is one m/n/k tile at zero offsets with a
    C-domain `c` that is **narrow** (`n ≤ pe_cols`), non-stream, and unique
-   per body matmul (the body zero-accumulates every matmul; cross-matmul
-   C accumulation is inexpressible between iterations), with an A8 `a`
+   per body matmul (the body zero-accumulates every matmul — zero_acc =
+   true; cross-matmul C accumulation is inexpressible between
+   iterations. A zero_acc = false resident accumulator (the in-loop
+   pass B `Y`, the flash `O_acc`: the golden's per-iteration C reset
+   excludes it, it carries across iterations) bails until the
+   resident-C emission lands with Phase 5), with an A8 `a`
    and a **stream** `b` (a W-domain B would need a static W-load, an A8
    re-pack B an in-frame A-load; a column-stream B bails — the
    k-tiled body matmul lands with Phase 3c); a body `Vec` is

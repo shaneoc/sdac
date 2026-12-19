@@ -813,6 +813,7 @@ fn stream_base() -> (Vec<Tensor>, Vec<PrimOp>) {
                 b_off: 0,
                 c_off: 0,
                 weight: Precision::Int8,
+                zero_acc: true,
             }),
             ss,
             extend,
@@ -879,6 +880,7 @@ fn e2e_sub_bit_exact() -> Result<()> {
         b_off: 0,
         c_off: 0,
         weight: Precision::Int8,
+        zero_acc: true,
     }));
     ops.push(PrimOp::Vec(VecOp {
         kind: VecKind::ScaleShift,

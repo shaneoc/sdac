@@ -216,6 +216,7 @@ fn lower_layer_sequence(
                     b_off: 0,
                     c_off: 0,
                     weight: *weight,
+                    zero_acc: true,
                 }));
                 (c, Some(*k))
             }
@@ -297,6 +298,7 @@ fn lower_layer_sequence(
                     b_off: 0,
                     c_off: 0,
                     weight: *weight,
+                    zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(g32, g8, m, *n, shift)));
                 ops.push(PrimOp::Vec(vec_op(VecOpSpec {
@@ -331,6 +333,7 @@ fn lower_layer_sequence(
                     b_off: 0,
                     c_off: 0,
                     weight: *weight,
+                    zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(u32, u8, m, *n, shift)));
                 // SwiGLU: gate from the src C bank (g16), up from the dst A
@@ -427,6 +430,7 @@ fn lower_layer_sequence(
                     b_off: 0,
                     c_off: 0,
                     weight: *weight,
+                    zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(
                     h32,
@@ -471,6 +475,7 @@ fn lower_layer_sequence(
                     b_off: 0,
                     c_off: 0,
                     weight: *weight,
+                    zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(
                     y32,
@@ -1011,6 +1016,7 @@ fn lower_attention(
                 b_off: h * d_h,
                 c_off: 0,
                 weight,
+                zero_acc: true,
             }));
             ops.push(PrimOp::Vec(scale_shift_op(q32, q8, 1, d_h, qkv_shift)));
             if let Some(rd) = rope_dim {
@@ -1037,6 +1043,7 @@ fn lower_attention(
                     b_off: kv_h * d_h,
                     c_off: 0,
                     weight,
+                    zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(k32, k8, 1, d_h, qkv_shift)));
                 if let Some(rd) = rope_dim {
@@ -1062,6 +1069,7 @@ fn lower_attention(
                     b_off: kv_h * d_h,
                     c_off: 0,
                     weight,
+                    zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(v32, v8, 1, d_h, qkv_shift)));
                 // The new token's V lands at cache row pos_offset.
@@ -1129,6 +1137,7 @@ fn lower_attention(
                 b_off: 0,
                 c_off: 0,
                 weight,
+                zero_acc: true,
             }));
             // Softmax with the KV mask: the unpopulated cache tail
             // (columns >= pos_offset + 1) drops out (FLAG_KV_MASK).
@@ -1162,6 +1171,7 @@ fn lower_attention(
                 b_off: 0,
                 c_off: 0,
                 weight,
+                zero_acc: true,
             }));
             ops.push(PrimOp::Vec(scale_shift_op(o32, o8, 1, d_h, o_shift_decode)));
             o8_by_head.push(o8);
@@ -1194,6 +1204,7 @@ fn lower_attention(
                 b_off: h * d_h,
                 c_off: 0,
                 weight,
+                zero_acc: true,
             }));
             ops.push(PrimOp::Vec(scale_shift_op(q32, q8, m, d_h, qkv_shift)));
             if let Some(rd) = rope_dim {
@@ -1229,6 +1240,7 @@ fn lower_attention(
                     b_off: kv_h * d_h,
                     c_off: 0,
                     weight,
+                    zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(k32, k8, m, d_h, qkv_shift)));
                 if let Some(rd) = rope_dim {
@@ -1286,6 +1298,7 @@ fn lower_attention(
                     b_off: kv_h * d_h,
                     c_off: 0,
                     weight,
+                    zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)));
                 // Cached prefill: the V lands in the persistent cache at row 0.
@@ -1317,6 +1330,7 @@ fn lower_attention(
                 b_off: 0,
                 c_off: 0,
                 weight,
+                zero_acc: true,
             }));
             // Softmax reads the Int32 S row directly (shift-invariant) and
             // writes Int8 bytes to the A bank: P8 feeds O as the A operand.
@@ -1344,6 +1358,7 @@ fn lower_attention(
                 b_off: 0,
                 c_off: 0,
                 weight,
+                zero_acc: true,
             }));
             ops.push(PrimOp::Vec(scale_shift_op(o32, o8, m, d_h, o_shift)));
             o8_by_head.push(o8);
@@ -1414,6 +1429,7 @@ fn lower_attention(
                         b_off: kv_h * d_h,
                         c_off: 0,
                         weight,
+                        zero_acc: true,
                     }));
                     ops.push(PrimOp::Vec(scale_shift_op(k32, k8, bc, d_h, qkv_shift)));
                     if let Some(rd) = rope_dim {
@@ -1464,6 +1480,7 @@ fn lower_attention(
                         b_off: kv_h * d_h,
                         c_off: 0,
                         weight,
+                        zero_acc: true,
                     }));
                     ops.push(PrimOp::Vec(scale_shift_op(v32, v8, bc, d_h, qkv_shift)));
                     ktr8_tiles.push(ktr8);
@@ -1492,6 +1509,7 @@ fn lower_attention(
                     b_off: h * d_h,
                     c_off: 0,
                     weight,
+                    zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(q32, q8, br, d_h, qkv_shift)));
                 if let Some(rd) = rope_dim {
@@ -1523,6 +1541,7 @@ fn lower_attention(
                         b_off: 0,
                         c_off: 0,
                         weight,
+                        zero_acc: true,
                     }));
                     // Online softmax over the KV tiles: the row state
                     // (m_i, l_i) rides the pipe across the per-row uops
@@ -1560,6 +1579,7 @@ fn lower_attention(
                         b_off: 0,
                         c_off: 0,
                         weight,
+                        zero_acc: true,
                     }));
                 }
                 // FlashNormalize: q = recip32(2^32, l_i); the o8 rows
@@ -1605,6 +1625,7 @@ fn lower_attention(
             b_off: (h as u32) * d_h,
             c_off: 0,
             weight,
+            zero_acc: true,
         }));
     }
 
@@ -1731,6 +1752,7 @@ fn lower_gdn(
             b_off: h * d_h,
             c_off: 0,
             weight,
+            zero_acc: true,
         }));
         ops.push(PrimOp::Vec(scale_shift_op(q32, q8, m, d_h, proj_shift)));
         ops.push(PrimOp::MatMul(MatMul {
@@ -1744,6 +1766,7 @@ fn lower_gdn(
             b_off: h * d_h,
             c_off: 0,
             weight,
+            zero_acc: true,
         }));
         ops.push(PrimOp::Vec(scale_shift_op(k32, k8, m, d_h, proj_shift)));
         // k̂ on the quantized Int8 values (doc §5.1): Int8-in-C, in place.
@@ -1779,6 +1802,7 @@ fn lower_gdn(
             b_off: h * d_h,
             c_off: 0,
             weight,
+            zero_acc: true,
         }));
         ops.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, proj_shift)));
 
@@ -1797,6 +1821,7 @@ fn lower_gdn(
                 b_off: 0,
                 c_off: 0,
                 weight,
+                zero_acc: true,
             })
         };
         let body = vec![
@@ -1902,6 +1927,7 @@ fn lower_gdn(
             b_off: (h as u32) * d_h,
             c_off: 0,
             weight,
+            zero_acc: true,
         }));
     }
     let y8 = Tensor::intern(tensors, &format!("y8{li}"), m, d, 8, Domain::A8);
