@@ -1237,7 +1237,21 @@ pub enum PrimOp {
     MatMul { a, b, c, m, n, k, a_off, b_off, c_off, weight: Precision },
     Vec { kind: VecKind, in1, in2, out, m, n, off1, off2, off_out,
           shift, in1_bits, in2_bits, out_bits, pos },
-    Loop { count: u32, streams: Vec<u32>, body: Vec<PrimOp> },
+    Loop { count: u32, streams: Vec<StreamSpec>, weight_off_step: u32,
+           body: Vec<PrimOp> },
+    // StreamSpec { tensor, row_advance }: an A8 stream tensor — the
+    // region whose flat row slice the body addresses at iteration t,
+    // advancing row_advance region rows per iteration on top of the base
+    // row inherited from the enclosing loop level (row_advance = 1 = one
+    // flat row per iteration; a packed head loop packs the per-head
+    // blocks and steps them with row_advance = the block's row count).
+    // weight_off_step: per-iteration element advance of the body
+    // matmuls' weight b_off (a HeadSliced tensor's per-head block steps
+    // by its block offset; 0 = iteration-invariant B block — the time
+    // loops); enclosing levels accumulate. Nested loops are legal in the
+    // Program (the golden executes them recursively, threading the
+    // inherited stream bases and weight offset); the v1 scheduler frames
+    // a single loop level (doc §5.2).
     // A persistent KV-cache / state write (top-level only): store `m` rows
     // of `src` into the persistent `dst` region at row base = the runtime
     // pos_offset. The scheduler lowers it to a DmaStore with FLAG_KV_POS
@@ -1343,8 +1357,8 @@ evictions). In-place ops use `out == in1`. Lowerings:
   the quantized key is L2-normalized **in place** (`Extend` A->C,
   `L2Norm` on the Int8-in-C region, `ScaleShift(0)` back to A) producing
   `k8n` (the normalized `k̂`, doc §2.2's row-wise `l2norm_row`). **The
-  recurrence** is one `Loop { count: m, streams: [q8, k8n, v8, o8], body }`
-  per head — an 11-op body (`m = d_h` rows, `n` per op):
+  recurrence** is one `Loop { count: m, streams: [q8, k8n, v8, o8]
+  (row_advance 1), weight_off_step: 0, body }` per head — an 11-op body (`m = d_h` rows, `n` per op):
   `p32 = S·k̂n` (d_h×1×d_h; the `c` output is fresh every iteration),
   `ScaleShift(p32, shift_to_bits(d_h,8))` -> `p8`,
   `Sub(v8 − p8)` -> `p8` in place (`p8 = −e`, the delta error),

@@ -43,7 +43,9 @@ use sdac_ir::microcode::{
 use sdac_ir::tiling::{matmul_tiles, vec_fit};
 
 use crate::plan::{RegionLayout, TensorPlan, packed_col_byte_off};
-use crate::program::{CacheWrite, Domain, MatMul, NO_TENSOR, PrimOp, Program, Subroutine, VecOp};
+use crate::program::{
+    CacheWrite, Domain, MatMul, NO_TENSOR, PrimOp, Program, StreamSpec, Subroutine, VecOp,
+};
 
 /// One scheduled subroutine segment: the `len` uops at `[start_pc,
 /// start_pc + len)` of the contiguous `Schedule::uops` stream, ending in
@@ -710,8 +712,8 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 PrimOp::Loop { streams, .. } => {
-                    for &s in streams {
-                        last_use[s as usize] = i;
+                    for s in streams {
+                        last_use[s.tensor as usize] = i;
                     }
                 }
                 PrimOp::CacheWrite(cw) => {
@@ -1633,13 +1635,23 @@ impl<'a> Ctx<'a> {
         let PrimOp::Loop {
             count,
             streams,
+            weight_off_step,
             body,
         } = op
         else {
             unreachable!("loop_op dispatch")
         };
         ensure!(*count >= 1, "op {i}: loop trip count must be >= 1");
-        let is_stream = |t: u32| streams.iter().any(|&s| s == t);
+        let is_stream = |t: u32| streams.iter().any(|s| s.tensor == t);
+        // The v1 body class has no W-domain B (a body matmul's B must be a
+        // stream, checked below), so there is no weight block for the
+        // frame to step; the head-loop lowerings that need it land with
+        // the scheduler's nested framing (plan Phase 3).
+        ensure!(
+            *weight_off_step == 0,
+            "op {i}: the v1 loop body has no W-domain B to step \
+             (weight_off_step = {weight_off_step})"
+        );
         ensure!(
             body.iter().all(|b| !matches!(b, PrimOp::Loop { .. })),
             "op {i}: nested loops are not supported by the scheduler (the golden \
@@ -2100,7 +2112,7 @@ impl<'a> Ctx<'a> {
         j: usize,
         v: &VecOp,
         body: &mut Body,
-        streams: &[u32],
+        streams: &[StreamSpec],
     ) -> Result<()> {
         match v.kind {
             // C read (src C bank) -> A write: the out tenant is placed by
@@ -2121,7 +2133,7 @@ impl<'a> Ctx<'a> {
                         v.out
                     )
                 })?;
-                let stream = streams.iter().any(|&s| s == v.out);
+                let stream = streams.iter().any(|s| s.tensor == v.out);
                 // A tenant of the same tensor already in a bank is
                 // overwritten in place (the loop state's decay write-back:
                 // the op's m rows are the tenant's rows) — no new placement.
@@ -2181,7 +2193,7 @@ impl<'a> Ctx<'a> {
                 };
                 let src = if dst == BANK_A0 { BANK_A1 } else { BANK_A0 };
                 let in1_name = self.program.tensor(v.in1)?.name.clone();
-                let asrc_off = if streams.iter().any(|&s| s == v.in1) {
+                let asrc_off = if streams.iter().any(|s| s.tensor == v.in1) {
                     let in1_region = self.plan.region(v.in1).ok_or_else(|| {
                         anyhow!("op {i}.{j}: body stream in1 tensor `{in1_name}` has no region")
                     })?;
@@ -3991,7 +4003,7 @@ mod tests {
     use super::*;
     use crate::lowering::lower;
     use crate::plan::build_plan;
-    use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, VecOp};
+    use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, StreamSpec, Tensor, VecOp};
     use sdac_ir::microcode::{UopKind, VecKind};
     use sdac_ir::model::LayerSpec;
     use sdac_ir::{ModelGraph, Precision};
@@ -4733,6 +4745,101 @@ mod tests {
             .expect("the GDN loop");
         assert_eq!(streams.len(), 4, "q8, k8n, v8, o8");
     }
+
+    /// A hand-built single-level loop (the Phase 2 golden nested test
+    /// without the outer head level): a loop whose body computes each
+    /// stream row's dot product and quantizes it back into the stream.
+    fn dot_loop_program(weight_off_step: u32) -> Program {
+        let tensors = vec![
+            Tensor::new(0, "x", 4, 2, 8, Domain::A8),
+            Tensor::new(1, "c", 1, 1, 32, Domain::C),
+        ];
+        let body = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 1,
+            }],
+            weight_off_step,
+            body: vec![
+                PrimOp::MatMul(MatMul {
+                    a: 0,
+                    b: 0,
+                    c: 1,
+                    m: 1,
+                    n: 1,
+                    k: 2,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: Precision::Int8,
+                }),
+                PrimOp::Vec(VecOp {
+                    kind: VecKind::ScaleShift,
+                    in1: 1,
+                    in2: NO_TENSOR,
+                    out: 0,
+                    m: 1,
+                    n: 1,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
+                    shift: 10,
+                    in1_bits: 32,
+                    in2_bits: 0,
+                    out_bits: 8,
+                    pos: 0,
+                    kv_mask: false,
+                }),
+            ],
+        };
+        Program::single("dot", 7, tensors, vec![body], 0, 0)
+    }
+
+    #[test]
+    fn scheduler_rejects_nonzero_weight_off_step() {
+        // The W-domain B stepping knob is Phase 3 machinery (the head
+        // loop's per-head weight blocks): the v1 loop body has no
+        // W-domain B, so a non-zero step is rejected before anything
+        // emits.
+        let p = dot_loop_program(8);
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let err = schedule(&p, &plan, &e2e_cfg())
+            .expect_err("must bail")
+            .to_string();
+        assert!(err.contains("weight_off_step"), "{err}");
+    }
+
+    #[test]
+    fn scheduler_rejects_nested_loops() {
+        // Nesting is golden-only in Phase 2: the hardware frames and the
+        // golden executor handle it, but the scheduler's single-level
+        // body framing does not yet (plan Phase 3).
+        let mut inner = dot_loop_program(0);
+        let inner_op = inner.subroutines[0].ops.pop().expect("one op");
+        let p = Program::single(
+            "nested",
+            7,
+            inner.tensors,
+            vec![PrimOp::Loop {
+                count: 2,
+                streams: vec![StreamSpec {
+                    tensor: 0,
+                    row_advance: 2,
+                }],
+                weight_off_step: 0,
+                body: vec![inner_op],
+            }],
+            0,
+            0,
+        );
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let err = schedule(&p, &plan, &e2e_cfg())
+            .expect_err("must bail")
+            .to_string();
+        assert!(err.contains("nested loops"), "{err}");
+    }
+
     /// A hand-built cached program: mm -> SS quantize -> CacheWrite into a
     /// persistent 8x8 cache (the op shape `lower_cached` emits).
     fn cache_write_program() -> Program {

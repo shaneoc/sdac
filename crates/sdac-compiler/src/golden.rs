@@ -32,7 +32,7 @@ use sdac_ir::model::{pack_weights, unpack_weights};
 use sdac_ir::rng::XorShift64;
 
 use crate::plan::TensorPlan;
-use crate::program::{Domain, PrimOp, Program, VecOp, flatten_ops};
+use crate::program::{Domain, PrimOp, Program, StreamSpec, VecOp, flatten_ops};
 
 /// The Flash Attention per-query-tile row state (doc §2.2/§5.1), keyed by
 /// the query tile's O_acc tensor id: one `(m_i, l_i)` pair per query row.
@@ -263,32 +263,26 @@ pub fn run_all_sub(
             PrimOp::Loop {
                 count,
                 streams,
+                weight_off_step,
                 body,
             } => {
-                // The body matmul's C outputs are fresh every iteration
-                // (the zero-acc contract: the scheduler zero-accumulates a
-                // body matmul on every iteration — there is no C zero-init
-                // between iterations, doc §5.1/§5.2); every other tensor
-                // (the unproduced state, the streams) carries across
-                // iterations.
-                let c_reset: Vec<(u32, usize)> = body
-                    .iter()
-                    .filter_map(|op| match op {
-                        PrimOp::MatMul(mm) => Some((mm.c, (mm.m * mm.n) as usize)),
-                        _ => None,
-                    })
-                    .collect();
-                for t in 0..*count {
-                    for (c, size) in &c_reset {
-                        data[*c as usize] = Some(vec![0i32; *size]);
-                    }
-                    for (j, bop) in body.iter().enumerate() {
-                        run_body_op(
-                            program, plan, ext, &mut data, i, j, bop, streams, t, pos_offset,
-                            &mut flash,
-                        )?;
-                    }
-                }
+                // Top level: no inherited stream bases, no enclosing
+                // weight offset.
+                run_loop(
+                    program,
+                    plan,
+                    ext,
+                    &mut data,
+                    i,
+                    *count,
+                    streams,
+                    *weight_off_step,
+                    body,
+                    &[],
+                    0,
+                    pos_offset,
+                    &mut flash,
+                )?;
             }
             PrimOp::CacheWrite(cw) => {
                 // The golden mirror of the scheduler's FLAG_KV_POS DmaStore:
@@ -828,27 +822,36 @@ fn vec_compute(
     Ok(o)
 }
 
-/// The flat (m, n)-re-shaped values of one loop-body operand at iteration
-/// `t` (doc §5.1): a stream tensor's row-`t` slice, the whole tensor for a
-/// non-stream operand, a persistent (KV/state) tensor's staged region when
-/// the run has not produced it (the cached GDN's persisted state — the
-/// contents a previous step stored), or zero when the tensor was never
-/// produced (the scheduler's one-time zero A-load of the loop state,
-/// doc §5.2).
+/// The base row of stream tensor `tensor` at this loop level (the
+/// enclosing levels' inherited base + `t · row_advance`, folded in by
+/// [`run_loop`]), if `tensor` is a stream of this level.
+fn stream_base(bases: &[(u32, u32)], tensor: u32) -> Option<u32> {
+    bases
+        .iter()
+        .find(|&&(s, _)| s == tensor)
+        .map(|&(_, base)| base)
+}
+
+/// The flat (m, n)-re-shaped values of one loop-body operand (doc
+/// §5.1): a stream tensor's row slice at this level's base row, the whole
+/// tensor for a non-stream operand, a persistent (KV/state) tensor's
+/// staged region when the run has not produced it (the cached GDN's
+/// persisted state — the contents a previous step stored), or zero when
+/// the tensor was never produced (the scheduler's one-time zero A-load of
+/// the loop state, doc §5.2).
 #[allow(clippy::too_many_arguments)] // one parameter per body-operand field
 fn body_view(
     program: &Program,
     plan: &TensorPlan,
     ext: &[u8],
     data: &[Option<Vec<i32>>],
-    streams: &[u32],
-    t: u32,
+    bases: &[(u32, u32)],
     tensor: u32,
     m: u32,
     n: u32,
     what: &str,
 ) -> Result<Vec<i32>> {
-    if streams.iter().any(|&s| s == tensor) {
+    if let Some(base_row) = stream_base(bases, tensor) {
         let region = program.tensor(tensor)?;
         ensure!(
             m * n == region.cols,
@@ -862,7 +865,7 @@ fn body_view(
         let d = data[tensor as usize]
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("loop stream tensor {} not produced", tensor))?;
-        let base = t as usize * region.cols as usize;
+        let base = base_row as usize * region.cols as usize;
         Ok(d[base..base + (m * n) as usize].to_vec())
     } else {
         // An unproduced body read: a persistent (cached GDN state) tensor
@@ -880,10 +883,74 @@ fn body_view(
     }
 }
 
-/// Execute one op of a loop body at iteration `t` (doc §5.1): the exact
-/// value flow of the top-level `MatMul`/`Vec` arms over the body operand
-/// views (`body_view`), with the stream write-back for a stream `out`.
-/// `i`/`j` are the (loop op, body position) of error messages.
+/// Execute a `PrimOp::Loop` body (doc §5.1): run `body` `count` times
+/// with each stream tensor's base row at the enclosing levels' inherited
+/// base (`inherited`: tensor -> base row) plus `t · row_advance`. A
+/// nested `Loop` body op runs its own frame recursively on top of this
+/// level's bases; the enclosing levels' `weight_off_step` accumulates
+/// into the body matmuls' W-domain `b_off` (`b_off_extra` = this level's
+/// contribution, `Σ_outer iter · weight_off_step`).
+///
+/// The body matmul's C outputs are fresh every iteration (the zero-acc
+/// contract: the scheduler zero-accumulates a body matmul on every
+/// iteration — there is no C zero-init between iterations, doc
+/// §5.1/§5.2); every other tensor (the unproduced state, the streams)
+/// carries across iterations.
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    program: &Program,
+    plan: &TensorPlan,
+    ext: &[u8],
+    data: &mut [Option<Vec<i32>>],
+    i: usize,
+    count: u32,
+    streams: &[StreamSpec],
+    weight_off_step: u32,
+    body: &[PrimOp],
+    inherited: &[(u32, u32)],
+    b_off_extra: u32,
+    pos_offset: u32,
+    flash: &mut FlashState,
+) -> Result<()> {
+    let c_reset: Vec<(u32, usize)> = body
+        .iter()
+        .filter_map(|op| match op {
+            PrimOp::MatMul(mm) => Some((mm.c, (mm.m * mm.n) as usize)),
+            _ => None,
+        })
+        .collect();
+    for t in 0..count {
+        for (c, size) in &c_reset {
+            data[*c as usize] = Some(vec![0i32; *size]);
+        }
+        // This level's stream base rows: the inherited base (0 for a top
+        // level, or a tensor no enclosing loop streams) + t·row_advance.
+        let bases: Vec<(u32, u32)> = streams
+            .iter()
+            .map(|s| {
+                let inh = inherited
+                    .iter()
+                    .find(|&&(x, _)| x == s.tensor)
+                    .map_or(0, |&(_, base)| base);
+                (s.tensor, inh + t * s.row_advance)
+            })
+            .collect();
+        let boff = b_off_extra + t * weight_off_step;
+        for (j, bop) in body.iter().enumerate() {
+            run_body_op(
+                program, plan, ext, data, i, j, bop, &bases, boff, pos_offset, flash,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Execute one op of a loop body (doc §5.1): the exact value flow of the
+/// top-level `MatMul`/`Vec` arms over the body operand views
+/// (`body_view`), with the stream write-back for a stream `out`. `bases`
+/// are this level's (tensor -> base row) stream addresses; `b_off_extra`
+/// the enclosing levels' accumulated weight `b_off` step. `i`/`j` are
+/// the (loop op, body position) of error messages.
 #[allow(clippy::too_many_arguments)]
 fn run_body_op(
     program: &Program,
@@ -893,27 +960,28 @@ fn run_body_op(
     i: usize,
     j: usize,
     op: &PrimOp,
-    streams: &[u32],
-    t: u32,
+    bases: &[(u32, u32)],
+    b_off_extra: u32,
     pos_offset: u32,
     flash: &mut FlashState,
 ) -> Result<()> {
     match op {
         PrimOp::MatMul(mm) => {
             ensure!(
-                !streams.iter().any(|&s| s == mm.c),
+                stream_base(bases, mm.c).is_none(),
                 "loop op {i}.{j}: a body matmul's C output cannot be a stream"
             );
             let a = body_view(
-                program, plan, ext, data, streams, t, mm.a, mm.m, mm.k, "matmul A",
+                program, plan, ext, data, bases, mm.a, mm.m, mm.k, "matmul A",
             )?;
             let b = if program.tensor(mm.b)?.domain == Domain::W {
-                // The off-chip block (tensor, b_off) — the exact bytes the
-                // DMA W-loads for every consumer.
-                weight_block_from_ext(plan, ext, mm.b, mm.b_off, mm.weight)?
+                // The off-chip block (tensor, b_off + the enclosing
+                // levels' weight step) — the exact bytes the DMA W-loads
+                // for every consumer.
+                weight_block_from_ext(plan, ext, mm.b, mm.b_off + b_off_extra, mm.weight)?
             } else {
                 body_view(
-                    program, plan, ext, data, streams, t, mm.b, mm.k, mm.n, "matmul B",
+                    program, plan, ext, data, bases, mm.b, mm.k, mm.n, "matmul B",
                 )?
             };
             // A body matmul with a non-stream C is fresh every iteration
@@ -939,15 +1007,9 @@ fn run_body_op(
             data[mm.c as usize] = Some(c);
         }
         PrimOp::Vec(v) => {
-            let in1 = body_view(
-                program, plan, ext, data, streams, t, v.in1, v.m, v.n, "vec in1",
-            )?;
+            let in1 = body_view(program, plan, ext, data, bases, v.in1, v.m, v.n, "vec in1")?;
             let in2 = (v.in2 != crate::program::NO_TENSOR)
-                .then(|| {
-                    body_view(
-                        program, plan, ext, data, streams, t, v.in2, v.m, v.n, "vec in2",
-                    )
-                })
+                .then(|| body_view(program, plan, ext, data, bases, v.in2, v.m, v.n, "vec in2"))
                 .transpose()?;
             let o = vec_compute(
                 program,
@@ -961,21 +1023,42 @@ fn run_body_op(
                 data,
                 flash,
             )?;
-            if streams.iter().any(|&s| s == v.out) {
-                // Stream write-back: the row-`t` slice of the region (the
-                // region starts zero — the off-chip A/CSlot fill — and the
-                // loop stores every row).
+            if let Some(base_row) = stream_base(bases, v.out) {
+                // Stream write-back: this iteration's row slice of the
+                // region (the region starts zero — the off-chip A/CSlot
+                // fill — and the loop stores every row).
                 let region = program.tensor(v.out)?;
                 let d = data[v.out as usize]
                     .get_or_insert_with(|| vec![0i32; (region.rows * region.cols) as usize]);
-                let base = t as usize * region.cols as usize;
+                let base = base_row as usize * region.cols as usize;
                 d[base..base + o.len()].copy_from_slice(&o);
             } else {
                 data[v.out as usize] = Some(o);
             }
         }
-        PrimOp::Loop { .. } => {
-            bail!("loop op {i}.{j}: nested loops are not executable here")
+        PrimOp::Loop {
+            count,
+            streams,
+            weight_off_step,
+            body,
+        } => {
+            // A nested loop: its own frame on top of this level's bases
+            // and weight offset (doc §5.1).
+            run_loop(
+                program,
+                plan,
+                ext,
+                data,
+                i,
+                *count,
+                streams,
+                *weight_off_step,
+                body,
+                bases,
+                b_off_extra,
+                pos_offset,
+                flash,
+            )?;
         }
         PrimOp::CacheWrite(_) => {
             bail!("loop op {i}.{j}: CacheWrite is a top-level op (not a loop-body op)")
@@ -1722,6 +1805,80 @@ mod tests {
             }
         }
         let want = ss(y32, proj_shift);
+        assert_eq!(got, want);
+    }
+
+    /// Nested loops (plan Phase 2): an outer head-level loop
+    /// (`row_advance = 2`) around an inner time loop (`row_advance = 1`),
+    /// both streaming the same A8 region. Every body iteration computes
+    /// the row's dot product and quantizes it back into the stream's
+    /// column 0 — each region row is visited exactly once, in row-major
+    /// order, so a base-threading slip (the inherited base dropped, or a
+    /// `row_advance` applied at the wrong level) revisits or skips rows.
+    #[test]
+    fn nested_loop_base_threading() {
+        let tensors = vec![
+            Tensor::new(0, "x", 4, 2, 8, Domain::A8),
+            Tensor::new(1, "c", 1, 1, 32, Domain::C),
+        ];
+        let inner = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 1,
+            }],
+            weight_off_step: 0,
+            body: vec![
+                PrimOp::MatMul(MatMul {
+                    a: 0,
+                    b: 0,
+                    c: 1,
+                    m: 1,
+                    n: 1,
+                    k: 2,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: Precision::Int8,
+                }),
+                PrimOp::Vec(VecOp {
+                    kind: VecKind::ScaleShift,
+                    in1: 1,
+                    in2: NO_TENSOR,
+                    out: 0,
+                    m: 1,
+                    n: 1,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
+                    shift: 10,
+                    in1_bits: 32,
+                    in2_bits: 0,
+                    out_bits: 8,
+                    pos: 0,
+                    kv_mask: false,
+                }),
+            ],
+        };
+        let outer = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 2,
+            }],
+            weight_off_step: 0,
+            body: vec![inner],
+        };
+        let p = Program::single("nested", 7, tensors, vec![outer], 0, 0);
+        let got = run_seeded(&p, &cfg()).expect("runs");
+        // Each row r: column 0 becomes SS(x[r]·x[r]) — the row's dot
+        // product, >> 10, clamped to Int8; column 1 keeps its draw (the
+        // loop only writes column 0).
+        let mut want = input_draws(&p, 4, 2);
+        for r in 0..4usize {
+            let (x0, x1) = (want[r * 2], want[r * 2 + 1]);
+            want[r * 2] = fp::scale_shift(x0 * x0 + x1 * x1, 10, 0, 8);
+        }
         assert_eq!(got, want);
     }
 

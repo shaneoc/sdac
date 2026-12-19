@@ -139,6 +139,27 @@ pub struct VecOp {
     pub kv_mask: bool,
 }
 
+/// One stream tensor of a [`PrimOp::Loop`]: the A8 region whose flat row
+/// slice the body addresses at iteration `t`, advancing `row_advance`
+/// region rows per iteration on top of the base row inherited from the
+/// enclosing loop level.
+///
+/// `row_advance = 1` is the flat contract: the region holds `count`
+/// consecutive rows (plus the enclosing levels' inherited base), and row
+/// `t` of iteration `t` is the flat `cols`-element slice at region row
+/// `inherited_base + t`, re-shaped by the consuming op. A packed layout
+/// (a head loop over per-head blocks of one region) sets `row_advance`
+/// to the block's row count, so the inner level's `row_advance = 1`
+/// sweeps the block's rows on top of the inherited base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSpec {
+    /// The A8 stream tensor.
+    pub tensor: u32,
+    /// Region rows advanced per iteration (1 = one flat row per
+    /// iteration).
+    pub row_advance: u32,
+}
+
 /// A loop: run `body` `count` times, with the `streams` tensors addressed
 /// at iteration row `t` inside the body (doc §5.1).
 ///
@@ -146,8 +167,9 @@ pub struct VecOp {
 /// scheduler rolls the body into one frame only when every body DMA steps
 /// by the same per-iteration byte delta (the frame's `delta`); the golden
 /// runs the body `count` times with the stream views below. Stream
-/// semantics (the stream tensor is a `count × cols` A8 region whose row
-/// `t` is a flat `cols`-element slice, re-shaped by the consuming op):
+/// semantics (a stream tensor is an A8 region whose iteration row is a
+/// flat `cols`-element slice, re-shaped by the consuming op; the base row
+/// is the enclosing levels' inherited base + `t · row_advance`):
 ///
 /// - a body `MatMul` `a`/`b` operand: `A[i][j] = slice[i·k + j]` /
 ///   `B[i][j] = slice[i·n + j]` (`m·k`/`k·n` must equal the region's
@@ -165,13 +187,23 @@ pub enum PrimOp {
     MatMul(MatMul),
     Vec(VecOp),
     Loop {
-        /// Trip count (`m` steps for the GDN recurrence).
+        /// Trip count (`m` steps for the GDN recurrence, `heads` for a
+        /// head loop).
         count: u32,
         /// The A8 tensors addressed at iteration row `t` in the body.
-        streams: Vec<u32>,
-        /// The body ops (a flat list of `MatMul`/`Vec`; nested loops are
-        /// legal in the Program — the golden executes them recursively —
-        /// but the scheduler supports a single loop level, doc §5.2).
+        streams: Vec<StreamSpec>,
+        /// Per-iteration element advance of the body matmuls' weight
+        /// `b_off` (a HeadSliced tensor's per-head block steps by its
+        /// block offset; `0` = iteration-invariant B block — the GDN time
+        /// loop). Enclosing levels accumulate: the golden threads the sum
+        /// `Σ iter · weight_off_step` into the body matmuls' W-domain
+        /// `b_off`.
+        weight_off_step: u32,
+        /// The body ops (a flat list of `MatMul`/`Vec`/`Loop`; nested
+        /// loops are legal in the Program — the golden executes them
+        /// recursively, threading this level's stream bases and weight
+        /// offset into the inner frame — but the v1 scheduler frames a
+        /// single loop level, doc §5.2).
         body: Vec<PrimOp>,
     },
     /// A persistent KV-cache / state write (see [`CacheWrite`]). Top-level

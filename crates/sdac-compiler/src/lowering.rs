@@ -46,7 +46,7 @@ use sdac_ir::tiling::{attention_fast_path, attention_tiles};
 use sdac_ir::{HwConfig, ModelGraph, Precision};
 
 use crate::program::{
-    CacheWrite, Domain, MatMul, NO_TENSOR, PrimOp, Program, Subroutine, Tensor, VecOp,
+    CacheWrite, Domain, MatMul, NO_TENSOR, PrimOp, Program, StreamSpec, Subroutine, Tensor, VecOp,
 };
 
 impl Tensor {
@@ -1855,7 +1855,17 @@ fn lower_gdn(
         ];
         ops.push(PrimOp::Loop {
             count: m,
-            streams: vec![q8, k8n, v8, o8],
+            // The time recurrence steps one row per iteration of each
+            // stream (the flat `row_advance = 1` contract); the body
+            // matmuls read stream B (no W-domain block to step).
+            streams: [q8, k8n, v8, o8]
+                .into_iter()
+                .map(|tensor| StreamSpec {
+                    tensor,
+                    row_advance: 1,
+                })
+                .collect(),
+            weight_off_step: 0,
             body,
         });
         o8_by_head.push(o8);
