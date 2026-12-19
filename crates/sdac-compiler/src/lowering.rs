@@ -1863,6 +1863,7 @@ fn lower_gdn(
                 .map(|tensor| StreamSpec {
                     tensor,
                     row_advance: 1,
+                    col_advance: 0,
                 })
                 .collect(),
             weight_off_step: 0,

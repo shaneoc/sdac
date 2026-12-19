@@ -616,9 +616,11 @@ struct FrameCtx<'a> {
 /// `stride`) against the frame stack: the per-frame stepping-exclude
 /// mask (a DMA rides frame f iff its tensor is a stream of f's level —
 /// the hardware's `Σ iter_f · delta_f` over the non-excluded active
-/// frames must reproduce the golden's `Σ iter_f · row_advance_f ·
-/// stride` address offset) and the `(frame, step)` records of the frames
-/// it rides.
+/// frames must reproduce the golden's base-threaded address offset) and
+/// the `(frame, step)` records of the frames it rides. The per-iteration
+/// byte step is the stream's `row_advance · stride + col_advance` (a
+/// column stream — the RoPE head loop's per-head column blocks — steps
+/// by `col_advance` within the region rows).
 ///
 /// A DMA whose tensor rides no pushed frame is iteration-invariant:
 /// [`DMA_FRAME_STEP_NONE`](sdac_ir::microcode::DMA_FRAME_STEP_NONE) when
@@ -636,7 +638,7 @@ fn classify_dma(frames: &[FrameCtx], t: u32, stride: u32) -> (u8, Vec<(u32, u32)
         if let Some(fi) = f.frame {
             n_active = fi + 1;
             match f.streams.iter().find(|s| s.tensor == t) {
-                Some(s) => rides.push((fi, s.row_advance * stride)),
+                Some(s) => rides.push((fi, s.row_advance * stride + s.col_advance)),
                 None => mask |= 1 << fi,
             }
         }
@@ -1766,6 +1768,21 @@ impl<'a> Ctx<'a> {
             "op {i}: the v1 loop body has no W-domain B to step \
              (weight_off_step = {weight_off_step})"
         );
+        // A stream advances by rows OR by columns, never both (the golden
+        // view and the scheduler's stepping classification key off the
+        // mode; `col_advance` is the RoPE head loop's per-head column
+        // block step).
+        for s in streams {
+            ensure!(
+                s.row_advance == 0 || s.col_advance == 0,
+                "op {i}: stream tensor {} advances by rows and columns at once \
+                 (row_advance = {}, col_advance = {}) — exactly one advance is \
+                 non-zero",
+                self.program.tensor(s.tensor)?.name,
+                s.row_advance,
+                s.col_advance
+            );
+        }
         // This level's hardware frame index = the pushed frames above it
         // (a count == 1 level pushes none); the mask/stepping classification
         // and the frame delta key off it. The hardware holds LOOP_DEPTH
@@ -1831,6 +1848,13 @@ impl<'a> Ctx<'a> {
                          W-domain B needs a static W-load, which the loop frame cannot \
                          express; an A8 re-pack B would A-load inside the frame)"
                     );
+                    ensure!(
+                        streams
+                            .iter()
+                            .all(|s| s.tensor != mm.b || s.col_advance == 0),
+                        "op {i}.{j}: a column-stream body matmul B is not supported yet \
+                         (the k-tiled body matmul lands with Phase 3c)"
+                    );
                     let rb = self.plan.region(mm.b).ok_or_else(|| {
                         anyhow!("op {i}.{j}: body stream B tensor {} has no region", mm.b)
                     })?;
@@ -1853,27 +1877,56 @@ impl<'a> Ctx<'a> {
                                 | VecKind::Sub
                                 | VecKind::Extend
                                 | VecKind::Scale
+                                | VecKind::RoPE
                         ),
                         "op {i}.{j}: the v1 loop body supports ScaleShift/Add/Sub/\
-                         Extend/Scale only (the strip-scheduled kinds are unrollable \
-                         only outside a frame)"
+                         Extend/Scale/RoPE only (the strip-scheduled kinds are \
+                         unrollable only outside a frame)"
                     );
                     vec_fit(v.kind, v.m, v.n, self.cfg)?;
-                    // A stream operand: the op's m x n region is one region row.
+                    // A stream operand: the op's (m, n) view is one region
+                    // row (a row stream — the region row holds the op's
+                    // m·n elements) or one column block of every region
+                    // row (a column stream — the RoPE head loop's per-head
+                    // block, width `col_advance`).
                     for &t in [v.in1, v.in2, v.out].iter().filter(|&&t| t != NO_TENSOR) {
                         if is_stream(t) {
                             let r = self.plan.region(t).ok_or_else(|| {
                                 anyhow!("op {i}.{j}: body stream tensor {t} has no region")
                             })?;
-                            ensure!(
-                                v.m * v.n == r.cols,
-                                "op {i}.{j}: body stream tensor `{}` ({} cols) re-shaped \
-                                 to ({}x{}): the region row must hold the op's m*n elements",
-                                self.program.tensor(t)?.name,
-                                r.cols,
-                                v.m,
-                                v.n
-                            );
+                            let spec = streams.iter().find(|s| s.tensor == t).ok_or_else(|| {
+                                anyhow!("op {i}.{j}: stream tensor {t} has no spec")
+                            })?;
+                            if spec.col_advance > 0 {
+                                ensure!(
+                                    v.n == spec.col_advance,
+                                    "op {i}.{j}: body stream tensor `{}` is a column \
+                                     stream (col_advance = {}) — the op's view width n \
+                                     must equal it",
+                                    self.program.tensor(t)?.name,
+                                    spec.col_advance
+                                );
+                                ensure!(
+                                    (*count - 1) * spec.col_advance + v.n <= r.cols
+                                        && v.m <= r.rows,
+                                    "op {i}.{j}: the column blocks of stream tensor `{}` \
+                                     do not fit its ({}, {}) region",
+                                    self.program.tensor(t)?.name,
+                                    r.rows,
+                                    r.cols
+                                );
+                            } else {
+                                ensure!(
+                                    v.m * v.n == r.cols,
+                                    "op {i}.{j}: body stream tensor `{}` ({} cols) \
+                                     re-shaped to ({}x{}): the region row must hold \
+                                     the op's m*n elements",
+                                    self.program.tensor(t)?.name,
+                                    r.cols,
+                                    v.m,
+                                    v.n
+                                );
+                            }
                         }
                     }
                     match v.kind {
@@ -1932,6 +1985,40 @@ impl<'a> Ctx<'a> {
                             ensure!(
                                 self.program.tensor(v.in1)?.domain == Domain::C,
                                 "op {i}.{j}: body Scale must operate on C-domain"
+                            );
+                        }
+                        VecKind::RoPE => {
+                            ensure!(
+                                v.out == v.in1 && v.in2 == v.in1,
+                                "op {i}.{j}: body RoPE must be in place (in1 == in2 == out)"
+                            );
+                            ensure!(
+                                is_stream(v.in1),
+                                "op {i}.{j}: body RoPE in1 must be the loop's column \
+                                 stream (the head block the frame steps)"
+                            );
+                            ensure!(
+                                v.off1 == 0 && v.off_out == 0,
+                                "op {i}.{j}: body RoPE column offsets must be zero — \
+                                 the column offset rides the frame stepping \
+                                 (col_advance), not the op's offsets"
+                            );
+                            ensure!(
+                                self.program.tensor(v.in1)?.domain == Domain::A8,
+                                "op {i}.{j}: body RoPE operands must be A8"
+                            );
+                            // The bank-juggling one-shots (tenant placement /
+                            // eviction / staging) emit directly into the uop
+                            // stream: outside every frame that is safe (they
+                            // run once, before the level's LOOP_BEGIN), but
+                            // inside an enclosing frame they would be captured
+                            // into the enclosing body and step with it. Nested
+                            // RoPE lands with the Phase 5/6 bank design.
+                            ensure!(
+                                frames.iter().all(|f| f.frame.is_none()),
+                                "op {i}.{j}: a nested body RoPE is not supported yet — \
+                                 the bank one-shots must run outside the enclosing \
+                                 frame (Phase 5/6)"
                             );
                         }
                         _ => unreachable!("filtered above"),
@@ -2527,6 +2614,74 @@ impl<'a> Ctx<'a> {
                     MicroOp::vec_post(src, src, v.kind, 0, v.m as u16, v.n as u16)
                         .with_scale_u(v.shift),
                 );
+            }
+            // RoPE head loop (column stream): the (m, n) head block rides
+            // the frame stepping — the body runs at the iteration-0 column
+            // 0, and the frame adds `iter · col_advance` to BOTH the A-load
+            // and the A-store addresses (the stream's one DMA step, delta =
+            // col_advance; both DMAs ride the frame, mask 0). Place a
+            // partial tenant for the block, A-load it, rotate in the pipe
+            // (dst = src — the pipe reads and writes the same bank at
+            // `row + row_off_a`), and A-store the rotated block back. After
+            // the frame the region is canonical (every column block stored
+            // once): drop the tenant so later readers see the region, not
+            // the stale iteration-0 block.
+            VecKind::RoPE => {
+                let region = self.plan.region(v.in1).ok_or_else(|| {
+                    anyhow!(
+                        "op {i}.{j}: body RoPE stream tensor {} has no region",
+                        v.in1
+                    )
+                })?;
+                ensure!(
+                    matches!(region.layout, RegionLayout::ASlot | RegionLayout::Dense),
+                    "op {i}.{j}: body RoPE stream tensor `{}` has a {:?} region — the \
+                     block A-load/store need an ASlot or Dense region",
+                    self.program.tensor(v.in1)?.name,
+                    region.layout
+                );
+                let (dst, off) = match self.bank_of_a(v.in1) {
+                    Some((b, _, roff)) => {
+                        ensure!(
+                            roff + v.m <= self.cfg.a_slice_depth(),
+                            "op {i}.{j}: body RoPE tenant rows [{roff}, {}) exceed the A depth",
+                            roff + v.m
+                        );
+                        (b, roff)
+                    }
+                    _ => self.place_a_tenant(v.in1, i, false, v.m)?,
+                };
+                let (mask, rides) = classify_dma(frames, v.in1, region.stride);
+                body.dma(
+                    MicroOp::dma_load_shape(
+                        dst,
+                        region.ext_addr,
+                        v.m as u16,
+                        v.n as u16,
+                        region.stride as u16,
+                    )
+                    .with_row_off_a(off as u16),
+                    mask,
+                    rides.clone(),
+                );
+                body.vec(
+                    rope_uop(dst, dst, v.m as u16, v.n as u16, v.n, v.off2, v.pos)
+                        .with_row_off_a(off as u16),
+                );
+                body.dma(
+                    MicroOp::dma_store_shape(
+                        dst,
+                        region.ext_addr,
+                        v.m as u16,
+                        v.n as u16,
+                        region.stride as u16,
+                    )
+                    .with_row_off_a(off as u16),
+                    mask,
+                    rides,
+                );
+                self.ext_written[v.out as usize] = true;
+                self.drop_tenant(dst, v.in1);
             }
             _ => bail!(
                 "op {i}.{j}: body vec kind {:?} is not supported (v1)",
@@ -5011,6 +5166,7 @@ mod tests {
             streams: vec![StreamSpec {
                 tensor: 0,
                 row_advance: 1,
+                col_advance: 0,
             }],
             weight_off_step,
             body: vec![
@@ -5112,10 +5268,12 @@ mod tests {
                 StreamSpec {
                     tensor: 0,
                     row_advance: 1,
+                    col_advance: 0,
                 },
                 StreamSpec {
                     tensor: 1,
                     row_advance: 1,
+                    col_advance: 0,
                 },
             ],
             weight_off_step: 0,
@@ -5126,6 +5284,7 @@ mod tests {
             streams: vec![StreamSpec {
                 tensor: 0,
                 row_advance: 2,
+                col_advance: 0,
             }],
             weight_off_step: 0,
             body: vec![inner],
@@ -5209,15 +5368,18 @@ mod tests {
         let outer_streams = [StreamSpec {
             tensor: 0,
             row_advance: 2,
+            col_advance: 0,
         }];
         let inner_streams = [
             StreamSpec {
                 tensor: 0,
                 row_advance: 1,
+                col_advance: 0,
             },
             StreamSpec {
                 tensor: 1,
                 row_advance: 1,
+                col_advance: 0,
             },
         ];
         let frames = [
@@ -5274,6 +5436,177 @@ mod tests {
         assert!(err.contains("do not step by one uniform"), "{err}");
     }
 
+    /// Phase 3b: the RoPE head loop (column stream). A depth-1 loop over
+    /// the heads of one (4, 4) A8 input tensor: `col_advance = 2`, count 2
+    /// — the body's RoPE view is the (4, 2) column block at column t·2,
+    /// rotated in place (rope_dim = 2, full for the d_h = 2 head block;
+    /// pos = 0, the hardware adds the row index). The frame steps the
+    /// block's A-load AND A-store by `col_advance` bytes per iteration
+    /// (delta = 2; both DMAs ride the frame, mask 0), and the body is
+    /// three uops emitted once regardless of the trip count.
+    #[test]
+    fn rope_head_loop_frames_column_blocks() {
+        let tensors = vec![Tensor::new(0, "x", 4, 4, 8, Domain::A8)];
+        let p = Program::single(
+            "rope-loop",
+            7,
+            tensors,
+            vec![PrimOp::Loop {
+                count: 2,
+                streams: vec![StreamSpec {
+                    tensor: 0,
+                    row_advance: 0,
+                    col_advance: 2,
+                }],
+                weight_off_step: 0,
+                body: vec![PrimOp::Vec(VecOp {
+                    kind: VecKind::RoPE,
+                    in1: 0,
+                    in2: 0,
+                    out: 0,
+                    m: 4,
+                    n: 2,
+                    off1: 0,
+                    off2: 2,
+                    off_out: 0,
+                    shift: 0,
+                    in1_bits: 8,
+                    in2_bits: 8,
+                    out_bits: 8,
+                    pos: 0,
+                    kv_mask: false,
+                })],
+            }],
+            0,
+            0,
+        );
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let s = schedule(&p, &plan, &e2e_cfg()).expect("schedules");
+        s.verify(&e2e_cfg()).expect("legal");
+        // The frame: trip count 2, per-iteration byte step = col_advance.
+        let lb = s
+            .uops
+            .iter()
+            .position(|u| u.kind == UopKind::LoopBegin)
+            .expect("a frame");
+        assert_eq!(s.uops[lb].len, 2, "the trip count");
+        assert_eq!(s.uops[lb].ext_addr, 2, "the frame steps by col_advance");
+        // The body: three uops — A-load the (4, 2) block at column 0,
+        // rotate in place, A-store it back.
+        let le = s.uops[lb + 1..]
+            .iter()
+            .position(|u| u.kind == UopKind::LoopEnd)
+            .expect("the frame closes")
+            + 1;
+        let body = &s.uops[lb + 1..lb + le];
+        assert_eq!(body.len(), 3, "load, rotate, store: {body:?}");
+        let region = plan.region(0).expect("x has a region");
+        assert_eq!(body[0].kind, UopKind::DmaLoad);
+        assert_eq!(body[0].ext_addr, region.ext_addr, "the block at column 0");
+        assert_eq!(body[0].frame_mask(), 0, "the block rides the frame");
+        assert_eq!(body[1].kind, UopKind::VecPost);
+        assert_eq!(body[1].k_t, 0, "the FREQ class log2(d_h/2)");
+        assert_eq!(body[1].k_off, 2, "the rope_dim pair bound");
+        assert_eq!(body[1].ext_addr, 0, "the compile-time pos offset");
+        assert_eq!(body[2].kind, UopKind::DmaStore);
+        assert_eq!(body[2].ext_addr, region.ext_addr);
+        assert_eq!(body[2].frame_mask(), 0);
+    }
+
+    /// A nested body RoPE bails (plan Phase 3b): the bank-juggling
+    /// one-shots (tenant placement / eviction / staging) emit directly
+    /// into the uop stream — inside an enclosing frame they would be
+    /// captured into the enclosing body and step with it. Nested RoPE
+    /// lands with the Phase 5/6 bank design.
+    #[test]
+    fn nested_rope_bails() {
+        let tensors = vec![Tensor::new(0, "x", 4, 4, 8, Domain::A8)];
+        let inner = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 0,
+                col_advance: 2,
+            }],
+            weight_off_step: 0,
+            body: vec![PrimOp::Vec(VecOp {
+                kind: VecKind::RoPE,
+                in1: 0,
+                in2: 0,
+                out: 0,
+                m: 4,
+                n: 2,
+                off1: 0,
+                off2: 2,
+                off_out: 0,
+                shift: 0,
+                in1_bits: 8,
+                in2_bits: 8,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            })],
+        };
+        let outer = PrimOp::Loop {
+            count: 2,
+            streams: vec![],
+            weight_off_step: 0,
+            body: vec![inner],
+        };
+        let p = Program::single("nested-rope", 7, tensors, vec![outer], 0, 0);
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let err = schedule(&p, &plan, &e2e_cfg())
+            .expect_err("must bail")
+            .to_string();
+        assert!(err.contains("nested body RoPE"), "{err}");
+    }
+
+    /// A column stream's block width must equal `col_advance` (the
+    /// region's columns tile into the trip-count blocks): a RoPE view
+    /// wider than the step bails before anything emits.
+    #[test]
+    fn rope_column_stream_width_must_match_col_advance() {
+        let tensors = vec![Tensor::new(0, "x", 4, 4, 8, Domain::A8)];
+        let p = Program::single(
+            "rope-wide",
+            7,
+            tensors,
+            vec![PrimOp::Loop {
+                count: 2,
+                streams: vec![StreamSpec {
+                    tensor: 0,
+                    row_advance: 0,
+                    col_advance: 2,
+                }],
+                weight_off_step: 0,
+                body: vec![PrimOp::Vec(VecOp {
+                    kind: VecKind::RoPE,
+                    in1: 0,
+                    in2: 0,
+                    out: 0,
+                    m: 4,
+                    n: 4,
+                    off1: 0,
+                    off2: 2,
+                    off_out: 0,
+                    shift: 0,
+                    in1_bits: 8,
+                    in2_bits: 8,
+                    out_bits: 8,
+                    pos: 0,
+                    kv_mask: false,
+                })],
+            }],
+            0,
+            0,
+        );
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let err = schedule(&p, &plan, &e2e_cfg())
+            .expect_err("must bail")
+            .to_string();
+        assert!(err.contains("view width n"), "{err}");
+    }
+
     /// A nested body with loop *state* bails (plan Phase 3a): the golden
     /// persists the state across the enclosing iterations (zeroed once,
     /// on its first read), while a nested body's one-shot zero A-loads
@@ -5292,6 +5625,7 @@ mod tests {
             streams: vec![StreamSpec {
                 tensor: 0,
                 row_advance: 1,
+                col_advance: 0,
             }],
             weight_off_step: 0,
             body: vec![
@@ -5331,6 +5665,7 @@ mod tests {
             streams: vec![StreamSpec {
                 tensor: 0,
                 row_advance: 2,
+                col_advance: 0,
             }],
             weight_off_step: 0,
             body: vec![inner],
@@ -5381,10 +5716,12 @@ mod tests {
                 StreamSpec {
                     tensor: 0,
                     row_advance: 1,
+                    col_advance: 0,
                 },
                 StreamSpec {
                     tensor: 1,
                     row_advance: 1,
+                    col_advance: 0,
                 },
             ],
             weight_off_step: 0,
@@ -5396,10 +5733,12 @@ mod tests {
                 StreamSpec {
                     tensor: 0,
                     row_advance: 2,
+                    col_advance: 0,
                 },
                 StreamSpec {
                     tensor: 1,
                     row_advance: 1,
+                    col_advance: 0,
                 },
             ],
             weight_off_step: 0,
@@ -5452,6 +5791,7 @@ mod tests {
             streams: vec![StreamSpec {
                 tensor: 0,
                 row_advance: 1,
+                col_advance: 0,
             }],
             weight_off_step: 0,
             body: vec![PrimOp::Vec(VecOp {
@@ -5477,6 +5817,7 @@ mod tests {
             streams: vec![StreamSpec {
                 tensor: 0,
                 row_advance: 2,
+                col_advance: 0,
             }],
             weight_off_step: 0,
             body: vec![inner],

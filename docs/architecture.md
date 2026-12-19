@@ -1239,12 +1239,18 @@ pub enum PrimOp {
           shift, in1_bits, in2_bits, out_bits, pos },
     Loop { count: u32, streams: Vec<StreamSpec>, weight_off_step: u32,
            body: Vec<PrimOp> },
-    // StreamSpec { tensor, row_advance }: an A8 stream tensor — the
-    // region whose flat row slice the body addresses at iteration t,
-    // advancing row_advance region rows per iteration on top of the base
-    // row inherited from the enclosing loop level (row_advance = 1 = one
-    // flat row per iteration; a packed head loop packs the per-head
-    // blocks and steps them with row_advance = the block's row count).
+    // StreamSpec { tensor, row_advance, col_advance }: an A8 stream
+    // tensor — the region the body addresses at iteration t, advancing
+    // either row_advance region rows or col_advance region-row columns
+    // per iteration on top of the base inherited from the enclosing loop
+    // level (row_advance = 1 = one flat row per iteration; a packed head
+    // loop packs the per-head blocks and steps them with row_advance =
+    // the block's row count; a column stream — the RoPE head loop — sets
+    // col_advance = the head block width and row_advance = 0: the body's
+    // (m, n) view is one column block of every region row, stepping by
+    // col_advance within the rows; the per-iteration DMA step is
+    // row_advance · stride + col_advance). Exactly one advance is
+    // non-zero.
     // weight_off_step: per-iteration element advance of the body
     // matmuls' weight b_off (a HeadSliced tensor's per-head block steps
     // by its block offset; 0 = iteration-invariant B block — the time
@@ -1727,9 +1733,17 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    per body matmul (the body zero-accumulates every matmul; cross-matmul
    C accumulation is inexpressible between iterations), with an A8 `a`
    and a **stream** `b` (a W-domain B would need a static W-load, an A8
-   re-pack B an in-frame A-load); a body `Vec` is `ScaleShift`/`Add`/
-   `Sub`/`Extend`/`Scale` only (the strip-scheduled kinds are unrollable
-   only outside a frame) and `vec_fit`-bounded. **Pre-loop one-shots**
+   re-pack B an in-frame A-load; a column-stream B bails — the
+   k-tiled body matmul lands with Phase 3c); a body `Vec` is
+   `ScaleShift`/`Add`/`Sub`/`Extend`/`Scale`/`RoPE` only (the
+   strip-scheduled kinds are unrollable only outside a frame) and
+   `vec_fit`-bounded. A body `RoPE` (the head loop) is in place
+   (`in1 == in2 == out`), rotates its column stream's (m, n) head
+   block at the iteration-0 column 0 (`off1 = off_out = 0` — the
+   column offset rides the frame stepping, `col_advance`), and bails
+   inside an enclosing frame (its bank one-shots emit directly into
+   the uop stream and would step with the enclosing frame; nested
+   RoPE lands with the Phase 5/6 bank design). **Pre-loop one-shots**
    (first-use order): each stream read is staged (an A-store of a resident
    tenant, if any) and its bank copy dropped — a bank-resident row cannot
    advance with the frame; the per-iteration stream DMAs read the region.
@@ -1762,12 +1776,17 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    (A-loaded per iteration into the src A bank, co-located *above* the
    dst tenant — the two A banks must differ) or a body-produced bank
    tenant read in place; `Extend` (resident A8 → C) and `Scale` (in place
-   on C) are the single-shot forms. **Framing:** with `count ≥ 2` the body
+   on C) are the single-shot forms; a body `RoPE` A-loads its column
+   stream's (m, n) head block into a partial tenant, rotates it in the
+   pipe (dst = src at the tenant's row offset), and A-stores it back —
+   both DMAs ride the frame (delta `col_advance`), and after the frame
+   the region is canonical (the tenant is dropped). **Framing:** with `count ≥ 2` the body
    rolls into one `LOOP_BEGIN(count, delta)` / `LOOP_END` frame. Every
    body DMA's address stepping is classified against the frame stack
    (`classify_dma`): a DMA rides frame `f` iff its tensor is a stream of
-   `f`'s level (step = `row_advance · stride`), and rides no other frame —
-   the uop's `flags[7:4]` EXCLUDE mask (doc §2.3) keeps the hardware's
+   `f`'s level (step = `row_advance · stride + col_advance` — a column
+   stream steps by its `col_advance` within the region rows), and rides
+   no other frame — the uop's `flags[7:4]` EXCLUDE mask (doc §2.3) keeps the hardware's
    `Σ iter_f · delta_f` equal to the golden's base-threaded offset; a DMA
    no pushed frame steps is iteration-invariant (`DMA_FRAME_STEP_NONE`
    when frames are active, the default 0 otherwise). Each frame's `delta`

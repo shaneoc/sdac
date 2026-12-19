@@ -139,10 +139,10 @@ pub struct VecOp {
     pub kv_mask: bool,
 }
 
-/// One stream tensor of a [`PrimOp::Loop`]: the A8 region whose flat row
-/// slice the body addresses at iteration `t`, advancing `row_advance`
-/// region rows per iteration on top of the base row inherited from the
-/// enclosing loop level.
+/// One stream tensor of a [`PrimOp::Loop`]: the A8 region the body
+/// addresses at iteration `t`, advancing either `row_advance` region rows
+/// or `col_advance` region-row columns per iteration, on top of the base
+/// inherited from the enclosing loop level.
 ///
 /// `row_advance = 1` is the flat contract: the region holds `count`
 /// consecutive rows (plus the enclosing levels' inherited base), and row
@@ -151,13 +151,25 @@ pub struct VecOp {
 /// (a head loop over per-head blocks of one region) sets `row_advance`
 /// to the block's row count, so the inner level's `row_advance = 1`
 /// sweeps the block's rows on top of the inherited base.
+///
+/// `col_advance` is the column-stream contract (the RoPE head loop): the
+/// body op's (m, n) view is one column block of every region row — at
+/// iteration `t` the view takes row `r`'s elements
+/// `[inherited_col + t·col_advance, + n)` — and `row_advance` is 0. The
+/// loop's per-iteration byte step for the stream's DMAs is
+/// `row_advance · stride + col_advance`; a column stream's block width
+/// `n` equals `col_advance` (the region's columns tile into `count`
+/// blocks). Exactly one of the two advances is non-zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamSpec {
     /// The A8 stream tensor.
     pub tensor: u32,
     /// Region rows advanced per iteration (1 = one flat row per
-    /// iteration).
+    /// iteration; 0 for a column stream).
     pub row_advance: u32,
+    /// Region-row columns advanced per iteration (the column-stream step
+    /// in A8 bytes/elements; 0 for a row stream).
+    pub col_advance: u32,
 }
 
 /// A loop: run `body` `count` times, with the `streams` tensors addressed
@@ -167,16 +179,21 @@ pub struct StreamSpec {
 /// scheduler rolls the body into one frame only when every body DMA steps
 /// by the same per-iteration byte delta (the frame's `delta`); the golden
 /// runs the body `count` times with the stream views below. Stream
-/// semantics (a stream tensor is an A8 region whose iteration row is a
+/// semantics (a row stream is an A8 region whose iteration row is a
 /// flat `cols`-element slice, re-shaped by the consuming op; the base row
-/// is the enclosing levels' inherited base + `t · row_advance`):
+/// is the enclosing levels' inherited base + `t · row_advance`; a column
+/// stream — the RoPE head loop — instead steps by `t · col_advance`
+/// columns within the region rows, its view being the (m, n) column
+/// block at that column of every row):
 ///
 /// - a body `MatMul` `a`/`b` operand: `A[i][j] = slice[i·k + j]` /
 ///   `B[i][j] = slice[i·n + j]` (`m·k`/`k·n` must equal the region's
 ///   `cols`); the `c` output can never be a stream (the C write addresses
 ///   bank (0,0) and cannot advance per iteration);
 /// - a body `Vec` `in1`/`in2`/`out` operand: the op's `m·n` region is the
-///   slice (`m·n` must equal `cols`);
+///   slice (`m·n` must equal `cols`) — for a column stream the op's `n`
+///   must equal `col_advance` and the view is the column block at
+///   `t · col_advance` of every region row;
 /// - a body `MatMul` with a non-stream `c` is fresh every iteration (base
 ///   0, zero-accumulate); accumulation is only within one iteration
 ///   (there is no C zero-init between iterations, doc §5.2);
