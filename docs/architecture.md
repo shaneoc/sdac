@@ -1249,9 +1249,12 @@ pub enum PrimOp {
     // matmuls' weight b_off (a HeadSliced tensor's per-head block steps
     // by its block offset; 0 = iteration-invariant B block — the time
     // loops); enclosing levels accumulate. Nested loops are legal in the
-    // Program (the golden executes them recursively, threading the
-    // inherited stream bases and weight offset); the v1 scheduler frames
-    // a single loop level (doc §5.2).
+    // Program and schedule recursively (the golden executes them too,
+    // threading the inherited stream bases and weight offset): each
+    // level pushes one hardware LOOP frame and every body DMA's address
+    // stepping is classified against the frame stack (doc §5.2). A
+    // non-zero weight_off_step is still rejected (the body's W-domain
+    // stepping lands with the head-loop lowerings).
     // A persistent KV-cache / state write (top-level only): store `m` rows
     // of `src` into the persistent `dst` region at row base = the runtime
     // pos_offset. The scheduler lowers it to a DmaStore with FLAG_KV_POS
@@ -1715,9 +1718,10 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   width-limited per strip (`rows = m_rows`, `cols = n_t'` words) into
   its slot at `(m_off, n_off)` (row pitch = the region stride); a
   narrow live C intermediate is never stored (it stays in its bank).
-- *loop op* (`PrimOp::Loop`, doc §5.1) — the v1 scheduler supports a
-   **single loop level** (nested loops are rejected here; the golden runs
-   them recursively). **Body class:** every body op is single-tile and
+- *loop op* (`PrimOp::Loop`, doc §5.1) — loop levels frame **recursively**
+   (a nested body `Loop` pushes its own `LOOP_BEGIN`/`LOOP_END` inside the
+   enclosing body, up to `LOOP_DEPTH` frames; the golden executes them the
+   same way). **Body class:** every body op is single-tile and
    in-bank — a body `MatMul` is one m/n/k tile at zero offsets with a
    C-domain `c` that is **narrow** (`n ≤ pe_cols`), non-stream, and unique
    per body matmul (the body zero-accumulates every matmul; cross-matmul
@@ -1759,10 +1763,30 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    dst tenant — the two A banks must differ) or a body-produced bank
    tenant read in place; `Extend` (resident A8 → C) and `Scale` (in place
    on C) are the single-shot forms. **Framing:** with `count ≥ 2` the body
-   rolls into one `LOOP_BEGIN(count, delta)` / `LOOP_END` frame only when
-   **every** body DMA steps by the same per-iteration byte `delta`
-   (`Body::uniform_delta`; the GDN body's stream DMAs all share
-   `beat_pad(d_h)`); `count == 1` emits the body unframed.
+   rolls into one `LOOP_BEGIN(count, delta)` / `LOOP_END` frame. Every
+   body DMA's address stepping is classified against the frame stack
+   (`classify_dma`): a DMA rides frame `f` iff its tensor is a stream of
+   `f`'s level (step = `row_advance · stride`), and rides no other frame —
+   the uop's `flags[7:4]` EXCLUDE mask (doc §2.3) keeps the hardware's
+   `Σ iter_f · delta_f` equal to the golden's base-threaded offset; a DMA
+   no pushed frame steps is iteration-invariant (`DMA_FRAME_STEP_NONE`
+   when frames are active, the default 0 otherwise). Each frame's `delta`
+   is the common step of its riders (`frame_delta`; mixed steps bail —
+   the riders must share one region pitch). `count == 1` emits the body
+   unframed (no frame; the enclosing frames still step its DMAs). The
+   single-level GDN body's DMAs are all stream DMAs riding the one frame
+   (masks 0, delta `beat_pad(d_h)`), so its encoding stays bit-identical
+   to the pre-mask schedules. **Nesting:** a nested level's one-shots
+   (stream staging, zero A-loads) emit into the enclosing frame's body —
+   they run per enclosing iteration, right before the nested frame, so a
+   tenant an enclosing body op produces is staged fresh every pass — and
+   a nested body with loop *state* bails (the golden persists the state
+   across the enclosing iterations, while a nested body's zero A-loads
+   would re-run per enclosing iteration; the per-head state reset lands
+   with the Phase-5 state design). A nested body may only write tensors
+   its own level streams or reads in place: the enclosing scans treat
+   nested levels as opaque, so a cross-level A8 write would be
+   misclassified as zero-initialised state (it bails).
 - *placement & evictions* — a new `rows`-row A tenant is placed in five
   tiers that mirror the legacy single-tenant eviction preference
   *exactly* (so every pre-existing schedule is byte-identical) before the

@@ -553,15 +553,19 @@ struct SubTile {
 #[derive(Debug, Clone, Default)]
 struct Body {
     uops: Vec<MicroOp>,
-    /// Per-iteration byte delta of each DMA, in emission order.
-    deltas: Vec<u32>,
+    /// Per-DMA frame-stepping records `(hardware frame, per-iteration
+    /// byte step)`, in emission order. A body DMA on a stream tensor
+    /// rides every frame whose level streams that tensor (step =
+    /// `row_advance · stride`); the frame deltas are the per-frame
+    /// common steps ([`frame_delta`]).
+    rides: Vec<(u32, u32)>,
 }
 
 impl Body {
     fn new() -> Self {
         Body {
             uops: Vec::new(),
-            deltas: Vec::new(),
+            rides: Vec::new(),
         }
     }
 
@@ -569,19 +573,107 @@ impl Body {
         self.uops.push(op);
     }
 
-    fn dma(&mut self, op: MicroOp, delta: u32) {
-        self.uops.push(op);
-        self.deltas.push(delta);
+    /// A body DMA with its per-frame stepping-exclude mask and the
+    /// `(frame, step)` records of the frames it rides (the frame deltas'
+    /// uniformity inputs).
+    fn dma(&mut self, op: MicroOp, mask: u8, rides: Vec<(u32, u32)>) {
+        self.uops.push(op.with_frame_mask(mask));
+        self.rides.extend(rides);
     }
 
-    /// The single per-iteration byte delta shared by every DMA, when all
-    /// DMAs agree (None: no DMAs, or they disagree).
-    fn uniform_delta(&self) -> Option<u32> {
-        self.deltas
-            .first()
-            .copied()
-            .filter(|d| self.deltas.iter().all(|x| x == d))
+    /// A uop-level loop probe DMA (the wide-strip per-row loops): the
+    /// per-row body rolls into a hardware loop only when every probe DMA
+    /// steps by the same byte delta ([`Body::uniform_step`]). These loops
+    /// are top-level — strip-scheduled kinds stay out of `PrimOp::Loop`
+    /// frames — so the DMA carries no frame mask.
+    fn dma_uop(&mut self, op: MicroOp, delta: u32) {
+        self.uops.push(op);
+        self.rides.push((0, delta));
     }
+
+    /// Every probe DMA steps by the same byte delta (and there is at
+    /// least one).
+    fn uniform_step(&self) -> bool {
+        !self.rides.is_empty() && self.rides.windows(2).all(|w| w[0].1 == w[1].1)
+    }
+}
+
+/// One loop level's frame context (the recursion's frame stack, outermost
+/// first): whether the level pushed a hardware frame, and its stream
+/// table.
+#[derive(Clone, Copy)]
+struct FrameCtx<'a> {
+    /// The hardware frame index the level pushed (`None`: `count == 1` —
+    /// the body runs once at the iteration-0 addresses, no frame; the
+    /// level's `row_advance` contributes nothing since only `t = 0`
+    /// runs).
+    frame: Option<u32>,
+    /// The level's streams (tensor -> `row_advance`).
+    streams: &'a [StreamSpec],
+}
+
+/// Classify one body DMA on stream tensor `t` (region row pitch
+/// `stride`) against the frame stack: the per-frame stepping-exclude
+/// mask (a DMA rides frame f iff its tensor is a stream of f's level —
+/// the hardware's `Σ iter_f · delta_f` over the non-excluded active
+/// frames must reproduce the golden's `Σ iter_f · row_advance_f ·
+/// stride` address offset) and the `(frame, step)` records of the frames
+/// it rides.
+///
+/// A DMA whose tensor rides no pushed frame is iteration-invariant:
+/// [`DMA_FRAME_STEP_NONE`](sdac_ir::microcode::DMA_FRAME_STEP_NONE) when
+/// frames are active (its address must never advance), the default `0`
+/// otherwise (no frames — bit-identical to the pre-mask encoding).
+/// Frame indices above the active depth are never set: an inactive frame
+/// holds `iter = 0`, so its term vanishes whatever its mask bit says —
+/// leaving the bits clear keeps the pre-existing single-level schedules
+/// bit-identical.
+fn classify_dma(frames: &[FrameCtx], t: u32, stride: u32) -> (u8, Vec<(u32, u32)>) {
+    let mut mask = 0u8;
+    let mut rides = Vec::new();
+    let mut n_active = 0u32;
+    for f in frames {
+        if let Some(fi) = f.frame {
+            n_active = fi + 1;
+            match f.streams.iter().find(|s| s.tensor == t) {
+                Some(s) => rides.push((fi, s.row_advance * stride)),
+                None => mask |= 1 << fi,
+            }
+        }
+    }
+    if rides.is_empty() {
+        if n_active > 0 {
+            // Iteration-invariant: exclude every active frame (the
+            // unshifted 0b1111 — `with_frame_mask` shifts it into the
+            // `DMA_FRAME_STEP_NONE` flag field).
+            return (0xf, rides);
+        }
+        // No frames anywhere: the default mask keeps the encoding
+        // bit-identical to the pre-mask schedules.
+        return (0, rides);
+    }
+    (mask, rides)
+}
+
+/// The per-iteration byte delta of hardware frame `frame`: the common
+/// step of every body DMA riding it ([`classify_dma`]'s records). A frame
+/// no DMA rides gets delta 0 (the term is unused); mixed steps bail — the
+/// lowering must give the riders one pitch (the plan's per-frame
+/// canonical-pitch rule).
+fn frame_delta(rides: &[(u32, u32)], frame: u32) -> Result<u32> {
+    let steps: Vec<u32> = rides
+        .iter()
+        .filter(|(f, _)| *f == frame)
+        .map(|&(_, s)| s)
+        .collect();
+    let uniform = steps.windows(2).all(|w| w[0] == w[1]);
+    ensure!(
+        uniform,
+        "the loop frame's DMAs do not step by one uniform per-iteration byte \
+         delta (frame {frame} steps: {steps:?}) — the body cannot be rolled \
+         into a hardware loop frame"
+    );
+    Ok(steps.first().copied().unwrap_or(0))
 }
 
 struct Ctx<'a> {
@@ -1603,7 +1695,7 @@ impl<'a> Ctx<'a> {
     /// `count` rows of the stream tensors, emitted as one hardware loop
     /// frame (`LOOP_BEGIN(count, delta)`/`LOOP_END`).
     ///
-    /// The v1 body class (each body op validated before anything emits):
+    /// The body class (each body op validated before anything emits):
     /// - `MatMul`: a single (m,n,k) tile with zero offsets, an A8 `a` that
     ///   is a full bank tenant at row 0 (the state or a body-produced A8
     ///   tensor — a body A-load of a non-stream region cannot ride the
@@ -1627,11 +1719,33 @@ impl<'a> Ctx<'a> {
     /// (the unproduced body reads — the golden resolves them to zero and
     /// the off-chip fill leaves their regions zero). The body is emitted
     /// once with the iteration-0 addresses into a [`Body`]; for `count >= 2`
-    /// every body DMA must step by the same per-iteration byte delta (the
-    /// frame's `delta`), else the loop is inexpressible (bail). For
-    /// `count == 1` the body runs unframed (the iteration-0 addresses are
-    /// exactly right).
-    fn loop_op(&mut self, i: usize, op: &PrimOp) -> Result<()> {
+    /// every body DMA riding this level's frame must step by the same
+    /// per-iteration byte delta (the frame's `delta`, [`frame_delta`]),
+    /// else the loop is inexpressible (bail). For `count == 1` the body
+    /// runs unframed (the iteration-0 addresses are exactly right).
+    ///
+    /// **Nesting** (plan Phase 3a): a body `Loop` op frames recursively
+    /// (`LOOP_BEGIN/END` per level, inner frames inside the enclosing
+    /// body). Every body DMA's address stepping is classified against the
+    /// frame stack ([`classify_dma`]): a DMA rides frame f iff its tensor
+    /// is a stream of f's level, and the per-frame delta must be uniform
+    /// across the frame's riders. A nested level's one-shots (stream
+    /// staging A-stores) emit into the enclosing frame's body — they run
+    /// per enclosing iteration, right before the nested frame, so a tenant
+    /// produced by an enclosing body op is staged fresh every pass. A
+    /// nested body with loop *state* bails (the per-head state reset — the
+    /// GDN head loop's need — lands with Phase 5's state design).
+    ///
+    /// Returns the body's frame-stepping records `(frame, step)` (this
+    /// level's DMAs plus every nested level's — the enclosing frames'
+    /// delta checks consume them).
+    fn loop_body(
+        &mut self,
+        i: usize,
+        op: &PrimOp,
+        frames: &[FrameCtx],
+        level: u32,
+    ) -> Result<Vec<(u32, u32)>> {
         let PrimOp::Loop {
             count,
             streams,
@@ -1646,17 +1760,30 @@ impl<'a> Ctx<'a> {
         // The v1 body class has no W-domain B (a body matmul's B must be a
         // stream, checked below), so there is no weight block for the
         // frame to step; the head-loop lowerings that need it land with
-        // the scheduler's nested framing (plan Phase 3).
+        // the scheduler's W-domain B stepping (plan Phase 3c).
         ensure!(
             *weight_off_step == 0,
             "op {i}: the v1 loop body has no W-domain B to step \
              (weight_off_step = {weight_off_step})"
         );
+        // This level's hardware frame index = the pushed frames above it
+        // (a count == 1 level pushes none); the mask/stepping classification
+        // and the frame delta key off it. The hardware holds LOOP_DEPTH
+        // frames (verify_loop_structure checks the emitted stream too).
+        let frame_idx = frames.iter().filter(|f| f.frame.is_some()).count() as u32;
         ensure!(
-            body.iter().all(|b| !matches!(b, PrimOp::Loop { .. })),
-            "op {i}: nested loops are not supported by the scheduler (the golden \
-             executes them; the v1 scheduler frames a single loop level)"
+            *count < 2 || frame_idx < sdac_ir::microcode::LOOP_DEPTH,
+            "op {i}: loop nesting exceeds LOOP_DEPTH ({} frames: op {i} would \
+             push frame {frame_idx}) — the unrolled lowering is the fallback",
+            sdac_ir::microcode::LOOP_DEPTH
         );
+        // The frame stack with this level appended (the body DMAs classify
+        // against the levels 0..=level).
+        let me = FrameCtx {
+            frame: (*count >= 2).then_some(frame_idx),
+            streams,
+        };
+        let all_frames: Vec<FrameCtx> = frames.iter().copied().chain(std::iter::once(me)).collect();
 
         // ---- validate the body; collect the body matmul C outputs -------
         let mut mm_c: Vec<u32> = Vec::new();
@@ -1810,7 +1937,59 @@ impl<'a> Ctx<'a> {
                         _ => unreachable!("filtered above"),
                     }
                 }
-                PrimOp::Loop { .. } => unreachable!("checked above"),
+                PrimOp::Loop {
+                    count: inner_count,
+                    streams: inner_streams,
+                    body: inner_body,
+                    ..
+                } => {
+                    // A nested level frames recursively (the inner
+                    // loop_body validates its own body, trip count and
+                    // frame depth included — its own entry gate keys off
+                    // the pushed-frame count).
+                    ensure!(
+                        *inner_count >= 1,
+                        "op {i}.{j}: nested loop trip count must be >= 1"
+                    );
+                    // The nested body may only write tensors its own
+                    // level consumes: a stream (the per-iteration
+                    // write-back) or a tensor the body reads in place
+                    // (the GDN body's `p8`). An A8 write nothing in the
+                    // body reads would cross the level boundary — and
+                    // the enclosing scans treat nested levels as opaque,
+                    // so an enclosing reader would misclassify the
+                    // tensor as zero-initialised state. Cross-level
+                    // tensor dataflow lands with Phase 6's staging
+                    // loops.
+                    let inner_stream_ids: Vec<u32> =
+                        inner_streams.iter().map(|s| s.tensor).collect();
+                    let mut inner_reads: Vec<u32> = Vec::new();
+                    for bop in inner_body {
+                        match bop {
+                            PrimOp::MatMul(mm) => inner_reads.push(mm.a),
+                            PrimOp::Vec(v) => {
+                                inner_reads
+                                    .extend([v.in1, v.in2].into_iter().filter(|&t| t != NO_TENSOR));
+                            }
+                            PrimOp::Loop { .. } | PrimOp::CacheWrite(_) => {}
+                        }
+                    }
+                    for bop in inner_body {
+                        if let PrimOp::Vec(v) = bop {
+                            let out_t = self.program.tensor(v.out)?;
+                            ensure!(
+                                out_t.domain != Domain::A8
+                                    || inner_stream_ids.contains(&v.out)
+                                    || inner_reads.contains(&v.out),
+                                "op {i}.{j}: the nested loop body writes `{}` (A8), \
+                                 which no body op reads — a cross-level tensor \
+                                 dataflow is not supported yet (it lands with the \
+                                 Phase 6 staging loops)",
+                                out_t.name
+                            );
+                        }
+                    }
+                }
                 PrimOp::CacheWrite(_) => {
                     bail!("op {i}.{j}: CacheWrite is a top-level op (not a loop-body op)")
                 }
@@ -1866,7 +2045,10 @@ impl<'a> Ctx<'a> {
                     .filter(|&t| t != NO_TENSOR)
                     .filter(|&t| self.program.tensor(t).is_ok_and(|x| x.domain == Domain::A8))
                     .collect(),
-                PrimOp::Loop { .. } => unreachable!("checked above"),
+                // A nested level is opaque here: its tensors (streams,
+                // state, body intermediates) are the inner level's concern
+                // — the inner loop_body runs its own scans on its own body.
+                PrimOp::Loop { .. } => Vec::new(),
                 PrimOp::CacheWrite(_) => unreachable!("validated above"),
             };
             for &t in &a8_reads {
@@ -1908,6 +2090,23 @@ impl<'a> Ctx<'a> {
                 self.cfg.a_slice_depth()
             );
         }
+        // A nested level with state bails: the golden persists a state
+        // tensor across the enclosing levels' iterations (it is zeroed
+        // once, on its first read), while a nested body's one-shot zero
+        // A-loads would run per enclosing iteration (they emit into the
+        // enclosing frame's body) — the two disagree. The per-head state
+        // reset the GDN head loop needs (state as a head-level stream, or
+        // an explicit per-iteration reset) lands with Phase 5's state
+        // design.
+        ensure!(
+            level == 0 || state.is_empty(),
+            "op {i}: a nested loop body with loop state is not supported yet \
+             (the golden persists the state across the enclosing iterations; the \
+             per-head state reset lands with Phase 5's state design)"
+        );
+        // This level's slice of the loop-live set (the enclosing levels'
+        // live state stays below it; the end-of-frame truncate restores it).
+        let live_start = self.loop_live.len();
 
         // ---- pre-loop one-shots -------------------------------------------
         // Body-read streams (first-use order): stage the region — A-store a
@@ -1919,7 +2118,9 @@ impl<'a> Ctx<'a> {
             let operands = match b {
                 PrimOp::MatMul(mm) => [mm.a, mm.b],
                 PrimOp::Vec(v) => [v.in1, v.in2],
-                PrimOp::Loop { .. } => unreachable!(),
+                // A nested level is opaque here (its streams are staged
+                // by the inner level's own scan).
+                PrimOp::Loop { .. } => [NO_TENSOR; 2],
                 PrimOp::CacheWrite(_) => unreachable!("validated above"),
             };
             for &t in operands.iter().filter(|&&t| t != NO_TENSOR) {
@@ -1982,27 +2183,42 @@ impl<'a> Ctx<'a> {
         let mut body_uops = Body::new();
         for (j, b) in body.iter().enumerate() {
             match b {
-                PrimOp::MatMul(mm) => self.body_matmul(i, j, mm, &mut body_uops)?,
-                PrimOp::Vec(v) => self.body_vec(i, j, v, &mut body_uops, streams)?,
-                PrimOp::Loop { .. } => unreachable!("checked above"),
+                PrimOp::MatMul(mm) => self.body_matmul(i, j, mm, &mut body_uops, &all_frames)?,
+                PrimOp::Vec(v) => self.body_vec(i, j, v, &mut body_uops, streams, &all_frames)?,
+                PrimOp::Loop { .. } => {
+                    // The nested level frames recursively: its one-shots
+                    // (stream staging) and its LOOP_BEGIN/body/LOOP_END all
+                    // emit into the ENCLOSING frame's body — they run per
+                    // enclosing iteration, right before the nested frame,
+                    // so a tenant an enclosing body op produces is staged
+                    // fresh every pass (a stream the enclosing levels
+                    // staged before the nest needs no one-shot at all).
+                    // Redirect the uop stream for the duration of the
+                    // nested emission and append the captured segment.
+                    let saved = std::mem::take(&mut self.uops);
+                    let res = self.loop_body(i, b, &all_frames, level + 1);
+                    let frame_uops = std::mem::replace(&mut self.uops, saved);
+                    body_uops.uops.extend(frame_uops);
+                    body_uops.rides.extend(res?);
+                }
                 PrimOp::CacheWrite(_) => unreachable!("validated above"),
             }
         }
 
         // ---- frame ----------------------------------------------------------
         if *count >= 2 {
-            let delta = body_uops.uniform_delta().ok_or_else(|| {
-                anyhow!(
-                    "op {i}: the loop body's DMAs do not step by one uniform \
-                     per-iteration byte delta — the body cannot be rolled into a \
-                     hardware loop (v1)"
-                )
-            })?;
+            // This level's frame delta: the common per-iteration byte
+            // step of every body DMA (this level's and every nested
+            // level's) riding it.
+            let delta = frame_delta(&body_uops.rides, frame_idx)?;
             self.uops.push(MicroOp::loop_begin(*count, delta));
             self.uops.extend(body_uops.uops);
             self.uops.push(MicroOp::loop_end());
         } else {
-            // count == 1: the body runs once at the iteration-0 addresses.
+            // count == 1: the body runs once at the iteration-0 addresses
+            // (no frame; the level's row_advance contributes nothing —
+            // only t = 0 runs — but the enclosing frames still step the
+            // body DMAs, which the classification above recorded).
             self.uops.extend(body_uops.uops);
         }
         // Cached GDN: persist the updated loop state. A persistent state
@@ -2027,8 +2243,18 @@ impl<'a> Ctx<'a> {
             };
             self.a_store(s, b, row_off)?;
         }
-        self.loop_live.clear();
-        Ok(())
+        // Drop only THIS level's loop-live state (a nested level sees the
+        // enclosing levels' live state while its body emits — the
+        // truncate keeps it resident across the enclosing frame).
+        self.loop_live.truncate(live_start);
+        Ok(body_uops.rides)
+    }
+
+    /// The top-level `PrimOp::Loop` entry (doc §5.2): no enclosing frames,
+    /// level 0. The nested levels frame recursively via
+    /// [`Ctx::loop_body`].
+    fn loop_op(&mut self, i: usize, op: &PrimOp) -> Result<()> {
+        self.loop_body(i, op, &[], 0).map(|_| ())
     }
 
     /// One body `MatMul` (doc §5.2): the A operand must be a full tenant at
@@ -2037,7 +2263,14 @@ impl<'a> Ctx<'a> {
     /// iteration (one region row re-shaped to (k, n): row `i` of the bank
     /// takes slice bytes `[i*n, i*n+n)` — stride `n` in the region); the C
     /// zero-accumulates (fresh every iteration).
-    fn body_matmul(&mut self, i: usize, j: usize, mm: &MatMul, body: &mut Body) -> Result<()> {
+    fn body_matmul(
+        &mut self,
+        i: usize,
+        j: usize,
+        mm: &MatMul,
+        body: &mut Body,
+        frames: &[FrameCtx],
+    ) -> Result<()> {
         let a_t = self.program.tensor(mm.a)?;
         let (a_bank, a_off) = match self.bank_of_a(mm.a) {
             Some((b, true, off)) => (b, off),
@@ -2064,11 +2297,14 @@ impl<'a> Ctx<'a> {
         self.evict_c(c_bank, i)?;
         self.evict_w(w_bank)?;
         // The stream B row-t W-load (the frame steps the address by the
-        // region's row pitch per iteration).
+        // region's row pitch per iteration; the classification records
+        // the frames the B tensor rides — a stream of an enclosing level
+        // steps with them too).
         let b_region = self
             .plan
             .region(mm.b)
             .ok_or_else(|| anyhow!("op {i}.{j}: body stream B tensor {} has no region", mm.b))?;
+        let (mask, rides) = classify_dma(frames, mm.b, b_region.stride);
         body.dma(
             MicroOp::dma_load_shape(
                 w_bank,
@@ -2077,7 +2313,8 @@ impl<'a> Ctx<'a> {
                 mm.n as u16,
                 mm.n as u16,
             ),
-            b_region.stride,
+            mask,
+            rides,
         );
         // Zero-accumulate: the body C is fresh every iteration (doc §5.2).
         body.vec(MicroOp::compute(
@@ -2113,6 +2350,7 @@ impl<'a> Ctx<'a> {
         v: &VecOp,
         body: &mut Body,
         streams: &[StreamSpec],
+        frames: &[FrameCtx],
     ) -> Result<()> {
         match v.kind {
             // C read (src C bank) -> A write: the out tenant is placed by
@@ -2160,6 +2398,7 @@ impl<'a> Ctx<'a> {
                     // (rows = m, cols = n, stride = n): bank row `off+r`
                     // (the op's r-th output row, n bytes) packs into the
                     // region bytes [t*stride + r*n, ... + n) — region row t.
+                    let (mask, rides) = classify_dma(frames, v.out, region.stride);
                     body.dma(
                         MicroOp::dma_store_shape(
                             dst,
@@ -2169,7 +2408,8 @@ impl<'a> Ctx<'a> {
                             v.n as u16,
                         )
                         .with_row_off_a(off as u16),
-                        region.stride,
+                        mask,
+                        rides,
                     );
                     self.ext_written[v.out as usize] = true;
                 } else {
@@ -2205,6 +2445,7 @@ impl<'a> Ctx<'a> {
                             v.m
                         )
                     })?;
+                    let (mask, rides) = classify_dma(frames, v.in1, in1_region.stride);
                     body.dma(
                         MicroOp::dma_load_shape(
                             src,
@@ -2214,7 +2455,8 @@ impl<'a> Ctx<'a> {
                             v.n as u16,
                         )
                         .with_row_off_a(off as u16),
-                        in1_region.stride,
+                        mask,
+                        rides,
                     );
                     self.upsert_a_tenant(src, v.in1, false, off, v.m);
                     off
@@ -2981,7 +3223,7 @@ impl<'a> Ctx<'a> {
                 let col = s * n_s;
                 let cols = (n - col).min(n_s);
                 let addr = region.elem_off(cfg, row, col);
-                b.dma(
+                b.dma_uop(
                     MicroOp::dma_load_shape(c_bank, addr, 1, cols as u16, region.stride as u16),
                     delta,
                 );
@@ -3010,7 +3252,7 @@ impl<'a> Ctx<'a> {
                 let col = s * n_s;
                 let cols = (n - col).min(n_s);
                 let addr = region.elem_off(cfg, row, col);
-                b.dma(
+                b.dma_uop(
                     MicroOp::dma_load_shape(c_bank, addr, 1, cols as u16, region.stride as u16),
                     delta,
                 );
@@ -3024,7 +3266,7 @@ impl<'a> Ctx<'a> {
                     cols as u16,
                 ));
                 let saddr = region.elem_off(cfg, row, col);
-                b.dma(
+                b.dma_uop(
                     MicroOp::dma_store_shape(c_bank, saddr, 1, cols as u16, region.stride as u16),
                     delta,
                 );
@@ -3033,7 +3275,7 @@ impl<'a> Ctx<'a> {
         };
         // Roll the per-row body into one loop (every DMA shares `delta`).
         let probe = build(0);
-        if count >= 2 && probe.uniform_delta().is_some() {
+        if count >= 2 && probe.uniform_step() {
             self.uops.push(MicroOp::loop_begin(count, delta));
             self.uops.extend(probe.uops);
             self.uops.push(MicroOp::loop_end());
@@ -3122,7 +3364,7 @@ impl<'a> Ctx<'a> {
                 let col = s * n_s;
                 let cols = (n - col).min(n_s);
                 let caddr = c_region.elem_off(cfg, row, col);
-                b.dma(
+                b.dma_uop(
                     MicroOp::dma_load_shape(c_bank, caddr, 1, cols as u16, c_region.stride as u16),
                     c_region.stride,
                 );
@@ -3141,7 +3383,7 @@ impl<'a> Ctx<'a> {
                 let col = s * n_s;
                 let cols = (n - col).min(n_s);
                 let caddr = c_region.elem_off(cfg, row, col);
-                b.dma(
+                b.dma_uop(
                     MicroOp::dma_load_shape(c_bank, caddr, 1, cols as u16, c_region.stride as u16),
                     c_region.stride,
                 );
@@ -3170,7 +3412,7 @@ impl<'a> Ctx<'a> {
                 let col = s * n_s;
                 let cols = (n - col).min(n_s);
                 let caddr = c_region.elem_off(cfg, row, col);
-                b.dma(
+                b.dma_uop(
                     MicroOp::dma_load_shape(c_bank, caddr, 1, cols as u16, c_region.stride as u16),
                     c_region.stride,
                 );
@@ -3184,7 +3426,7 @@ impl<'a> Ctx<'a> {
                     cols as u16,
                 ));
                 let aaddr = a_region.elem_off(cfg, row, col);
-                b.dma(
+                b.dma_uop(
                     MicroOp::dma_store_shape(a_bank, aaddr, 1, cols as u16, a_region.stride as u16),
                     a_region.stride,
                 );
@@ -3192,7 +3434,7 @@ impl<'a> Ctx<'a> {
             b
         };
         let probe = build(0);
-        if count >= 2 && rollable && probe.uniform_delta().is_some() {
+        if count >= 2 && rollable && probe.uniform_step() {
             self.uops.push(MicroOp::loop_begin(count, delta));
             self.uops.extend(probe.uops);
             self.uops.push(MicroOp::loop_end());
@@ -4744,6 +4986,16 @@ mod tests {
             })
             .expect("the GDN loop");
         assert_eq!(streams.len(), 4, "q8, k8n, v8, o8");
+        // Phase 3a bit-identity: every body DMA of a single-level loop
+        // is a stream DMA riding the one frame — the stepping masks stay
+        // 0, so the encoding is unchanged from the pre-mask schedules
+        // (the deltas above are the same too).
+        assert!(
+            body.iter()
+                .filter(|u| u.kind == UopKind::DmaLoad || u.kind == UopKind::DmaStore)
+                .all(|u| u.frame_mask() == 0),
+            "the single-level GDN body DMAs carry no frame exclusions: {body:?}"
+        );
     }
 
     /// A hand-built single-level loop (the Phase 2 golden nested test
@@ -4810,34 +5062,452 @@ mod tests {
         assert!(err.contains("weight_off_step"), "{err}");
     }
 
+    /// Phase 3a: nested loop levels frame recursively. An outer level
+    /// (head-like, `row_advance = 2`) wraps an inner level (time-like,
+    /// `row_advance = 1`); both stream `x`, only the inner streams `y`.
+    /// The emitted stream carries two LOOP_BEGINs (outer first): the outer
+    /// frame steps `x` by 2 region rows per iteration (delta = 2·stride),
+    /// the inner frame steps `x` and `y` by 1 row (delta = stride). The
+    /// body A-stores carry the per-frame stepping masks: `x` rides both
+    /// frames (mask 0), `y` rides only the inner frame (mask 0b0001 — the
+    /// outer frame excluded, so its address never advances with the head
+    /// step).
+    ///
+    /// `x` and `y` are both plain A8 tensors (ASlot regions, beat-padded
+    /// pitch — the per-frame canonical pitch the frame deltas require)
+    /// written only by the body; the top-level matmul consumes the model
+    /// input `u` (a Dense region) into the narrow live C `c` the body
+    /// ScaleShifts read in their C bank.
     #[test]
-    fn scheduler_rejects_nested_loops() {
-        // Nesting is golden-only in Phase 2: the hardware frames and the
-        // golden executor handle it, but the scheduler's single-level
-        // body framing does not yet (plan Phase 3).
-        let mut inner = dot_loop_program(0);
-        let inner_op = inner.subroutines[0].ops.pop().expect("one op");
+    fn nested_loops_frame_recursively() {
+        let tensors = vec![
+            Tensor::new(0, "x", 4, 2, 8, Domain::A8),
+            Tensor::new(1, "y", 4, 2, 8, Domain::A8),
+            Tensor::new(2, "w", 1, 4, 8, Domain::W),
+            Tensor::new(3, "c", 1, 4, 32, Domain::C),
+            Tensor::new(4, "u", 1, 1, 8, Domain::A8),
+        ];
+        let ss = |out: u32| {
+            PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1: 3,
+                in2: NO_TENSOR,
+                out,
+                m: 1,
+                n: 2,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            })
+        };
+        let inner = PrimOp::Loop {
+            count: 2,
+            streams: vec![
+                StreamSpec {
+                    tensor: 0,
+                    row_advance: 1,
+                },
+                StreamSpec {
+                    tensor: 1,
+                    row_advance: 1,
+                },
+            ],
+            weight_off_step: 0,
+            body: vec![ss(0), ss(1)],
+        };
+        let outer = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 2,
+            }],
+            weight_off_step: 0,
+            body: vec![inner],
+        };
         let p = Program::single(
             "nested",
             7,
-            inner.tensors,
-            vec![PrimOp::Loop {
-                count: 2,
-                streams: vec![StreamSpec {
+            tensors,
+            vec![
+                PrimOp::MatMul(MatMul {
+                    a: 4,
+                    b: 2,
+                    c: 3,
+                    m: 1,
+                    n: 4,
+                    k: 1,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: Precision::Int8,
+                }),
+                outer,
+            ],
+            4,
+            0,
+        );
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let s = schedule(&p, &plan, &e2e_cfg()).expect("schedules");
+        s.verify(&e2e_cfg()).expect("legal");
+        // The A8 region row pitch: 2 bytes beat-padded to the 64-bit bus.
+        let stride = crate::plan::beat_pad(&e2e_cfg(), 2);
+        assert_eq!(stride, 8);
+        // Two frames: the outer level first, then the inner.
+        let lbs: Vec<usize> = (0..s.uops.len())
+            .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
+            .collect();
+        assert_eq!(lbs.len(), 2, "one frame per level: {:?}", s.uops);
+        assert_eq!(s.uops[lbs[0]].len, 2, "outer trip count");
+        assert_eq!(
+            s.uops[lbs[0]].ext_addr,
+            2 * stride,
+            "the outer frame steps x by row_advance 2 rows"
+        );
+        assert_eq!(s.uops[lbs[1]].len, 2, "inner trip count");
+        assert_eq!(
+            s.uops[lbs[1]].ext_addr, stride,
+            "the inner frame steps x and y by 1 row"
+        );
+        // The inner body: two ScaleShifts, each followed by its stream
+        // A-store. x rides both frames (mask 0); y rides only the inner
+        // frame (mask 0b0001 — the outer frame excluded).
+        let rest = &s.uops[lbs[1] + 1..];
+        let le = rest
+            .iter()
+            .position(|u| u.kind == UopKind::LoopEnd)
+            .expect("the inner frame closes")
+            + 1;
+        let body = &rest[..le - 1];
+        assert_eq!(
+            body.len(),
+            4,
+            "2 vec ops + 2 A-stores, nothing else: {body:?}"
+        );
+        let stores: Vec<&MicroOp> = body
+            .iter()
+            .filter(|u| u.kind == UopKind::DmaStore)
+            .collect();
+        assert_eq!(stores.len(), 2, "one A-store per stream out: {body:?}");
+        assert_eq!(stores[0].frame_mask(), 0, "x rides both frames");
+        assert_eq!(
+            stores[1].frame_mask(),
+            0b0001,
+            "y excludes the outer (head) frame"
+        );
+    }
+
+    /// [`classify_dma`]: the per-frame stepping-exclude mask and the ride
+    /// records, over the mask/ride combinations the frame stack produces.
+    #[test]
+    fn classify_dma_masks_and_rides() {
+        let outer_streams = [StreamSpec {
+            tensor: 0,
+            row_advance: 2,
+        }];
+        let inner_streams = [
+            StreamSpec {
+                tensor: 0,
+                row_advance: 1,
+            },
+            StreamSpec {
+                tensor: 1,
+                row_advance: 1,
+            },
+        ];
+        let frames = [
+            FrameCtx {
+                frame: Some(0),
+                streams: &outer_streams,
+            },
+            FrameCtx {
+                frame: Some(1),
+                streams: &inner_streams,
+            },
+        ];
+        // x rides both frames: no exclusion; step = row_advance · stride.
+        let (mask, rides) = classify_dma(&frames, 0, 8);
+        assert_eq!(mask, 0, "a both-frames rider excludes nothing");
+        assert_eq!(rides, vec![(0, 16), (1, 8)]);
+        // y rides only the inner frame: the outer frame excluded (bit 0).
+        let (mask, rides) = classify_dma(&frames, 1, 8);
+        assert_eq!(mask, 0b0001);
+        assert_eq!(rides, vec![(1, 8)]);
+        // An unstreamed tensor under active frames: iteration-invariant —
+        // every frame excluded (the unshifted DMA_FRAME_STEP_NONE).
+        let (mask, rides) = classify_dma(&frames, 7, 8);
+        assert_eq!(mask, 0xf);
+        assert!(rides.is_empty());
+        // No frames at all (a count == 1 top level): the default mask 0
+        // keeps the pre-mask encoding bit-identical.
+        let (mask, rides) = classify_dma(&[], 0, 8);
+        assert_eq!(mask, 0);
+        assert!(rides.is_empty());
+        // A count == 1 level pushes no frame: a tensor streamed only by
+        // it rides no pushed frame — invariant under the outer one.
+        let one = [FrameCtx {
+            frame: Some(0),
+            streams: &outer_streams,
+        }];
+        let (mask, rides) = classify_dma(&one, 1, 8);
+        assert_eq!(mask, 0xf, "y rides no pushed frame under one level");
+        assert!(rides.is_empty());
+    }
+
+    /// [`frame_delta`]: the common per-iteration step of a frame's riders.
+    #[test]
+    fn frame_delta_uniform_mixed_empty() {
+        let rides = vec![(0, 16), (1, 8), (1, 8)];
+        assert_eq!(frame_delta(&rides, 0).expect("uniform"), 16);
+        assert_eq!(frame_delta(&rides, 1).expect("uniform"), 8);
+        // A frame no DMA rides: delta 0 (the term is unused).
+        assert_eq!(frame_delta(&rides, 2).expect("no riders"), 0);
+        // Mixed steps: the loop is inexpressible — the riders must share
+        // one pitch (the plan's per-frame canonical-pitch rule).
+        let mixed = vec![(0, 16), (0, 8)];
+        let err = frame_delta(&mixed, 0).expect_err("must bail").to_string();
+        assert!(err.contains("do not step by one uniform"), "{err}");
+    }
+
+    /// A nested body with loop *state* bails (plan Phase 3a): the golden
+    /// persists the state across the enclosing iterations (zeroed once,
+    /// on its first read), while a nested body's one-shot zero A-loads
+    /// would run per enclosing iteration — the two disagree. The inner
+    /// body's matmul A (`z`) is an unproduced A8 read: the state.
+    #[test]
+    fn nested_loop_body_with_state_bails() {
+        let tensors = vec![
+            Tensor::new(0, "x", 4, 2, 8, Domain::A8),
+            Tensor::new(1, "z", 1, 2, 8, Domain::A8),
+            Tensor::new(2, "c", 1, 2, 32, Domain::C),
+            Tensor::new(3, "u", 1, 1, 8, Domain::A8),
+        ];
+        let inner = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 1,
+            }],
+            weight_off_step: 0,
+            body: vec![
+                PrimOp::MatMul(MatMul {
+                    a: 1,
+                    b: 0,
+                    c: 2,
+                    m: 1,
+                    n: 2,
+                    k: 1,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: Precision::Int8,
+                }),
+                PrimOp::Vec(VecOp {
+                    kind: VecKind::ScaleShift,
+                    in1: 2,
+                    in2: NO_TENSOR,
+                    out: 0,
+                    m: 1,
+                    n: 2,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
+                    shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+                    in1_bits: 32,
+                    in2_bits: 0,
+                    out_bits: 8,
+                    pos: 0,
+                    kv_mask: false,
+                }),
+            ],
+        };
+        let outer = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 2,
+            }],
+            weight_off_step: 0,
+            body: vec![inner],
+        };
+        let p = Program::single("nested-state", 7, tensors, vec![outer], 3, 0);
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let err = schedule(&p, &plan, &e2e_cfg())
+            .expect_err("must bail")
+            .to_string();
+        assert!(err.contains("nested loop body with loop state"), "{err}");
+    }
+
+    /// A frame whose riders do not share one per-iteration byte step
+    /// bails (the loop is inexpressible): the outer level streams `x` at
+    /// 2 rows and `y` at 1 row — both pitch-8 regions — so frame 0 would
+    /// have to step 16 and 8 at once.
+    #[test]
+    fn mixed_frame_delta_bails() {
+        let tensors = vec![
+            Tensor::new(0, "x", 4, 2, 8, Domain::A8),
+            Tensor::new(1, "y", 4, 2, 8, Domain::A8),
+            Tensor::new(2, "w", 1, 4, 8, Domain::W),
+            Tensor::new(3, "c", 1, 4, 32, Domain::C),
+            Tensor::new(4, "u", 1, 1, 8, Domain::A8),
+        ];
+        let ss = |out: u32| {
+            PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1: 3,
+                in2: NO_TENSOR,
+                out,
+                m: 1,
+                n: 2,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            })
+        };
+        let inner = PrimOp::Loop {
+            count: 2,
+            streams: vec![
+                StreamSpec {
+                    tensor: 0,
+                    row_advance: 1,
+                },
+                StreamSpec {
+                    tensor: 1,
+                    row_advance: 1,
+                },
+            ],
+            weight_off_step: 0,
+            body: vec![ss(0), ss(1)],
+        };
+        let outer = PrimOp::Loop {
+            count: 2,
+            streams: vec![
+                StreamSpec {
                     tensor: 0,
                     row_advance: 2,
-                }],
-                weight_off_step: 0,
-                body: vec![inner_op],
-            }],
-            0,
+                },
+                StreamSpec {
+                    tensor: 1,
+                    row_advance: 1,
+                },
+            ],
+            weight_off_step: 0,
+            body: vec![inner],
+        };
+        let p = Program::single(
+            "mixed",
+            7,
+            tensors,
+            vec![
+                PrimOp::MatMul(MatMul {
+                    a: 4,
+                    b: 2,
+                    c: 3,
+                    m: 1,
+                    n: 4,
+                    k: 1,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: Precision::Int8,
+                }),
+                outer,
+            ],
+            4,
             0,
         );
         let plan = build_plan(&p, &e2e_cfg()).expect("plans");
         let err = schedule(&p, &plan, &e2e_cfg())
             .expect_err("must bail")
             .to_string();
-        assert!(err.contains("nested loops"), "{err}");
+        assert!(err.contains("do not step by one uniform"), "{err}");
+    }
+
+    /// A nested body writing an A8 tensor its level neither streams nor
+    /// reads bails (the cross-level write gate): the enclosing scans
+    /// treat nested levels as opaque, so an enclosing reader would
+    /// misclassify the tensor as zero-initialised state.
+    #[test]
+    fn cross_level_write_bails() {
+        let tensors = vec![
+            Tensor::new(0, "x", 4, 2, 8, Domain::A8),
+            Tensor::new(1, "w8", 4, 2, 8, Domain::A8),
+            Tensor::new(2, "c", 1, 4, 32, Domain::C),
+            Tensor::new(3, "w", 1, 4, 8, Domain::W),
+            Tensor::new(4, "u", 1, 1, 8, Domain::A8),
+        ];
+        let inner = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 1,
+            }],
+            weight_off_step: 0,
+            body: vec![PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1: 2,
+                in2: NO_TENSOR,
+                out: 1,
+                m: 1,
+                n: 2,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            })],
+        };
+        let outer = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 2,
+            }],
+            weight_off_step: 0,
+            body: vec![inner],
+        };
+        let p = Program::single(
+            "xlevel",
+            7,
+            tensors,
+            vec![
+                PrimOp::MatMul(MatMul {
+                    a: 4,
+                    b: 3,
+                    c: 2,
+                    m: 1,
+                    n: 4,
+                    k: 1,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: Precision::Int8,
+                }),
+                outer,
+            ],
+            4,
+            0,
+        );
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let err = schedule(&p, &plan, &e2e_cfg())
+            .expect_err("must bail")
+            .to_string();
+        assert!(err.contains("cross-level tensor"), "{err}");
     }
 
     /// A hand-built cached program: mm -> SS quantize -> CacheWrite into a

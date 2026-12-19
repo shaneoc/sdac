@@ -200,10 +200,9 @@ pub enum PrimOp {
         /// `b_off`.
         weight_off_step: u32,
         /// The body ops (a flat list of `MatMul`/`Vec`/`Loop`; nested
-        /// loops are legal in the Program — the golden executes them
-        /// recursively, threading this level's stream bases and weight
-        /// offset into the inner frame — but the v1 scheduler frames a
-        /// single loop level, doc §5.2).
+        /// loops are legal in the Program — the golden and the scheduler
+        /// both execute them recursively, threading this level's stream
+        /// bases and weight offset into the inner frame, doc §5.2).
         body: Vec<PrimOp>,
     },
     /// A persistent KV-cache / state write (see [`CacheWrite`]). Top-level
