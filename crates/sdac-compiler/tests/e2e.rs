@@ -599,8 +599,10 @@ fn e2e_mixed_precision_bit_exact() -> Result<()> {
 /// The first layer rotates the full head (rope_dim = 4) at pos = row;
 /// the second is Qwen-style partial RoPE (rope_dim = 2) with a position
 /// offset of 3, so each head's trailing pair passes through untouched.
-/// The quantizing ScaleShift after the matmul plus the two single-shot
-/// in-place A-bank rotations must stay bit-exact vs the golden.
+/// Each RoPE layer lowers to ONE head loop (a column stream stepping the
+/// per-head (m, d_h) blocks — plan Phase 4), so the quantizing ScaleShift
+/// after the matmul plus the two looped in-place A-bank rotations must
+/// stay bit-exact vs the golden.
 #[test]
 fn e2e_rope_standalone_full_and_partial_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![

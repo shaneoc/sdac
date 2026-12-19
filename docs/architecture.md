@@ -1407,10 +1407,14 @@ evictions). In-place ops use `out == in1`. Lowerings:
   next matmul), `Y32 = h8·W_down` (m×k×n), and the final quantizing
   `ScaleShift(shift_to_bits(n,8))` -> the m×k `y8` output (the
   residual-friendly m×k shape).
-- `RoPE{m,d,heads,rope_dim,pos_offset}` (standalone; in: m×d A8) -> per
-  head `h`, one single-shot `Vec RoPE` on the head sub-view
-  (n = d_h, `off1 = h·d_h`, `off2 = rope_dim`, `pos = pos_offset`;
-  position = region row + pos_offset — doc §4.3).
+- `RoPE{m,d,heads,rope_dim,pos_offset}` (standalone; in: m×d A8) ->
+  **one head loop** (`Loop { count: heads, streams: [(a, row_advance 0,
+  col_advance d_h), weight_off_step: 0, body ]`): the body is a single
+  single-shot `Vec RoPE` on the head's column block (n = d_h, `off1 =
+  off_out = 0` — the column offset rides the frame stepping, `off2 =
+  rope_dim`, `pos = pos_offset`; position = region row + pos_offset —
+  doc §4.3). The uop count is O(1) in `heads` (one frame + one 3-uop
+  body), not `heads` unrolled rotations.
 - `ResidualSave{slot}` / `ResidualAdd{slot}` (slot-only, shape-
   preserving) -> the save resolves the running activation to the A-bank
   byte domain (`ensure_a8`) and pins it in the scheduler's slot table

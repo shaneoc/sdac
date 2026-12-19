@@ -491,27 +491,42 @@ fn lower_layer_sequence(
                 let m = m_override.unwrap_or(*m);
                 let a = ensure_a8(&mut tensors, &mut ops, cur, cur_k, &format!("ax{li}"))?;
                 let d_h = *d / *heads;
-                for h in 0..*heads {
-                    // In-place rotation of head h's (m, d_h) sub-view at
-                    // column h·d_h of the shared (m, d) A8 tensor.
-                    ops.push(PrimOp::Vec(VecOp {
+                // One head loop over the shared (m, d) A8 tensor: a
+                // column stream (`col_advance = d_h`) steps the body's
+                // (m, d_h) in-place RoPE across the heads' column blocks,
+                // so the layer's uop count is O(1) in the head count (one
+                // 3-uop body + 2 frame uops, regardless of `heads`). The
+                // column offset rides the frame stepping (`off1 = off_out =
+                // 0` — the body runs at the iteration-0 column 0 and the
+                // frame adds `iter · d_h`); the rotation position is
+                // `row + pos_offset` (the pipe adds the row index), which
+                // is iteration-invariant across heads.
+                ops.push(PrimOp::Loop {
+                    count: *heads,
+                    streams: vec![StreamSpec {
+                        tensor: a,
+                        row_advance: 0,
+                        col_advance: d_h,
+                    }],
+                    weight_off_step: 0,
+                    body: vec![PrimOp::Vec(VecOp {
                         kind: VecKind::RoPE,
                         in1: a,
                         in2: a,
                         out: a,
                         m,
                         n: d_h,
-                        off1: h * d_h,
+                        off1: 0,
                         off2: *rope_dim,
-                        off_out: h * d_h,
+                        off_out: 0,
                         shift: 0,
                         in1_bits: 8,
                         in2_bits: 8,
                         out_bits: 8,
                         pos: *pos_offset,
                         kv_mask: false,
-                    }));
-                }
+                    })],
+                });
                 (a, None)
             }
             LayerSpec::ResidualSave { slot } => {
@@ -1958,6 +1973,99 @@ mod tests {
         }
         assert_eq!(p.input(), 0);
         assert_eq!(p.output(), 2);
+    }
+
+    /// Standalone RoPE lowers to ONE head loop (a column stream), not an
+    /// unrolled per-head op list — the O(layers) uop-ROM invariant at the
+    /// lowering level: one `PrimOp::Loop` op per layer regardless of
+    /// `heads`, stepping `col_advance = d_h` columns per iteration over the
+    /// (m, d) A8 tensor. The body is one in-place RoPE at the iteration-0
+    /// column 0 (`off1 = off_out = 0` — the column offset rides the frame
+    /// stepping); the position is `row + pos_offset`.
+    #[test]
+    fn rope_lowers_to_head_loop() {
+        for &heads in &[1, 2, 4] {
+            let d_h = 8 / heads;
+            let p = lower(
+                &graph(vec![LayerSpec::RoPE {
+                    m: 8,
+                    d: 8,
+                    heads,
+                    rope_dim: 2,
+                    pos_offset: 3,
+                }]),
+                &cfg(),
+            )
+            .expect("lowers");
+            assert_eq!(
+                p.ops().len(),
+                1,
+                "heads={heads}: one loop op, not {heads} unrolled RoPE ops"
+            );
+            match &p.ops()[0] {
+                PrimOp::Loop {
+                    count,
+                    streams,
+                    weight_off_step,
+                    body,
+                } => {
+                    assert_eq!(*count, heads);
+                    assert_eq!(*weight_off_step, 0);
+                    assert_eq!(streams.len(), 1);
+                    assert_eq!(streams[0].row_advance, 0);
+                    assert_eq!(streams[0].col_advance, d_h);
+                    assert_eq!(body.len(), 1);
+                    match &body[0] {
+                        PrimOp::Vec(v) => {
+                            assert_eq!(v.kind, VecKind::RoPE);
+                            assert_eq!(v.in1, v.in2);
+                            assert_eq!(v.out, v.in1);
+                            assert_eq!((v.m, v.n), (8, d_h));
+                            assert_eq!((v.off1, v.off_out), (0, 0));
+                            assert_eq!(v.off2, 2);
+                            assert_eq!(v.pos, 3);
+                        }
+                        _ => panic!("expected the RoPE body op"),
+                    }
+                }
+                _ => panic!("expected a loop"),
+            }
+        }
+    }
+
+    /// The head loop's uop count is constant in the head count (the O(layers)
+    /// invariant at the schedule level): heads=2 and heads=4 emit the same
+    /// uops (one frame + one 3-uop body), only the frame delta (the column
+    /// step `col_advance = d_h`) differs.
+    #[test]
+    fn rope_head_loop_uop_count_constant() {
+        let scheduled = |heads: u32| {
+            let p = lower(
+                &graph(vec![LayerSpec::RoPE {
+                    m: 8,
+                    d: 8,
+                    heads,
+                    rope_dim: 2,
+                    pos_offset: 0,
+                }]),
+                &cfg(),
+            )
+            .expect("lowers");
+            let plan = crate::plan::build_plan(&p, &cfg()).expect("plan");
+            let s = crate::scheduler::schedule(&p, &plan, &cfg()).expect("schedule");
+            let delta = s
+                .uops
+                .iter()
+                .find(|u| u.kind == sdac_ir::microcode::UopKind::LoopBegin)
+                .map(|u| u.ext_addr)
+                .expect("a frame");
+            (s.uops.len(), delta)
+        };
+        let (n2, d2) = scheduled(2);
+        let (n4, d4) = scheduled(4);
+        assert_eq!(n2, n4, "the uop count is constant in the head count");
+        assert_eq!(d2, 4, "heads=2: delta = col_advance = d_h");
+        assert_eq!(d4, 2, "heads=4: delta = col_advance = d_h");
     }
 
     #[test]
