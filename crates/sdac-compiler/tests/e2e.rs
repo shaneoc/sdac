@@ -728,6 +728,143 @@ fn wstep_head_loop_program() -> Program {
     Program::single("wstep-loop-e2e", 7, tensors, vec![loop_op], 0, 4)
 }
 
+/// A hand-built nested loop with loop *state* (plan Phase 5d-1 — the GDN
+/// head loop's state shape, minimally): a head-like outer loop (count 2,
+/// streams `x`/`y` at `row_advance 2`) wrapping a time-like inner loop
+/// (count 2, streams `x`/`y` at `row_advance 1`) whose body accumulates the
+/// streamed `x` row into the unproduced state `s` (in place), extends `s` to
+/// C, and writes the quantized value back to `y`.
+///
+/// The harness run must match the golden bit for bit: the inner state `s`
+/// re-zeros at every outer iteration (the scheduler's one-shot zero A-load
+/// emits into the outer body and carries `DMA_FRAME_STEP_NONE` — a
+/// fixed-region address that must not step with the frame), so each head
+/// re-accumulates from zero. The golden mirrors the reset via the shared
+/// state scan; without it the golden would persist `s` across heads and the
+/// two would diverge from head 1 on.
+#[test]
+fn e2e_nested_loop_state_reset_bit_exact() -> Result<()> {
+    let c = cfg();
+    let p = nested_state_program();
+    let plan = build_plan(&p, &c)?;
+    let sched = schedule(&p, &plan, &c)?;
+    let ext_len = ((plan.total_bytes as usize) + 63) & !63;
+    let mut h = Harness::new(&c, sched.uops.len() as u32, ext_len)?;
+    fill_ext(&mut h.ext, &p, &plan)?;
+    h.load_program(&sched.uops)?;
+    h.run_single_pass(0, sched.subroutines[1].start_pc, 1_000_000)?;
+    let golden = golden_run_seeded(&p, &c)?;
+    check_output(&h, &p, &c, &golden)
+}
+
+/// The nested-state program the e2e test runs (mirrors the scheduler unit
+/// test's `nested_state_program`): `x` (4 x 8, the model input) and `y`
+/// (4 x 8, the output) stream at both levels; `s` (1 x 8) is the inner
+/// loop's unproduced (zero-initialized) state; `c` (1 x 8) is the body
+/// intermediate. Each inner iteration adds one `x` row to `s` and writes the
+/// quantized `s` back to a `y` row; each outer iteration re-zeros `s`.
+fn nested_state_program() -> Program {
+    let tensors = vec![
+        Tensor::new(0, "x", 4, 8, 8, Domain::A8),
+        Tensor::new(1, "s", 1, 8, 8, Domain::A8),
+        Tensor::new(2, "c", 1, 8, 32, Domain::C),
+        Tensor::new(3, "y", 4, 8, 8, Domain::A8),
+    ];
+    let add = |in1: u32, in2: u32, out: u32| {
+        PrimOp::Vec(VecOp {
+            kind: VecKind::Add,
+            in1,
+            in2,
+            out,
+            m: 1,
+            n: 8,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: 0,
+            in1_bits: 8,
+            in2_bits: 8,
+            out_bits: 8,
+            pos: 0,
+            kv_mask: false,
+        })
+    };
+    let inner = PrimOp::Loop {
+        count: 2,
+        streams: vec![
+            StreamSpec {
+                tensor: 0,
+                row_advance: 1,
+                col_advance: 0,
+            },
+            StreamSpec {
+                tensor: 3,
+                row_advance: 1,
+                col_advance: 0,
+            },
+        ],
+        weight_off_step: 0,
+        body: vec![
+            add(0, 1, 1), // s += x (in place)
+            PrimOp::Vec(VecOp {
+                // c = extend(s)
+                kind: VecKind::Extend,
+                in1: 1,
+                in2: NO_TENSOR,
+                out: 2,
+                m: 1,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 0,
+                in1_bits: 8,
+                in2_bits: 0,
+                out_bits: 32,
+                pos: 0,
+                kv_mask: false,
+            }),
+            PrimOp::Vec(VecOp {
+                // y = quantize(c) (stream write-back)
+                kind: VecKind::ScaleShift,
+                in1: 2,
+                in2: NO_TENSOR,
+                out: 3,
+                m: 1,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            }),
+        ],
+    };
+    let outer = PrimOp::Loop {
+        count: 2,
+        streams: vec![
+            StreamSpec {
+                tensor: 0,
+                row_advance: 2,
+                col_advance: 0,
+            },
+            StreamSpec {
+                tensor: 3,
+                row_advance: 2,
+                col_advance: 0,
+            },
+        ],
+        weight_off_step: 0,
+        body: vec![inner],
+    };
+    // x (0) is the model input (staged); y (3) is the output.
+    Program::single("nested-state-e2e", 7, tensors, vec![outer], 0, 3)
+}
+
 /// Residual skip on 8x8: save the first matmul's quantized output to slot
 /// 0, run a second matmul, and fold the slot back in with the in-bank
 /// element-wise Add (`cur = clamp8(cur + saved)`); the saved A-bank

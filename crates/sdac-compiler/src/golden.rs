@@ -33,6 +33,7 @@ use sdac_ir::rng::XorShift64;
 
 use crate::plan::{TensorPlan, weight_consumers};
 use crate::program::{Domain, PrimOp, Program, StreamSpec, VecOp, flatten_ops};
+use crate::scheduler::loop_state_tensors;
 
 /// The Flash Attention per-query-tile row state (doc §2.2/§5.1), keyed by
 /// the query tile's O_acc tensor id: one `(m_i, l_i)` pair per query row.
@@ -118,6 +119,29 @@ pub fn run_all_sub(
     // The Flash Attention row state (doc §2.2/§5.1): the per-query-tile
     // (m_i, l_i) carried across the FlashSoftmax uops.
     let mut flash: FlashState = Default::default();
+    // The subroutine-level produced set (doc §5.2): the input plus every
+    // top-level op's output, `Loop` opaque — the key the loop state scan
+    // ([`loop_state_tensors`]) uses to tell a real top-level resident from
+    // zero-initialized loop state. The scheduler computes the same set.
+    let top_produced: std::collections::HashSet<u32> = {
+        let mut s: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        s.insert(sub.input);
+        for op in sub.ops.iter() {
+            match op {
+                PrimOp::MatMul(mm) => {
+                    s.insert(mm.c);
+                }
+                PrimOp::Vec(v) => {
+                    s.insert(v.out);
+                }
+                PrimOp::CacheWrite(cw) => {
+                    s.insert(cw.dst);
+                }
+                PrimOp::Loop { .. } => {}
+            }
+        }
+        s
+    };
 
     // Model input: the staged input region (the seeded Int8 draws for a
     // `fill_ext` image, the bundle embeddings otherwise).
@@ -282,6 +306,7 @@ pub fn run_all_sub(
                     0,
                     pos_offset,
                     &mut flash,
+                    &top_produced,
                 )?;
             }
             PrimOp::CacheWrite(cw) => {
@@ -936,7 +961,13 @@ fn body_view(
 /// on every iteration and the `c_reset` below zeroes it at the iteration
 /// start (there is no C zero-init between iterations, doc §5.1/§5.2); a
 /// resident accumulator carries across iterations instead. Every other
-/// tensor (the unproduced state, the streams) carries across iterations.
+/// tensor (the unproduced state, the streams) carries across iterations —
+/// EXCEPT a nested level's state: a direct nested `Loop` body op's state
+/// tensors ([`loop_state_tensors`]) re-zero at every enclosing iteration,
+/// mirroring the scheduler's one-shot zero A-loads, which emit into this
+/// level's body and so run per enclosing iteration (plan Phase 5d-1).
+/// `top_produced` is the subroutine-level output set the state scan keys
+/// off (doc §5.2).
 #[allow(clippy::too_many_arguments)]
 fn run_loop(
     program: &Program,
@@ -952,6 +983,7 @@ fn run_loop(
     b_off_extra: u32,
     pos_offset: u32,
     flash: &mut FlashState,
+    top_produced: &std::collections::HashSet<u32>,
 ) -> Result<()> {
     let c_reset: Vec<(u32, usize)> = body
         .iter()
@@ -986,8 +1018,36 @@ fn run_loop(
             .collect();
         let boff = b_off_extra + t * weight_off_step;
         for (j, bop) in body.iter().enumerate() {
+            // A nested level's state re-zeros at every enclosing iteration:
+            // the scheduler's one-shot zero A-loads for the nested state emit
+            // into this level's body (the nested frame runs inside it), so
+            // the hardware re-runs them per iteration. Mirror that by
+            // resetting the nested state tensors to unproduced (the golden's
+            // zero read) before each pass — the same scan the scheduler runs
+            // (plan Phase 5d-1).
+            if let PrimOp::Loop {
+                streams: n_streams,
+                body: n_body,
+                ..
+            } = bop
+            {
+                for &s in &loop_state_tensors(program, n_body, n_streams, top_produced)? {
+                    data[s as usize] = None;
+                }
+            }
             run_body_op(
-                program, plan, ext, data, i, j, bop, &bases, boff, pos_offset, flash,
+                program,
+                plan,
+                ext,
+                data,
+                i,
+                j,
+                bop,
+                &bases,
+                boff,
+                pos_offset,
+                flash,
+                top_produced,
             )?;
         }
     }
@@ -1000,6 +1060,7 @@ fn run_loop(
 /// are this level's (tensor -> stream address) stream addresses;
 /// `b_off_extra` the enclosing levels' accumulated weight `b_off` step.
 /// `i`/`j` are the (loop op, body position) of error messages.
+/// `top_produced` threads to a nested `run_loop` (the state scan's key).
 #[allow(clippy::too_many_arguments)]
 fn run_body_op(
     program: &Program,
@@ -1013,6 +1074,7 @@ fn run_body_op(
     b_off_extra: u32,
     pos_offset: u32,
     flash: &mut FlashState,
+    top_produced: &std::collections::HashSet<u32>,
 ) -> Result<()> {
     match op {
         PrimOp::MatMul(mm) => {
@@ -1133,6 +1195,7 @@ fn run_body_op(
                 b_off_extra,
                 pos_offset,
                 flash,
+                top_produced,
             )?;
         }
         PrimOp::CacheWrite(_) => {

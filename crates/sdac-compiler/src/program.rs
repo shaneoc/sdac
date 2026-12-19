@@ -207,7 +207,9 @@ pub struct StreamSpec {
 ///   0, zero-accumulate); accumulation is only within one iteration
 ///   (there is no C zero-init between iterations, doc §5.2);
 /// - a body read of a tensor that no op produces resolves to zero (the
-///   scheduler's one-time zero A-load of the state region, doc §5.2).
+///   scheduler's zero A-load of the state region — once per enclosing
+///   iteration for a nested level, the golden re-zeroing it to match,
+///   doc §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrimOp {
     MatMul(MatMul),

@@ -1837,11 +1837,15 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    to the pre-mask schedules. **Nesting:** a nested level's one-shots
    (stream staging, zero A-loads) emit into the enclosing frame's body —
    they run per enclosing iteration, right before the nested frame, so a
-   tenant an enclosing body op produces is staged fresh every pass — and
-   a nested body with loop *state* bails (the golden persists the state
-   across the enclosing iterations, while a nested body's zero A-loads
-   would re-run per enclosing iteration; the per-head state reset lands
-   with the Phase-5 state design). A nested body may only write tensors
+   tenant an enclosing body op produces is staged fresh every pass. They
+   carry `DMA_FRAME_STEP_NONE` (a fixed-region address must not step with
+   the enclosing frame, or the state zero A-load would re-zero a different
+   region per iteration). A nested body's loop *state* re-zeros per
+   enclosing iteration to match: the golden resets the nested state
+   tensors to unproduced (zero) at every enclosing iteration, running the
+   same state scan the scheduler runs (`loop_state_tensors`, doc §5.2),
+   so the hardware's per-enclosing-iteration zero A-loads and the
+   golden's reset agree. A nested body may only write tensors
    its own level streams or reads in place: the enclosing scans treat
    nested levels as opaque, so a cross-level A8 write would be
    misclassified as zero-initialised state (it bails).
@@ -1929,8 +1933,11 @@ frame's per-iteration relaunch), so accumulation is only *within* one
 iteration; and (2) a body READ of a tensor **produced nowhere** (the loop
 state) resolves to **zero** — the golden zero-fills such operands
 (`body_view`), mirroring the scheduler's one-shot zero A-load of the state
-region. Nested loops are executed recursively (the v1 scheduler rejects
-them, doc §5.2).
+region. Nested loops are executed recursively, and the scheduler frames
+them recursively (each level pushes its own frame, doc §5.2): a nested
+level's state re-zeros at every enclosing iteration — the golden resets
+the nested state tensors to unproduced before each pass, mirroring the
+scheduler's per-enclosing-iteration zero A-loads.
 
 The golden mirrors the cached prefill/decode flow (doc §5.1) with a runtime
 `pos_offset` argument: `golden::run(&Program, &TensorPlan, &mut [u8],

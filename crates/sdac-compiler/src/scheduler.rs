@@ -745,6 +745,60 @@ fn frame_delta(rides: &[(u32, u32)], frame: u32) -> Result<u32> {
     Ok(steps.first().copied().unwrap_or(0))
 }
 
+/// The loop's state tensors (doc §5.2): the A8, non-stream body reads that
+/// are produced nowhere — not a top-level output (`top_produced`), and not
+/// written by an EARLIER body op (body order — a tensor the body re-writes
+/// in place, like the decayed state, still counts: its first use is the
+/// read). Shared by the scheduler (the one-shot zero A-load of
+/// [`Ctx::loop_body`]) and the golden (the per-enclosing-iteration reset of
+/// a nested level's state, doc §5.1), so the two agree by construction.
+///
+/// A nested level is opaque: its tensors (streams, state, body
+/// intermediates) are the inner level's concern — the inner scan runs on
+/// the inner body.
+pub(crate) fn loop_state_tensors(
+    program: &Program,
+    body: &[PrimOp],
+    streams: &[StreamSpec],
+    top_produced: &std::collections::HashSet<u32>,
+) -> Result<Vec<u32>> {
+    let is_stream = |t: u32| streams.iter().any(|s| s.tensor == t);
+    let mut state: Vec<u32> = Vec::new();
+    let mut written: Vec<u32> = Vec::new();
+    for b in body {
+        let a8_reads: Vec<u32> = match b {
+            PrimOp::MatMul(mm) => vec![mm.a],
+            PrimOp::Vec(v) => [v.in1, v.in2]
+                .iter()
+                .copied()
+                .filter(|&t| t != NO_TENSOR)
+                .filter(|&t| program.tensor(t).is_ok_and(|x| x.domain == Domain::A8))
+                .collect(),
+            // A nested level and a CacheWrite carry no A8 body reads here
+            // (the scheduler validates a CacheWrite out of a body; the
+            // golden treats it opaquely too).
+            PrimOp::Loop { .. } | PrimOp::CacheWrite(_) => Vec::new(),
+        };
+        for &t in &a8_reads {
+            if is_stream(t)
+                || written.contains(&t)
+                || state.contains(&t)
+                || top_produced.contains(&t)
+                || program.tensor(t)?.domain != Domain::A8
+            {
+                continue;
+            }
+            state.push(t);
+        }
+        if let PrimOp::Vec(v) = b {
+            if !is_stream(v.out) {
+                written.push(v.out);
+            }
+        }
+    }
+    Ok(state)
+}
+
 struct Ctx<'a> {
     program: &'a Program,
     /// The subroutine this context schedules (its ops, input, output).
@@ -1776,10 +1830,13 @@ impl<'a> Ctx<'a> {
     /// - `MatMul`: a single (m,n,k) tile with zero offsets, an A8 `a` that
     ///   is a full bank tenant at row 0 (the state or a body-produced A8
     ///   tensor — a body A-load of a non-stream region cannot ride the
-    ///   frame: its address would step per iteration), a *stream* `b` (a
-    ///   W-domain `b` needs a static W-load, which the frame cannot
-    ///   express), and a narrow body-only C (no two body matmuls share a C:
-    ///   the body zero-accumulates every matmul);
+    ///   frame: its address would step per iteration), a *stream* or
+    ///   **weight** `b` (a stream B is W-loaded per iteration from its
+    ///   region row, the frame stepping it; a W-domain B from the block at
+    ///   `block_addr(b_off)`, riding the stepping `weight_off_step` level's
+    ///   frame at the region's block pitch — an A8 re-pack B would need an
+    ///   in-frame A-load and bails), and a narrow body-only C (no two body
+    ///   matmuls share a C: the body zero-accumulates every matmul);
     /// - `Vec`: single-shot in-bank `ScaleShift` (C in -> A8 out; a stream
     ///   out is A-stored per iteration; an out that is already a bank tenant
     ///   is overwritten in place — the loop state's decay write-back),
@@ -1801,17 +1858,21 @@ impl<'a> Ctx<'a> {
     /// else the loop is inexpressible (bail). For `count == 1` the body
     /// runs unframed (the iteration-0 addresses are exactly right).
     ///
-    /// **Nesting** (plan Phase 3a): a body `Loop` op frames recursively
-    /// (`LOOP_BEGIN/END` per level, inner frames inside the enclosing
-    /// body). Every body DMA's address stepping is classified against the
-    /// frame stack ([`classify_dma`]): a DMA rides frame f iff its tensor
-    /// is a stream of f's level, and the per-frame delta must be uniform
-    /// across the frame's riders. A nested level's one-shots (stream
-    /// staging A-stores) emit into the enclosing frame's body — they run
-    /// per enclosing iteration, right before the nested frame, so a tenant
-    /// produced by an enclosing body op is staged fresh every pass. A
-    /// nested body with loop *state* bails (the per-head state reset — the
-    /// GDN head loop's need — lands with Phase 5's state design).
+    /// **Nesting** (plan Phase 3a/5d-1): a body `Loop` op frames
+    /// recursively (`LOOP_BEGIN/END` per level, inner frames inside the
+    /// enclosing body). Every body DMA's address stepping is classified
+    /// against the frame stack ([`classify_dma`]): a DMA rides frame f iff
+    /// its tensor is a stream of f's level, and the per-frame delta must be
+    /// uniform across the frame's riders. A nested level's one-shots
+    /// (stream staging A-stores, the state zero A-load) emit into the
+    /// enclosing frame's body — they run per enclosing iteration, right
+    /// before the nested frame, so a tenant produced by an enclosing body
+    /// op is staged fresh every pass; they carry `DMA_FRAME_STEP_NONE` (a
+    /// fixed-region address must not step with the enclosing frame, or the
+    /// state zero A-load would re-zero a different region per iteration). A
+    /// nested body's loop *state* re-zeros per enclosing iteration to match:
+    /// the golden resets the nested state tensors to unproduced at every
+    /// enclosing iteration, running the same scan ([`loop_state_tensors`]).
     ///
     /// Returns the body's frame-stepping records `(frame, step)` (this
     /// level's DMAs plus every nested level's — the enclosing frames'
@@ -2230,40 +2291,7 @@ impl<'a> Ctx<'a> {
             }
             s
         };
-        let mut state: Vec<u32> = Vec::new();
-        let mut written: Vec<u32> = Vec::new();
-        for b in body {
-            let a8_reads: Vec<u32> = match b {
-                PrimOp::MatMul(mm) => vec![mm.a],
-                PrimOp::Vec(v) => [v.in1, v.in2]
-                    .iter()
-                    .copied()
-                    .filter(|&t| t != NO_TENSOR)
-                    .filter(|&t| self.program.tensor(t).is_ok_and(|x| x.domain == Domain::A8))
-                    .collect(),
-                // A nested level is opaque here: its tensors (streams,
-                // state, body intermediates) are the inner level's concern
-                // — the inner loop_body runs its own scans on its own body.
-                PrimOp::Loop { .. } => Vec::new(),
-                PrimOp::CacheWrite(_) => unreachable!("validated above"),
-            };
-            for &t in &a8_reads {
-                if is_stream(t)
-                    || written.contains(&t)
-                    || state.contains(&t)
-                    || top_produced.contains(&t)
-                    || self.program.tensor(t)?.domain != Domain::A8
-                {
-                    continue;
-                }
-                state.push(t);
-            }
-            if let PrimOp::Vec(v) = b {
-                if !is_stream(v.out) {
-                    written.push(v.out);
-                }
-            }
-        }
+        let state = loop_state_tensors(self.program, body, streams, &top_produced)?;
         for &s in &state {
             let t = self.program.tensor(s)?;
             ensure!(
@@ -2286,23 +2314,20 @@ impl<'a> Ctx<'a> {
                 self.cfg.a_slice_depth()
             );
         }
-        // A nested level with state bails: the golden persists a state
-        // tensor across the enclosing levels' iterations (it is zeroed
-        // once, on its first read), while a nested body's one-shot zero
-        // A-loads would run per enclosing iteration (they emit into the
-        // enclosing frame's body) — the two disagree. The per-head state
-        // reset the GDN head loop needs (state as a head-level stream, or
-        // an explicit per-iteration reset) lands with Phase 5's state
-        // design.
-        ensure!(
-            level == 0 || state.is_empty(),
-            "op {i}: a nested loop body with loop state is not supported yet \
-             (the golden persists the state across the enclosing iterations; the \
-             per-head state reset lands with Phase 5's state design)"
-        );
+        // A nested level's state re-zeros per enclosing iteration: its
+        // one-shot zero A-load below emits into the ENCLOSING frame's body
+        // (the nested frame runs inside it), so the hardware re-runs it
+        // every enclosing iteration. The one-shots carry `DMA_FRAME_STEP_NONE`
+        // when nested (fixed-region addresses — the masking below), and the
+        // golden resets the same state tensors to unproduced at each
+        // enclosing iteration ([`loop_state_tensors`], doc §5.1) — the two
+        // agree (plan Phase 5d-1).
         // This level's slice of the loop-live set (the enclosing levels'
         // live state stays below it; the end-of-frame truncate restores it).
         let live_start = self.loop_live.len();
+        // The pre-loop one-shot uops start here (the masking below keys off
+        // it when nested).
+        let one_shot_base = self.uops.len();
 
         // ---- pre-loop one-shots -------------------------------------------
         // Body-read streams (first-use order): stage the region — A-store a
@@ -2373,6 +2398,24 @@ impl<'a> Ctx<'a> {
             self.a_load_full(s, b, off, t.rows)?;
             self.upsert_a_tenant(b, s, true, off, t.rows);
             self.loop_live.push(s);
+        }
+        // A nested level's one-shots run INSIDE the enclosing frame(s) — the
+        // nested frame emits into the enclosing body — so their fixed-region
+        // addresses must not step with the frame, or they would read/write the
+        // wrong region row per enclosing iteration (the state zero A-load
+        // would re-zero a different region per head). Make them
+        // iteration-invariant (exclude every frame; inactive frames contribute
+        // 0 regardless) — the unshifted 0b1111 `with_frame_mask` expects, the
+        // same value [`classify_w_load`] returns for an iteration-invariant
+        // DMA. At level 0 the one-shots precede the (only) frame — no frame
+        // is active when they run — so their masks stay 0 and the
+        // pre-existing encoding is bit-identical.
+        if level > 0 {
+            for u in &mut self.uops[one_shot_base..] {
+                if matches!(u.kind, UopKind::DmaLoad | UopKind::DmaStore) {
+                    *u = u.with_frame_mask(0xf);
+                }
+            }
         }
 
         // ---- the body (iteration-0 addresses; the frame steps them) --------
@@ -6096,48 +6139,150 @@ mod tests {
         assert!(err.contains("view width n"), "{err}");
     }
 
-    /// A nested body with loop *state* bails (plan Phase 3a): the golden
-    /// persists the state across the enclosing iterations (zeroed once,
-    /// on its first read), while a nested body's one-shot zero A-loads
-    /// would run per enclosing iteration — the two disagree. The inner
-    /// body's matmul A (`z`) is an unproduced A8 read: the state.
+    /// A nested body with loop *state* schedules (plan Phase 5d-1): the
+    /// inner (time-like) loop's state `s` re-zeros per enclosing (head-like)
+    /// iteration. The inner body accumulates the streamed `x` row into `s`
+    /// in place (Add), extends `s` to C, and writes the quantized value back
+    /// to the stream `y` — so `s`'s per-head reset is observable. The state
+    /// zero A-load is a one-shot INSIDE the outer frame: it carries
+    /// `DMA_FRAME_STEP_NONE` (a fixed-region address must not step with the
+    /// frame), and the frame deltas are the streams' pitch steps (outer
+    /// `row_advance 2` -> 2·stride, inner `row_advance 1` -> stride).
     #[test]
-    fn nested_loop_body_with_state_bails() {
+    fn nested_loop_body_with_state_schedulable() {
+        let p = nested_state_program();
+        let c = e2e_cfg();
+        let plan = build_plan(&p, &c).expect("plans");
+        let s = schedule(&p, &plan, &c).expect("schedules");
+        s.verify(&c).expect("legal");
+        // Two frames: the outer (head-like) first, then the inner (time-like).
+        let lbs: Vec<usize> = (0..s.uops.len())
+            .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
+            .collect();
+        assert_eq!(lbs.len(), 2, "one frame per level: {:?}", s.uops);
+        let stride = crate::plan::beat_pad(&c, 8);
+        assert_eq!(s.uops[lbs[0]].len, 2, "outer trip count");
+        assert_eq!(
+            s.uops[lbs[0]].ext_addr,
+            2 * stride,
+            "the outer frame steps x/y by row_advance 2"
+        );
+        assert_eq!(s.uops[lbs[1]].len, 2, "inner trip count");
+        assert_eq!(
+            s.uops[lbs[1]].ext_addr, stride,
+            "the inner frame steps x/y by row_advance 1"
+        );
+        // The state zero A-load (a DmaLoad into an A bank) is
+        // iteration-invariant — it sits inside the outer frame but must not
+        // step with it (the fixed-region address). `frame_mask()` reads the
+        // unshifted exclude mask: 0b1111 = every frame excluded.
+        let state_loads: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| {
+                u.kind == UopKind::DmaLoad
+                    && (u.dst == BANK_A0 || u.dst == BANK_A1)
+                    && u.frame_mask() == 0xf
+            })
+            .collect();
+        assert_eq!(
+            state_loads.len(),
+            1,
+            "the one iteration-invariant A-load: {:?}",
+            s.uops
+        );
+        // The stream DMAs ride both frames (mask 0): the Add's x A-load and
+        // the ScaleShift's y A-store step by the outer AND inner deltas.
+        let riders: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| {
+                matches!(u.kind, UopKind::DmaLoad | UopKind::DmaStore) && u.frame_mask() == 0
+            })
+            .collect();
+        assert!(
+            riders.len() >= 2,
+            "the x A-load + y A-store ride both frames: {:?}",
+            s.uops
+        );
+    }
+
+    /// The nested-state program the 5d-1 test schedules (and the e2e test
+    /// runs): a head-like outer loop (count 2, streams `x`/`y` at
+    /// `row_advance 2`) wrapping a time-like inner loop (count 2, streams
+    /// `x`/`y` at `row_advance 1`) whose body accumulates the streamed `x`
+    /// row into the unproduced state `s` (in place), extends `s` to C, and
+    /// writes the quantized value back to `y`. `s`'s per-head reset is the
+    /// observable: each head re-accumulates from zero.
+    fn nested_state_program() -> Program {
         let tensors = vec![
-            Tensor::new(0, "x", 4, 2, 8, Domain::A8),
-            Tensor::new(1, "z", 1, 2, 8, Domain::A8),
-            Tensor::new(2, "c", 1, 2, 32, Domain::C),
-            Tensor::new(3, "u", 1, 1, 8, Domain::A8),
+            Tensor::new(0, "x", 4, 8, 8, Domain::A8),
+            Tensor::new(1, "s", 1, 8, 8, Domain::A8),
+            Tensor::new(2, "c", 1, 8, 32, Domain::C),
+            Tensor::new(3, "y", 4, 8, 8, Domain::A8),
         ];
+        let add = |in1: u32, in2: u32, out: u32| {
+            PrimOp::Vec(VecOp {
+                kind: VecKind::Add,
+                in1,
+                in2,
+                out,
+                m: 1,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 0,
+                in1_bits: 8,
+                in2_bits: 8,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            })
+        };
         let inner = PrimOp::Loop {
             count: 2,
-            streams: vec![StreamSpec {
-                tensor: 0,
-                row_advance: 1,
-                col_advance: 0,
-            }],
+            streams: vec![
+                StreamSpec {
+                    tensor: 0,
+                    row_advance: 1,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: 3,
+                    row_advance: 1,
+                    col_advance: 0,
+                },
+            ],
             weight_off_step: 0,
             body: vec![
-                PrimOp::MatMul(MatMul {
-                    a: 1,
-                    b: 0,
-                    c: 2,
+                add(0, 1, 1), // s += x (in place)
+                PrimOp::Vec(VecOp {
+                    // c = extend(s)
+                    kind: VecKind::Extend,
+                    in1: 1,
+                    in2: NO_TENSOR,
+                    out: 2,
                     m: 1,
-                    n: 2,
-                    k: 1,
-                    a_off: 0,
-                    b_off: 0,
-                    c_off: 0,
-                    weight: Precision::Int8,
-                    zero_acc: true,
+                    n: 8,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
+                    shift: 0,
+                    in1_bits: 8,
+                    in2_bits: 0,
+                    out_bits: 32,
+                    pos: 0,
+                    kv_mask: false,
                 }),
                 PrimOp::Vec(VecOp {
+                    // y = quantize(c) (stream write-back)
                     kind: VecKind::ScaleShift,
                     in1: 2,
                     in2: NO_TENSOR,
-                    out: 0,
+                    out: 3,
                     m: 1,
-                    n: 2,
+                    n: 8,
                     off1: 0,
                     off2: 0,
                     off_out: 0,
@@ -6152,20 +6297,23 @@ mod tests {
         };
         let outer = PrimOp::Loop {
             count: 2,
-            streams: vec![StreamSpec {
-                tensor: 0,
-                row_advance: 2,
-                col_advance: 0,
-            }],
+            streams: vec![
+                StreamSpec {
+                    tensor: 0,
+                    row_advance: 2,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: 3,
+                    row_advance: 2,
+                    col_advance: 0,
+                },
+            ],
             weight_off_step: 0,
             body: vec![inner],
         };
-        let p = Program::single("nested-state", 7, tensors, vec![outer], 3, 0);
-        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
-        let err = schedule(&p, &plan, &e2e_cfg())
-            .expect_err("must bail")
-            .to_string();
-        assert!(err.contains("nested loop body with loop state"), "{err}");
+        // x (0) is the model input (staged); y (3) is the output.
+        Program::single("nested-state", 7, tensors, vec![outer], 0, 3)
     }
 
     /// A frame whose riders do not share one per-iteration byte step
