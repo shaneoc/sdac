@@ -31,7 +31,7 @@ use sdac_ir::microcode::VecKind;
 use sdac_ir::model::{pack_weights, unpack_weights};
 use sdac_ir::rng::XorShift64;
 
-use crate::plan::TensorPlan;
+use crate::plan::{TensorPlan, weight_consumers};
 use crate::program::{Domain, PrimOp, Program, StreamSpec, VecOp, flatten_ops};
 
 /// The Flash Attention per-query-tile row state (doc §2.2/§5.1), keyed by
@@ -1158,6 +1158,35 @@ pub fn weight_draw(program: &Program, i: usize, k: u32, n: u32, weight: Precisio
     vals
 }
 
+/// The `count` consecutive blocks of matmul op `i`'s weight draw stream:
+/// `count * k * n` values from the op's weight seed, split into `count`
+/// row-major `k * n` blocks (block `t` = values `[t·k·n, (t+1)·k·n)`).
+///
+/// A loop-body matmul under a `weight_off_step ≠ 0` level stands for
+/// `count` off-chip blocks (`b_off + t·weight_off_step` —
+/// [`crate::plan::WeightConsumer::blocks`]); [`fill_ext`] stages block
+/// `t` from chunk `t` of the op's draw stream. `count = 1` reproduces
+/// [`weight_draw`] exactly (the same seed, the same first `k * n` values).
+pub fn weight_draw_blocks(
+    program: &Program,
+    i: usize,
+    k: u32,
+    n: u32,
+    count: u32,
+    weight: Precision,
+) -> Vec<Vec<i32>> {
+    let mut rng = XorShift64::new(XorShift64::weight_seed(program.seed, i as u64));
+    let mut vals = Vec::with_capacity((k * n * count) as usize);
+    for _ in 0..k * n * count {
+        vals.push(match weight {
+            Precision::Int8 => rng.int8(),
+            Precision::Int4 => rng.int4(),
+            Precision::Ternary => rng.ternary(),
+        });
+    }
+    vals.chunks((k * n) as usize).map(<[i32]>::to_vec).collect()
+}
+
 /// The model input values: seeded Int8 draws, row-major — the exact
 /// values [`fill_ext`] stages into the input region (what [`run_seeded`]
 /// consumes and [`Bundle::build`](crate::bundle::Bundle) snapshots as the
@@ -1216,21 +1245,44 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
         .iter()
         .flat_map(|s| flatten_ops(&s.ops))
         .collect();
-    for (i, op) in all_ops.iter().enumerate() {
-        if let PrimOp::MatMul(mm) = op {
-            let b_t = program.tensor(mm.b)?;
-            if b_t.domain != Domain::W || filled.contains(&(mm.b, mm.b_off)) {
+    // The W blocks, in the same consumer order. A loop-body matmul under a
+    // `weight_off_step ≠ 0` level stands for its whole block set
+    // (`b_off + t·weight_off_step` — what the golden's `run_loop` reads):
+    // its draw stream holds `count` consecutive blocks and block `t`
+    // stages from chunk `t` (the stream is drawn whole so the chunk
+    // alignment holds even when an earlier consumer already staged one of
+    // the blocks).
+    for c in weight_consumers(program) {
+        let b_t = program.tensor(c.b)?;
+        if b_t.domain != Domain::W {
+            continue;
+        }
+        ensure!(
+            c.stepping.len() <= 1,
+            "op {}: a matmul stepping weight_off_step at two nested levels \
+             is not staged yet",
+            c.op_index
+        );
+        let region = plan.region(c.b).ok_or_else(|| {
+            anyhow::anyhow!(
+                "op {}: no off-chip region for weight tensor {}",
+                c.op_index,
+                c.b
+            )
+        })?;
+        let count = c.stepping.first().map_or(1, |s| s.count);
+        let chunks = weight_draw_blocks(program, c.op_index, c.k, c.n, count, c.weight);
+        for (t, &b_off) in c.blocks().iter().enumerate() {
+            if filled.contains(&(c.b, b_off)) {
                 continue;
             }
-            let region = plan.region(mm.b).ok_or_else(|| {
-                anyhow::anyhow!("op {i}: no off-chip region for weight tensor {}", mm.b)
-            })?;
-            let vals = weight_draw(program, i, mm.k, mm.n, mm.weight);
-            let base = region.block_addr(mm.b_off) as usize;
-            let (rows, cols) = region.w_load_shape(mm.b_off);
+            let vals = &chunks[t];
+            let base = region.block_addr(b_off) as usize;
+            let (rows, cols) = region.w_load_shape(b_off);
             ensure!(
                 (rows * cols) as usize == vals.len(),
-                "op {i}: weight draw has {} values, block holds {}x{}",
+                "op {}: weight draw has {} values, block holds {}x{}",
+                c.op_index,
                 vals.len(),
                 rows,
                 cols
@@ -1238,8 +1290,8 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
             // Pack the block at the layer's weight precision (the canonical
             // sub-byte layout; the DMA W-load unpacker sign-extends each
             // element back to the array's weight width).
-            pack_weights(&mut ext[base..], rows, &vals, cols, mm.weight)?;
-            filled.push((mm.b, mm.b_off));
+            pack_weights(&mut ext[base..], rows, vals, cols, c.weight)?;
+            filled.push((c.b, b_off));
         }
     }
 
@@ -2105,6 +2157,127 @@ mod tests {
             }
         }
         assert_eq!(got, x);
+    }
+
+    /// A head loop stepping `weight_off_step` over a weight tensor's head
+    /// blocks (the GDN in-loop pass A/B shape, plan Phase 5b): the head
+    /// loop streams `x` (row_advance 4 -> frame step 32) and its body
+    /// matmul reads the (16 x 2) weight `w` in (8 x 2) row blocks at
+    /// `b_off + t·8`. The plan pitches the blocks to the frame step (32 >
+    /// the natural 16); [`fill_ext`] stages block `t` from chunk `t` of
+    /// the matmul's draw stream; the golden's W-domain body read resolves
+    /// exactly those bytes. The expected values pin per-head blocks (a
+    /// single shared block would fail the second head) and the pitch
+    /// (block 1 at the padded base).
+    #[test]
+    fn golden_head_loop_w_domain_stepping() {
+        let tensors = vec![
+            Tensor::new(0, "x", 5, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 16, 2, 8, Domain::W),
+            Tensor::new(2, "acc", 1, 2, 32, Domain::C),
+        ];
+        let body = vec![
+            PrimOp::MatMul(MatMul {
+                a: 0,
+                b: 1,
+                c: 2,
+                m: 1,
+                n: 2,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+                zero_acc: true,
+            }),
+            PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1: 2,
+                in2: NO_TENSOR,
+                out: 0,
+                m: 1,
+                n: 2,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            }),
+        ];
+        let loop_op = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 4,
+                col_advance: 0,
+            }],
+            weight_off_step: 8,
+            body,
+        };
+        let p = Program::single("wstep-e2e", 7, tensors, vec![loop_op], 0, 0);
+
+        // The draw convention: the matmul (flattened index 1) stands for
+        // 2 blocks; block t = chunk t of its draw stream (count 1 would
+        // reproduce weight_draw exactly).
+        let blocks = weight_draw_blocks(&p, 1, 8, 2, 2, Precision::Int8);
+        assert_eq!(blocks[0], weight_draw(&p, 1, 8, 2, Precision::Int8));
+
+        // The staged image: block t packed at the pitched base, the pad
+        // gap between the natural block size and the pitch zero.
+        let plan = crate::plan::build_plan(&p, &cfg()).expect("plans");
+        let mut ext = vec![0u8; crate::bundle::ext_len(&plan)];
+        fill_ext(&mut ext, &p, &plan).expect("fills");
+        let w = plan.region(1).expect("w region");
+        assert_eq!(
+            w.layout,
+            crate::plan::RegionLayout::HeadSliced {
+                heads: 2,
+                block_rows: 8,
+                block_cols: 2,
+                off_step: 8,
+                pitch: 32,
+            },
+            "{:?}",
+            w.layout
+        );
+        for (t, block) in blocks.iter().enumerate() {
+            let base = w.block_addr(8 * t as u32) as usize;
+            for r in 0..8usize {
+                for c in 0..2usize {
+                    assert_eq!(
+                        ext[base + r * 2 + c],
+                        block[r * 2 + c] as u8,
+                        "block {t} row {r} col {c}"
+                    );
+                }
+            }
+        }
+        let b0 = w.block_addr(0) as usize;
+        assert!(
+            ext[b0 + 16..b0 + 32].iter().all(|&b| b == 0),
+            "the pitch's pad gap stays zero"
+        );
+
+        // The run: head t reads stream row 4t and weight block t; the
+        // quantized result writes back into the stream row. Rows 1..4
+        // (never streamed) keep their input draws.
+        let got = run_seeded(&p, &cfg()).expect("runs");
+        let x_in = input_draws(&p, 5, 8);
+        let mut want = x_in.clone();
+        for (t, block) in blocks.iter().enumerate() {
+            let row = 4 * t;
+            for c in 0..2usize {
+                let acc = (0..8)
+                    .map(|j| i64::from(x_in[row * 8 + j]) * i64::from(block[j * 2 + c]))
+                    .sum::<i64>() as i32;
+                want[row * 8 + c] = fp::scale_shift(acc, 8, 0, 8);
+            }
+        }
+        assert_eq!(got, want);
     }
 
     /// RoPE head loop (plan Phase 3b): a depth-1 loop over the heads of

@@ -48,8 +48,8 @@ use sdac_ir::model::LayerSpec;
 use sdac_ir::{HwConfig, ModelGraph, Precision, pack_weights};
 
 use crate::golden::{fill_ext, input_values};
-use crate::plan::{RegionLayout, TensorPlan, build_plan, weight_precisions};
-use crate::program::{Domain, PrimOp, Program, flatten_ops};
+use crate::plan::{RegionLayout, TensorPlan, build_plan, weight_consumers, weight_precisions};
+use crate::program::{Domain, Program};
 use crate::scheduler::{Schedule, ScheduledSubroutine, est_cycles};
 
 /// The bundle magic: the ASCII bytes `SDACBIN`.
@@ -658,22 +658,29 @@ fn gguf_region_patches(
         RegionLayout::HeadSliced { .. } => {
             // The consumed blocks, by their `b_off` (the block's start in
             // tensor coordinates: a column offset for the Q/K/V
-            // projections, a row offset for the output projection).
+            // projections, a row offset for the output projection). A
+            // loop-body matmul stepping `weight_off_step` stands for its
+            // whole block set (`b_off + t·weight_off_step` — the same
+            // enumeration [`crate::plan::weight_layout`] sized the region
+            // from).
             let mut offs: Vec<u32> = Vec::new();
-            for op in flatten_ops(program.ops()) {
-                if let PrimOp::MatMul(mm) = op {
-                    if mm.b == tensor && !offs.contains(&mm.b_off) {
-                        let (rows, cols) = region.w_load_shape(mm.b_off);
-                        ensure!(
-                            mm.k == rows && mm.n == cols,
-                            "op on `{}`: matmul {}x{} vs the block's {}x{}",
-                            t.name,
-                            mm.k,
-                            mm.n,
-                            rows,
-                            cols
-                        );
-                        offs.push(mm.b_off);
+            for c in weight_consumers(program) {
+                if c.b != tensor {
+                    continue;
+                }
+                let (rows, cols) = region.w_load_shape(c.b_off);
+                ensure!(
+                    c.k == rows && c.n == cols,
+                    "op on `{}`: matmul {}x{} vs the block's {}x{}",
+                    t.name,
+                    c.k,
+                    c.n,
+                    rows,
+                    cols
+                );
+                for &b in &c.blocks() {
+                    if !offs.contains(&b) {
+                        offs.push(b);
                     }
                 }
             }

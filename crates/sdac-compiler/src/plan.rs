@@ -23,14 +23,17 @@
 //!   by the strip-scheduled vector ops);
 //! - `HeadSliced`: `heads` blocks of `block_rows` rows ×
 //!   `packed_row_bytes(block_cols, precision)` bytes (per-head weight
-//!   slices of FusedAttention; block `b_off/off_step`).
+//!   slices of FusedAttention; block `b_off/off_step`). A loop-stepped
+//!   region (a loop-body matmul consumer with `weight_off_step ≠ 0`) pads
+//!   the per-block address step to the hardware frame's byte delta
+//!   (`pitch`; `0` = the natural block size — every pre-existing region).
 
 use anyhow::{Result, bail, ensure};
 
 use sdac_ir::Precision;
 use sdac_ir::{HwConfig, packed_row_bytes};
 
-use crate::program::Program;
+use crate::program::{PrimOp, Program, StreamSpec};
 
 /// One off-chip region (4-byte-aligned `ext_addr`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -51,6 +54,24 @@ pub enum RegionLayout {
         block_rows: u32,
         block_cols: u32,
         off_step: u32,
+        /// Per-block address pitch (bytes); `0` = the natural packed block
+        /// size `block_rows · stride` (every pre-existing HeadSliced
+        /// region — the FusedAttention per-head projections — keeps it, so
+        /// their addresses are bit-identical). A loop-stepped region (a
+        /// loop-body matmul consumer with `weight_off_step ≠ 0`, M3) pads
+        /// the pitch to the hardware frame's byte delta `B`: the common
+        /// per-iteration step of every DMA riding the frame (the loop's
+        /// streams' `row_advance·stride + col_advance`, padded up to the
+        /// natural block size so the blocks never overlap), so the
+        /// stepping W-load DMAs step the same delta as the stream DMAs
+        /// (one delta per frame). The lowering packs the loop's streams at
+        /// this pitch (`B % B_inner == 0`, doc §5.2).
+        ///
+        /// `#[serde(default)]`: a bundle written before the field existed
+        /// deserializes with `pitch = 0` (the natural pitch — correct for
+        /// every pre-existing region, none of which steps).
+        #[serde(default)]
+        pitch: u32,
     },
 }
 
@@ -78,11 +99,26 @@ pub fn beat_pad(cfg: &HwConfig, bytes: u32) -> u32 {
 impl Region {
     /// Byte size of the region.
     pub fn size(&self) -> u32 {
-        let blocks = match self.layout {
-            RegionLayout::HeadSliced { heads, .. } => heads as u64,
-            _ => 1,
-        };
-        (u64::from(self.rows) * u64::from(self.stride) * blocks) as u32
+        match self.layout {
+            // A HeadSliced region is `heads` pitched blocks (the pitch is
+            // the per-block address step; the natural block size when no
+            // frame pitch is set).
+            RegionLayout::HeadSliced { heads, .. } => {
+                (heads as u64 * u64::from(self.block_pitch())) as u32
+            }
+            _ => (u64::from(self.rows) * u64::from(self.stride)) as u32,
+        }
+    }
+
+    /// The per-block address step of a `HeadSliced` region: the explicit
+    /// `pitch` when set (a loop-stepped region padded to the frame delta),
+    /// else the natural packed block size `block_rows · stride`.
+    pub fn block_pitch(&self) -> u32 {
+        match self.layout {
+            RegionLayout::HeadSliced { pitch, .. } if pitch != 0 => pitch,
+            RegionLayout::HeadSliced { block_rows, .. } => block_rows * self.stride,
+            _ => 0,
+        }
     }
 
     /// Byte offset of element `(r, c)` in the region: 1 byte/element for
@@ -103,15 +139,12 @@ impl Region {
     /// The off-chip base of the weight block selected by the op's `b_off`.
     pub fn block_addr(&self, b_off: u32) -> u32 {
         match self.layout {
-            RegionLayout::HeadSliced {
-                block_rows,
-                off_step,
-                ..
-            } => {
+            RegionLayout::HeadSliced { off_step, .. } => {
                 let block = b_off / off_step;
-                // The block pitch is the packed row stride (a Dense region's
+                // The per-block address step: the frame pitch when set,
+                // else the natural packed block size (a Dense region's
                 // `stride` is the per-row byte count for every layout).
-                let off = block as u64 * u64::from(block_rows) * u64::from(self.stride);
+                let off = block as u64 * u64::from(self.block_pitch());
                 self.ext_addr + off as u32
             }
             _ => self.ext_addr,
@@ -164,7 +197,9 @@ impl TensorPlan {
 /// - then, in tensor-id order (deterministic addresses):
 ///   - the model input: `Dense` (A-loaded per m-tile);
 ///   - every weight tensor: `Dense` for a single consumer, `HeadSliced` when
-///     several matmuls consume head slices of it (FusedAttention);
+///     several matmuls consume head slices of it (FusedAttention) or a
+///     loop-body matmul steps `weight_off_step` over the head blocks (the
+///     region's block pitch is then the stepping frame's byte delta);
 ///   - every other A8 tensor: `ASlot` (A-store eviction / A→W re-pack /
 ///     pass-B re-load / A8 final output);
 ///   - every C-domain tensor with `cols > pe_cols`, and the C-domain model
@@ -239,13 +274,13 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
                 )?;
             }
             (false, crate::program::Domain::W, _) => {
-                let layout = weight_layout(program, t.id);
                 // The off-chip weight packing: a matmul-consumed weight is
                 // bit-packed at its precision's width (Int8 = 1 byte,
                 // Int4 = 2/byte, Ternary = 4/byte per row); a W tensor with
                 // no matmul consumer (the Conv1D weight rows, always Int8)
                 // keeps the raw byte layout.
                 let precision = w_precisions.get(t.id as usize).copied().unwrap_or_default();
+                let layout = weight_layout(program, t.id, cfg, precision)?;
                 let (rows, cols) = match layout {
                     RegionLayout::HeadSliced {
                         block_rows,
@@ -340,38 +375,254 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
     })
 }
 
-/// The layout of a weight tensor: `HeadSliced` when more than one matmul
-/// consumes head slices of it (the FusedAttention per-head projections),
-/// `Dense` otherwise.
-fn weight_layout(program: &Program, id: u32) -> RegionLayout {
-    let mut consumers: Vec<(u32, u32, u32)> = Vec::new(); // (b_off, k, n)
-    for op in crate::program::flatten_ops(program.ops()) {
-        if let crate::program::PrimOp::MatMul(mm) = op {
-            if mm.b == id {
-                consumers.push((mm.b_off, mm.k, mm.n));
+/// One loop level that steps a weight consumer's offset: a
+/// `weight_off_step ≠ 0` level enclosing a loop-body matmul. A top-level
+/// matmul (or one under a `weight_off_step = 0` level) has no stepping
+/// level.
+#[derive(Debug, Clone)]
+pub struct WeightStep {
+    /// The level's iteration count.
+    pub count: u32,
+    /// The level's `weight_off_step`: block `t` lives at
+    /// `b_off + t·weight_off_step` — the golden's `run_loop` threads
+    /// `b_off_extra + t·weight_off_step`, exactly this set.
+    pub weight_off_step: u32,
+    /// The level's streams — the frame's other riders; the pitch
+    /// computation needs their per-iteration byte steps
+    /// (`row_advance·stride + col_advance`).
+    pub streams: Vec<StreamSpec>,
+}
+
+/// One matmul's consumption of a weight tensor, with the loop context
+/// that decides how many off-chip blocks it stands for.
+#[derive(Debug, Clone)]
+pub struct WeightConsumer {
+    /// The weight tensor the matmul reads (`b`).
+    pub b: u32,
+    /// The matmul's flattened op index — the same index space
+    /// [`crate::program::flatten_ops`] enumerates (pre-order: the op,
+    /// then its body), the seeded-draw basis.
+    pub op_index: usize,
+    /// The matmul's own `b_off`.
+    pub b_off: u32,
+    /// The matmul's reduction depth (= the block's row count).
+    pub k: u32,
+    /// The matmul's output width (= the block's column count).
+    pub n: u32,
+    /// The weight precision the matmul reads at.
+    pub weight: Precision,
+    /// The stepping levels enclosing the matmul, outermost first. More
+    /// than one (weight stepping at two nested levels) is not staged yet
+    /// — the W-load's delta composition across two frames is open (GDN's
+    /// pass A/B sit one level under the head frame).
+    pub stepping: Vec<WeightStep>,
+}
+
+impl WeightConsumer {
+    /// The off-chip blocks the consumer stands for:
+    /// `b_off + Σ t_level·weight_off_step_level`, in nested-loop order
+    /// (the outermost level varies slowest — the golden's visit order).
+    /// A consumer with no stepping level stands for the single block
+    /// `b_off`.
+    pub fn blocks(&self) -> Vec<u32> {
+        fn rec(c: &WeightConsumer, level: usize, off: u32, out: &mut Vec<u32>) {
+            match c.stepping.get(level) {
+                Some(s) => {
+                    for t in 0..s.count {
+                        rec(c, level + 1, off + t * s.weight_off_step, out);
+                    }
+                }
+                None => out.push(off),
+            }
+        }
+        let mut out = Vec::new();
+        rec(self, 0, self.b_off, &mut out);
+        out
+    }
+}
+
+/// Every matmul in the program (all subroutines, flattened pre-order —
+/// the same op-index space [`crate::golden::fill_ext`] stages in), with
+/// its enclosing loop levels that step the weight offset. A recursive
+/// walk (`flatten_ops` loses the loop context).
+pub fn weight_consumers(program: &Program) -> Vec<WeightConsumer> {
+    fn walk(
+        ops: &[PrimOp],
+        stepping: &mut Vec<WeightStep>,
+        out: &mut Vec<WeightConsumer>,
+        index: &mut usize,
+    ) {
+        for op in ops {
+            let i = *index;
+            *index += 1;
+            match op {
+                PrimOp::MatMul(mm) => out.push(WeightConsumer {
+                    b: mm.b,
+                    op_index: i,
+                    b_off: mm.b_off,
+                    k: mm.k,
+                    n: mm.n,
+                    weight: mm.weight,
+                    stepping: stepping.clone(),
+                }),
+                PrimOp::Loop {
+                    count,
+                    streams,
+                    weight_off_step,
+                    body,
+                } => {
+                    if *weight_off_step != 0 {
+                        stepping.push(WeightStep {
+                            count: *count,
+                            weight_off_step: *weight_off_step,
+                            streams: streams.clone(),
+                        });
+                    }
+                    walk(body, stepping, out, index);
+                    if *weight_off_step != 0 {
+                        stepping.pop();
+                    }
+                }
+                _ => {}
             }
         }
     }
-    if consumers.len() < 2 {
-        return RegionLayout::Dense;
+    let mut out = Vec::new();
+    let mut index = 0;
+    for sub in &program.subroutines {
+        walk(&sub.ops, &mut Vec::new(), &mut out, &mut index);
     }
-    // All consumers at offset 0 would be a plain shared weight.
-    let off_step = consumers
-        .iter()
-        .filter(|(off, _, _)| *off > 0)
-        .map(|(off, _, _)| *off)
-        .min()
-        .unwrap_or(0);
-    if off_step == 0 {
-        return RegionLayout::Dense;
+    out
+}
+
+/// The layout of a weight tensor: `HeadSliced` when more than one distinct
+/// off-chip block is consumed (the FusedAttention per-head projections; a
+/// loop-body matmul stepping `weight_off_step` over the head blocks —
+/// GDN's in-loop pass A/B), `Dense` otherwise.
+///
+/// A stepping consumer (a loop-body matmul under a `weight_off_step ≠ 0`
+/// level) stands for its whole `b_off + t·weight_off_step` block set; the
+/// region's block pitch is then padded to the hardware frame's byte delta
+/// (the common per-iteration step of every DMA riding the frame: the
+/// stepping level's streams' `row_advance·stride + col_advance`, padded up
+/// to the natural packed block size so the blocks never overlap) — M3's
+/// per-frame canonical pitch (doc §5.2).
+fn weight_layout(
+    program: &Program,
+    id: u32,
+    cfg: &HwConfig,
+    precision: Precision,
+) -> Result<RegionLayout> {
+    let all = weight_consumers(program);
+    let consumers: Vec<&WeightConsumer> = all.iter().filter(|c| c.b == id).collect();
+    // The distinct off-chip blocks + the block shape (one per tensor:
+    // every consumer reads the same (k, n) block) + the stepping frame's
+    // common per-iteration byte step (when any consumer steps).
+    let mut blocks: Vec<u32> = Vec::new();
+    let mut shape: Option<(u32, u32)> = None;
+    let mut frame_step: Option<u32> = None;
+    for c in &consumers {
+        ensure!(
+            c.stepping.len() <= 1,
+            "weight tensor {id}: a matmul stepping weight_off_step at two \
+             nested levels is not staged yet — the W-load's delta \
+             composition across two frames is open"
+        );
+        match shape {
+            None => shape = Some((c.k, c.n)),
+            Some((k, n)) => ensure!(
+                (c.k, c.n) == (k, n),
+                "weight tensor {id}: consumers disagree on the block shape \
+                 ({k}x{n} vs {}x{})",
+                c.k,
+                c.n
+            ),
+        }
+        for &b in &c.blocks() {
+            if !blocks.contains(&b) {
+                blocks.push(b);
+            }
+        }
+        if let Some(s) = c.stepping.first() {
+            // The frame's common per-iteration byte step: every stream of
+            // the stepping level steps `row_advance·stride + col_advance`
+            // (the region stride is the beat-padded row pitch); mixed
+            // steps would leave the frame without one delta.
+            let mut step: Option<u32> = None;
+            for sp in &s.streams {
+                let st = program.tensor(sp.tensor)?;
+                let v = sp.row_advance * beat_pad(cfg, st.cols) + sp.col_advance;
+                if let Some(p) = step {
+                    ensure!(
+                        p == v,
+                        "weight tensor {id}: mixed stream steps under the \
+                         stepping frame ({p} vs {v}) — the frame cannot \
+                         carry one delta"
+                    );
+                }
+                step = Some(v);
+            }
+            if let Some(p) = step {
+                if let Some(q) = frame_step {
+                    ensure!(
+                        p == q,
+                        "weight tensor {id}: two stepping frames disagree on \
+                         the block pitch ({q} vs {p})"
+                    );
+                }
+                frame_step = Some(p);
+            }
+        }
     }
-    let (_, k, n) = consumers[0];
-    RegionLayout::HeadSliced {
-        heads: consumers.len() as u32,
+    blocks.sort_unstable();
+    let (k, n) = shape.unwrap_or((0, 0));
+    if blocks.len() < 2 {
+        // A plain shared weight (no consumers, or every consumer at one
+        // block — a single head slice is the whole tensor).
+        return Ok(RegionLayout::Dense);
+    }
+    // The block-index step: the gcd of the gaps between consecutive
+    // distinct blocks (an arithmetic progression {b0 + t·wos} gives wos;
+    // the FusedAttention per-head projections give d_h — bit-identical to
+    // the old "min positive b_off" for every regular set).
+    let off_step = blocks.windows(2).map(|w| w[1] - w[0]).fold(0u32, gcd_u32);
+    ensure!(
+        off_step > 0,
+        "weight tensor {id}: degenerate block set {blocks:?}"
+    );
+    let heads = (blocks[blocks.len() - 1] / off_step) + 1;
+    // The frame pitch: 0 (the natural packed block size) for a plain
+    // HeadSliced region — every pre-existing region keeps its addresses —
+    // else the frame's byte delta, beat-rounded and at least the natural
+    // block size (the blocks must not overlap). The lowering packs the
+    // stepping loop's streams at this pitch (`B % B_inner == 0`, M3); a
+    // stream step below the natural size leaves the frame's DMAs mixed,
+    // which the scheduler's `frame_delta` rejects at schedule time.
+    let pitch = match frame_step {
+        None => 0,
+        Some(fs) => {
+            let natural = k * packed_row_bytes(n, precision);
+            beat_pad(cfg, fs.max(natural))
+        }
+    };
+    Ok(RegionLayout::HeadSliced {
+        heads,
         block_rows: k,
         block_cols: n,
         off_step,
+        pitch,
+    })
+}
+
+/// The greatest common divisor (for the block-index step).
+fn gcd_u32(a: u32, b: u32) -> u32 {
+    let (mut a, mut b) = (a, b);
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
     }
+    a
 }
 
 /// The off-chip packing precision of every weight tensor a matmul consumes,
@@ -418,7 +669,7 @@ pub fn packed_col_byte_off(col: u32, precision: Precision) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::{Domain, PrimOp, Tensor};
+    use crate::program::{Domain, MatMul, PrimOp, StreamSpec, Tensor};
     use sdac_ir::HwConfig;
 
     fn cfg() -> HwConfig {
@@ -502,6 +753,203 @@ mod tests {
         // The input is the first region (ext_addr 0), as before the front
         // block existed.
         assert_eq!(plan.region(0).expect("input").ext_addr, 0);
+    }
+
+    /// The HeadSliced block addressing: `pitch = 0` keeps the natural
+    /// packed block size (`block_rows · stride`) — every pre-existing
+    /// region's addresses are bit-identical; a set pitch pads the blocks.
+    #[test]
+    fn head_sliced_pitch_zero_is_natural_padded_otherwise() {
+        let region = |pitch| Region {
+            tensor: 0,
+            ext_addr: 16,
+            rows: 4,
+            cols: 8,
+            stride: 8,
+            layout: RegionLayout::HeadSliced {
+                heads: 3,
+                block_rows: 4,
+                block_cols: 8,
+                off_step: 4,
+                pitch,
+            },
+        };
+        let natural = region(0);
+        assert_eq!(natural.block_addr(0), 16);
+        assert_eq!(natural.block_addr(4), 16 + 32, "block 1 at 1·4·8");
+        assert_eq!(natural.block_addr(8), 16 + 64);
+        assert_eq!(natural.size(), 96, "3 natural blocks");
+
+        let padded = region(64);
+        assert_eq!(padded.block_addr(0), 16);
+        assert_eq!(padded.block_addr(4), 16 + 64, "block 1 at 1·pitch");
+        assert_eq!(padded.block_addr(8), 16 + 128);
+        assert_eq!(padded.size(), 192, "3 pitched blocks");
+        assert_eq!(natural.w_load_shape(4), (4, 8));
+        assert_eq!(
+            padded.w_load_shape(4),
+            (4, 8),
+            "the block shape ignores the pitch"
+        );
+    }
+
+    /// A head loop stepping `weight_off_step` over the head blocks (GDN's
+    /// in-loop pass A/B shape): the weight tensor's region is `HeadSliced`
+    /// with the loop's frame delta as the block pitch — the streams'
+    /// `row_advance · beat_pad(cols)` (32 here) padded up to the natural
+    /// block size (8·2 = 16), beat-rounded (32).
+    #[test]
+    fn loop_stepped_weight_region_is_pitched() {
+        let c = cfg();
+        let p = wstep_program();
+        let plan = build_plan(&p, &c).expect("plans");
+        let w = plan.region(1).expect("w region");
+        assert_eq!(
+            w.layout,
+            RegionLayout::HeadSliced {
+                heads: 2,
+                block_rows: 8,
+                block_cols: 2,
+                off_step: 8,
+                pitch: 32,
+            },
+            "{:?}",
+            w.layout
+        );
+        assert_eq!(w.block_addr(0), w.ext_addr);
+        assert_eq!(
+            w.block_addr(8),
+            w.ext_addr + 32,
+            "the pitch, not the natural 16"
+        );
+        assert_eq!(w.size(), 64, "2 pitched blocks");
+        // The stream's own region is untouched (the lowering packs the
+        // streams at the frame pitch — M3).
+        let x = plan.region(0).expect("x region");
+        assert_eq!(x.layout, RegionLayout::Dense);
+        assert_eq!(x.stride, 8);
+    }
+
+    /// A plain (non-stepping) HeadSliced region keeps `pitch = 0`: the
+    /// FusedAttention per-head projections' addresses are bit-identical to
+    /// the pre-pitch layout.
+    #[test]
+    fn flat_head_sliced_keeps_pitch_zero() {
+        let c = cfg();
+        // Three flat matmuls consuming the head blocks of one weight
+        // tensor at b_off 0 / 4 / 8 (the FusedAttention projection shape).
+        let tensors = vec![
+            Tensor::new(0, "x", 8, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 12, 8, 8, Domain::W),
+            Tensor::new(2, "y", 8, 8, 8, Domain::C),
+        ];
+        let mm = |b_off| {
+            PrimOp::MatMul(MatMul {
+                a: 0,
+                b: 1,
+                c: 2,
+                m: 8,
+                n: 8,
+                k: 4,
+                a_off: 0,
+                b_off,
+                c_off: 0,
+                weight: Precision::Int8,
+                zero_acc: true,
+            })
+        };
+        let p = Program::single("flat-hs", 7, tensors, vec![mm(0), mm(4), mm(8)], 0, 2);
+        let plan = build_plan(&p, &c).expect("plans");
+        let w = plan.region(1).expect("w region");
+        assert_eq!(
+            w.layout,
+            RegionLayout::HeadSliced {
+                heads: 3,
+                block_rows: 4,
+                block_cols: 8,
+                off_step: 4,
+                pitch: 0,
+            },
+            "{:?}",
+            w.layout
+        );
+        assert_eq!(w.block_addr(8), w.ext_addr + 2 * 4 * 8, "natural pitch");
+    }
+
+    /// Mixed stream steps under one stepping frame leave the frame without
+    /// a single delta — the plan bails instead of guessing a pitch.
+    #[test]
+    fn mixed_stream_steps_under_stepping_frame_bail() {
+        let c = cfg();
+        let mut p = wstep_program();
+        // A second stream with a different step (row_advance 2 on the same
+        // 8-wide tensor: 16 ≠ 32).
+        if let PrimOp::Loop { streams, .. } = &mut p.ops_mut()[0] {
+            streams.push(StreamSpec {
+                tensor: 0,
+                row_advance: 2,
+                col_advance: 0,
+            });
+        }
+        let err = build_plan(&p, &c).expect_err("must bail").to_string();
+        assert!(err.contains("mixed stream steps"), "{err}");
+    }
+
+    /// Weight stepping at two nested levels is not staged yet (the W-load's
+    /// delta composition across two frames is open).
+    #[test]
+    fn two_level_weight_stepping_bails() {
+        let c = cfg();
+        let mut p = wstep_program();
+        // Wrap the head loop in an outer stepping loop.
+        let inner = p.ops_mut().remove(0);
+        p.ops_mut().insert(
+            0,
+            PrimOp::Loop {
+                count: 2,
+                streams: vec![],
+                weight_off_step: 4,
+                body: vec![inner],
+            },
+        );
+        let err = build_plan(&p, &c).expect_err("must bail").to_string();
+        assert!(err.contains("two"), "{err}");
+    }
+
+    /// The head-loop weight-stepping program the pitch tests share: a head
+    /// loop (count 2, `weight_off_step` 8) streams the 8-wide `x` (5 rows,
+    /// `row_advance` 4 -> frame step 32) and its body matmul reads the
+    /// (16 x 2) weight `w` in (8 x 2) row blocks (`w`'s natural block size
+    /// 16 < the frame step 32, so the region's pitch is 32).
+    fn wstep_program() -> Program {
+        let tensors = vec![
+            Tensor::new(0, "x", 5, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 16, 2, 8, Domain::W),
+            Tensor::new(2, "acc", 1, 2, 32, Domain::C),
+        ];
+        let body = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 4,
+                col_advance: 0,
+            }],
+            weight_off_step: 8,
+            body: vec![PrimOp::MatMul(MatMul {
+                a: 0,
+                b: 1,
+                c: 2,
+                m: 1,
+                n: 2,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+                zero_acc: true,
+            })],
+        };
+        Program::single("wstep", 7, tensors, vec![body], 0, 0)
     }
 
     #[test]

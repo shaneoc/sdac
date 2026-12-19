@@ -548,7 +548,11 @@ The compiler emits uops; `sdac-arch`'s uop sequencer consumes the same words.
 Sampling: `int8() = (next() % 255) as i64 - 127`;
 `ternary() = (next() % 3) as i64 - 1`; `int4() = (next() % 15) as i64 - 7`.
 Per-matmul weight seed = `model.seed ^ (0x9E3779B97F4A7C15 * op_index)`.
-The golden and the CLI both draw weights/inputs from this — never invent data.
+A loop-body matmul under a `weight_off_step ≠ 0` level with count `C`
+stands for `C` off-chip blocks (`b_off + t·weight_off_step`): its draw
+stream is `C` consecutive `k·n` blocks from the one seeded RNG (block `t`
+= chunk `t`; `C = 1` reproduces a single block exactly). The golden and
+the CLI both draw weights/inputs from this — never invent data.
 
 ---
 
@@ -1265,8 +1269,10 @@ pub enum PrimOp {
     // threading the inherited stream bases and weight offset): each
     // level pushes one hardware LOOP frame and every body DMA's address
     // stepping is classified against the frame stack (doc §5.2). A
-    // non-zero weight_off_step is still rejected (the body's W-domain
-    // stepping lands with the head-loop lowerings).
+    // non-zero weight_off_step is still rejected at schedule time (the
+    // body's W-domain stepping lands with the head-loop lowerings); the
+    // plan already stages the loop-stepped weight blocks — the region's
+    // block pitch becomes the stepping frame's byte delta (doc §5.2).
     // A persistent KV-cache / state write (top-level only): store `m` rows
     // of `src` into the persistent `dst` region at row base = the runtime
     // pos_offset. The scheduler lowers it to a DmaStore with FLAG_KV_POS
@@ -1505,8 +1511,18 @@ state_block_end)` records the block for the golden write-guard (doc §5.3). Then
 in tensor-id order: the model input (`Dense`, row-major `stride = cols` bytes),
 every weight (`Dense` for a single consumer, `HeadSliced` when several
 matmuls consume head slices of it — FusedAttention: `heads` blocks of
-`k × d_h` elements, block `b_off/off_step`), bit-packed at the consuming
-matmul's weight precision (a weight row of `cols` elements is
+`k × d_h` elements, block `b_off/off_step`; a loop-body matmul under a
+`weight_off_step ≠ 0` level stands for its whole block set
+`b_off + t·weight_off_step`, and the region's per-block address step is
+then padded to the hardware **frame pitch** `B` — the common per-iteration
+byte step of every DMA riding the frame: the stepping level's streams'
+uniform `row_advance·beat_pad(cols) + col_advance`, rounded up to at least
+the natural block size `block_rows·packed_row_bytes(block_cols)` and to a
+beat multiple, so the stepping W-load DMAs step the same delta as the
+stream DMAs (one delta per frame; the lowering packs the loop's streams at
+this pitch, `B % B_inner == 0`. Pitch `0` = the natural block size — every
+pre-existing region keeps its addresses bit-identically), bit-packed at the
+consuming matmul's weight precision (a weight row of `cols` elements is
 `packed_row_bytes(cols, precision)` bytes — Int8 = 1 byte/element, Int4 =
 2/byte, Ternary = 4/byte; a W tensor no matmul consumes — the Conv1D
 weight rows — keeps the raw Int8 byte layout), every other A8 intermediate
