@@ -9,9 +9,9 @@
 use anyhow::Result;
 use sdac_arch::harness::Harness;
 use sdac_compiler::{
-    Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, TensorPlan, VecOp, build_plan, fill_ext,
-    golden_run_all, golden_run_all_sub, golden_run_seeded, golden_run_sub, lower, lower_cached,
-    schedule,
+    Domain, MatMul, NO_TENSOR, PrimOp, Program, StreamSpec, Tensor, TensorPlan, VecOp, build_plan,
+    fill_ext, golden_run_all, golden_run_all_sub, golden_run_seeded, golden_run_sub, lower,
+    lower_cached, schedule,
 };
 use sdac_hdl::word::Word;
 use sdac_ir::microcode::{BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, UopKind, VecKind};
@@ -624,6 +624,108 @@ fn e2e_rope_standalone_full_and_partial_bit_exact() -> Result<()> {
     ])?;
     let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
+}
+
+/// A hand-built W-stepping head loop (plan Phase 5c — the GDN head loop's
+/// body shape, minimally): the loop streams `x` (row_advance 4 -> frame
+/// step 32) and its body matmul reads the (4 x 8) weight `w` in (2 x 8)
+/// row blocks at `b_off + t·2` — the region's block pitch is the frame
+/// step (32 > the natural 16, so the blocks are padded). The resident
+/// state `s` accumulates the streamed row per iteration (Add, in place —
+/// its A-load rides the frame at the same delta as the stepping W-load:
+/// one frame, one delta), and the quantized product writes back to `y`.
+///
+/// The harness run must match the golden bit for bit: the packed W-load
+/// unpacks the stepped head block (block `t` at the padded `block_addr`),
+/// and the frame steps both the stream A-load and the W-load by the pitch.
+#[test]
+fn e2e_w_stepping_head_loop_bit_exact() -> Result<()> {
+    let c = cfg();
+    let p = wstep_head_loop_program();
+    let plan = build_plan(&p, &c)?;
+    let sched = schedule(&p, &plan, &c)?;
+    let ext_len = ((plan.total_bytes as usize) + 63) & !63;
+    let mut h = Harness::new(&c, sched.uops.len() as u32, ext_len)?;
+    fill_ext(&mut h.ext, &p, &plan)?;
+    h.load_program(&sched.uops)?;
+    h.run_single_pass(0, sched.subroutines[1].start_pc, 1_000_000)?;
+    let golden = golden_run_seeded(&p, &c)?;
+    check_output(&h, &p, &c, &golden)
+}
+
+/// The W-stepping head loop the e2e test runs (mirrors the scheduler
+/// unit test's program): `x` (5 x 8, the model input) streams at
+/// row_advance 4; `w` (4 x 8) is read in (2 x 8) row blocks stepping
+/// `weight_off_step` 2; `s` (1 x 8) is the zero-initialized loop state;
+/// `y` (1 x 8) is the output.
+fn wstep_head_loop_program() -> Program {
+    let tensors = vec![
+        Tensor::new(0, "x", 5, 8, 8, Domain::A8),
+        Tensor::new(1, "w", 4, 8, 8, Domain::W),
+        Tensor::new(2, "s", 1, 8, 8, Domain::A8),
+        Tensor::new(3, "c", 1, 8, 32, Domain::C),
+        Tensor::new(4, "y", 1, 8, 8, Domain::A8),
+    ];
+    let body = vec![
+        PrimOp::Vec(VecOp {
+            kind: VecKind::Add,
+            in1: 0,
+            in2: 2,
+            out: 2,
+            m: 1,
+            n: 8,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: 0,
+            in1_bits: 8,
+            in2_bits: 8,
+            out_bits: 8,
+            pos: 0,
+            kv_mask: false,
+        }),
+        PrimOp::MatMul(MatMul {
+            a: 2,
+            b: 1,
+            c: 3,
+            m: 1,
+            n: 8,
+            k: 2,
+            a_off: 0,
+            b_off: 0,
+            c_off: 0,
+            weight: Precision::Int8,
+            zero_acc: true,
+        }),
+        PrimOp::Vec(VecOp {
+            kind: VecKind::ScaleShift,
+            in1: 3,
+            in2: NO_TENSOR,
+            out: 4,
+            m: 1,
+            n: 8,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+            in1_bits: 32,
+            in2_bits: 0,
+            out_bits: 8,
+            pos: 0,
+            kv_mask: false,
+        }),
+    ];
+    let loop_op = PrimOp::Loop {
+        count: 2,
+        streams: vec![StreamSpec {
+            tensor: 0,
+            row_advance: 4,
+            col_advance: 0,
+        }],
+        weight_off_step: 2,
+        body,
+    };
+    Program::single("wstep-loop-e2e", 7, tensors, vec![loop_op], 0, 4)
 }
 
 /// Residual skip on 8x8: save the first matmul's quantized output to slot

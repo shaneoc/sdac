@@ -42,7 +42,7 @@ use sdac_ir::microcode::{
 };
 use sdac_ir::tiling::{matmul_tiles, vec_fit};
 
-use crate::plan::{RegionLayout, TensorPlan, packed_col_byte_off};
+use crate::plan::{Region, RegionLayout, TensorPlan, packed_col_byte_off};
 use crate::program::{
     CacheWrite, Domain, MatMul, NO_TENSOR, PrimOp, Program, StreamSpec, Subroutine, VecOp,
 };
@@ -610,6 +610,11 @@ struct FrameCtx<'a> {
     frame: Option<u32>,
     /// The level's streams (tensor -> `row_advance`).
     streams: &'a [StreamSpec],
+    /// The level's `weight_off_step` (0 = iteration-invariant B block):
+    /// a body matmul's W-domain B W-loads ride the innermost non-zero
+    /// level's frame, stepping by the region's block pitch per iteration
+    /// ([`classify_w_load`]).
+    weight_off_step: u32,
 }
 
 /// Classify one body DMA on stream tensor `t` (region row pitch
@@ -655,6 +660,68 @@ fn classify_dma(frames: &[FrameCtx], t: u32, stride: u32) -> (u8, Vec<(u32, u32)
         return (0, rides);
     }
     (mask, rides)
+}
+
+/// Classify one body W-load (a W-domain B block) against the frame stack:
+/// the W-load rides the innermost enclosing level whose `weight_off_step`
+/// is non-zero — its block steps by `(weight_off_step / off_step) · pitch`
+/// bytes per iteration (one block step for a pure progression; the plan
+/// sizes `off_step` so it divides the step) — and excludes every other
+/// active frame (the block is iteration-invariant within them). The frame's
+/// uniformity ([`frame_delta`]) then forces the W-load's step to equal the
+/// streams' step: the lowering packs the loop's streams at the region's
+/// block pitch (the plan's per-frame canonical pitch, M3).
+///
+/// A matmul under no stepping level — or under a count == 1 one (no frame
+/// pushed), or over a dense region (which ignores `b_off`) — is
+/// iteration-invariant like [`classify_dma`]'s unstreamed tensor: every
+/// active frame excluded (`DMA_FRAME_STEP_NONE`) when frames are active,
+/// the default `0` otherwise.
+fn classify_w_load(frames: &[FrameCtx], region: &Region) -> Result<(u8, Vec<(u32, u32)>)> {
+    // The innermost stepping level with a pushed frame.
+    let mut stepping: Option<(u32, u32)> = None; // (frame, weight_off_step)
+    let mut n_active = 0u32;
+    for f in frames {
+        if let Some(fi) = f.frame {
+            n_active = fi + 1;
+            if f.weight_off_step != 0 {
+                stepping = Some((fi, f.weight_off_step));
+            }
+        }
+    }
+    let (fi, wos) = match stepping {
+        Some(s) => s,
+        None => {
+            if n_active > 0 {
+                return Ok((0xf, Vec::new()));
+            }
+            return Ok((0, Vec::new()));
+        }
+    };
+    let RegionLayout::HeadSliced { off_step, .. } = region.layout else {
+        // A dense region ignores b_off: the block is iteration-invariant
+        // (the golden's dense read agrees). Unreachable for a stepping
+        // consumer — the plan pitches its tensor's region.
+        return Ok((0xf, Vec::new()));
+    };
+    ensure!(
+        off_step > 0 && wos % off_step == 0,
+        "the body weight block step {wos} is not a multiple of the region's \
+         block offset step {off_step} — the W-load cannot step the blocks \
+         uniformly"
+    );
+    let step = (wos / off_step) * region.block_pitch();
+    // Exclude every other active frame (the W-load rides only the stepping
+    // one).
+    let mut mask = 0u8;
+    for f in frames {
+        if let Some(fj) = f.frame {
+            if fj != fi {
+                mask |= 1 << fj;
+            }
+        }
+    }
+    Ok((mask, vec![(fi, step)]))
 }
 
 /// The per-iteration byte delta of hardware frame `frame`: the common
@@ -1767,15 +1834,12 @@ impl<'a> Ctx<'a> {
         };
         ensure!(*count >= 1, "op {i}: loop trip count must be >= 1");
         let is_stream = |t: u32| streams.iter().any(|s| s.tensor == t);
-        // The v1 body class has no W-domain B (a body matmul's B must be a
-        // stream, checked below), so there is no weight block for the
-        // frame to step; the head-loop lowerings that need it land with
-        // the scheduler's W-domain B stepping (plan Phase 3c).
-        ensure!(
-            *weight_off_step == 0,
-            "op {i}: the v1 loop body has no W-domain B to step \
-             (weight_off_step = {weight_off_step})"
-        );
+        // `weight_off_step` steps the body matmuls' W-domain B blocks (the
+        // head loop's per-head weight slices): the W-loads ride the
+        // stepping level's frame at the region's block pitch
+        // ([`classify_w_load`]). A level with no W-domain body matmul
+        // carries the knob inertly (the golden's `b_off_extra` only feeds
+        // W-domain reads).
         // A stream advances by rows OR by columns, never both (the golden
         // view and the scheduler's stepping classification key off the
         // mode; `col_advance` is the RoPE head loop's per-head column
@@ -1807,6 +1871,7 @@ impl<'a> Ctx<'a> {
         let me = FrameCtx {
             frame: (*count >= 2).then_some(frame_idx),
             streams,
+            weight_off_step: *weight_off_step,
         };
         let all_frames: Vec<FrameCtx> = frames.iter().copied().chain(std::iter::once(me)).collect();
 
@@ -1863,31 +1928,54 @@ impl<'a> Ctx<'a> {
                         self.program.tensor(mm.a)?.domain == Domain::A8,
                         "op {i}.{j}: a body matmul's A operand must be A8"
                     );
-                    ensure!(
-                        is_stream(mm.b),
-                        "op {i}.{j}: a body matmul's B operand must be a stream (a \
-                         W-domain B needs a static W-load, which the loop frame cannot \
-                         express; an A8 re-pack B would A-load inside the frame)"
-                    );
-                    ensure!(
-                        streams
-                            .iter()
-                            .all(|s| s.tensor != mm.b || s.col_advance == 0),
-                        "op {i}.{j}: a column-stream body matmul B is not supported yet \
-                         (the k-tiled body matmul lands with Phase 3c)"
-                    );
-                    let rb = self.plan.region(mm.b).ok_or_else(|| {
-                        anyhow!("op {i}.{j}: body stream B tensor {} has no region", mm.b)
-                    })?;
-                    ensure!(
-                        mm.k * mm.n == rb.cols,
-                        "op {i}.{j}: body stream B tensor `{}` ({} cols) re-shaped to \
-                         ({}x{}): the region row must hold the op's k*n elements",
-                        self.program.tensor(mm.b)?.name,
-                        rb.cols,
-                        mm.k,
-                        mm.n
-                    );
+                    if self.program.tensor(mm.b)?.domain == Domain::W {
+                        // A W-domain B: the W-load reads the loop-stepped
+                        // head block (block_addr(b_off), riding the
+                        // stepping frame at the region's block pitch) or
+                        // the iteration-invariant block (no stepping level).
+                        let rb = self.plan.region(mm.b).ok_or_else(|| {
+                            anyhow!("op {i}.{j}: body weight B tensor {} has no region", mm.b)
+                        })?;
+                        ensure!(
+                            mm.b_off == 0 || matches!(rb.layout, RegionLayout::HeadSliced { .. }),
+                            "op {i}.{j}: b_off = {} on a dense weight region — the body \
+                             W-load cannot select a block",
+                            mm.b_off
+                        );
+                        let (rows, cols) = rb.w_load_shape(mm.b_off);
+                        ensure!(
+                            (rows, cols) == (mm.k, mm.n),
+                            "op {i}.{j}: body weight B block is {rows}x{cols}, the matmul \
+                             reads {}x{}",
+                            mm.k,
+                            mm.n
+                        );
+                    } else {
+                        ensure!(
+                            is_stream(mm.b),
+                            "op {i}.{j}: a body matmul's B operand must be a stream or a \
+                             weight (an A8 re-pack B would A-load inside the frame)"
+                        );
+                        ensure!(
+                            streams
+                                .iter()
+                                .all(|s| s.tensor != mm.b || s.col_advance == 0),
+                            "op {i}.{j}: a column-stream body matmul B is not supported yet \
+                             (the k-tiled body matmul lands with Phase 3c)"
+                        );
+                        let rb = self.plan.region(mm.b).ok_or_else(|| {
+                            anyhow!("op {i}.{j}: body stream B tensor {} has no region", mm.b)
+                        })?;
+                        ensure!(
+                            mm.k * mm.n == rb.cols,
+                            "op {i}.{j}: body stream B tensor `{}` ({} cols) re-shaped to \
+                             ({}x{}): the region row must hold the op's k*n elements",
+                            self.program.tensor(mm.b)?.name,
+                            rb.cols,
+                            mm.k,
+                            mm.n
+                        );
+                    }
                 }
                 PrimOp::Vec(v) => {
                     ensure!(
@@ -2404,26 +2492,56 @@ impl<'a> Ctx<'a> {
         };
         self.evict_c(c_bank, i)?;
         self.evict_w(w_bank)?;
-        // The stream B row-t W-load (the frame steps the address by the
-        // region's row pitch per iteration; the classification records
-        // the frames the B tensor rides — a stream of an enclosing level
-        // steps with them too).
         let b_region = self
             .plan
             .region(mm.b)
-            .ok_or_else(|| anyhow!("op {i}.{j}: body stream B tensor {} has no region", mm.b))?;
-        let (mask, rides) = classify_dma(frames, mm.b, b_region.stride);
-        body.dma(
-            MicroOp::dma_load_shape(
-                w_bank,
-                b_region.ext_addr,
-                mm.k as u16,
-                mm.n as u16,
-                mm.n as u16,
-            ),
-            mask,
-            rides,
-        );
+            .ok_or_else(|| anyhow!("op {i}.{j}: body B tensor {} has no region", mm.b))?;
+        let (load, mask, rides) = if self.program.tensor(mm.b)?.domain == Domain::W {
+            // A W-domain B: the W-load reads the block at block_addr(b_off)
+            // (the stepping frame steps it by the region's block pitch per
+            // iteration — the classification records the frames it rides;
+            // the packed load unpacks the block at the layer's weight
+            // precision, like the top-level W-loads).
+            let base = match b_region.layout {
+                RegionLayout::Dense => b_region.ext_addr,
+                RegionLayout::HeadSliced { .. } => b_region.block_addr(mm.b_off),
+                _ => bail!(
+                    "op {i}.{j}: the body weight B tensor `{}` has no loadable region",
+                    self.program.tensor(mm.b)?.name
+                ),
+            };
+            let (mask, rides) = classify_w_load(frames, b_region)?;
+            (
+                MicroOp::dma_load_shape_packed(
+                    w_bank,
+                    base,
+                    mm.k as u16,
+                    mm.n as u16,
+                    b_region.stride as u16,
+                    mm.weight.dma_pack_flag(),
+                ),
+                mask,
+                rides,
+            )
+        } else {
+            // The stream B row-t W-load (the frame steps the address by the
+            // region's row pitch per iteration; the classification records
+            // the frames the B tensor rides — a stream of an enclosing level
+            // steps with them too).
+            let (mask, rides) = classify_dma(frames, mm.b, b_region.stride);
+            (
+                MicroOp::dma_load_shape(
+                    w_bank,
+                    b_region.ext_addr,
+                    mm.k as u16,
+                    mm.n as u16,
+                    mm.n as u16,
+                ),
+                mask,
+                rides,
+            )
+        };
+        body.dma(load, mask, rides);
         // Zero-accumulate: the body C is fresh every iteration (doc §5.2).
         body.vec(MicroOp::compute(
             c_bank,
@@ -5243,18 +5361,257 @@ mod tests {
         Program::single("dot", 7, tensors, vec![body], 0, 0)
     }
 
+    /// [`classify_w_load`]: the frame-stepping classification of a
+    /// W-domain body W-load — it rides the innermost `weight_off_step ≠ 0`
+    /// level's frame at the region's block pitch and excludes every other
+    /// active frame; with no stepping level it is iteration-invariant.
     #[test]
-    fn scheduler_rejects_nonzero_weight_off_step() {
-        // The W-domain B stepping knob is Phase 3 machinery (the head
-        // loop's per-head weight blocks): the v1 loop body has no
-        // W-domain B, so a non-zero step is rejected before anything
-        // emits.
-        let p = dot_loop_program(8);
-        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
-        let err = schedule(&p, &plan, &e2e_cfg())
+    fn classify_w_load_masks_and_steps() {
+        let hs = Region {
+            tensor: 1,
+            ext_addr: 64,
+            rows: 4,
+            cols: 8,
+            stride: 8,
+            layout: RegionLayout::HeadSliced {
+                heads: 2,
+                block_rows: 2,
+                block_cols: 8,
+                off_step: 2,
+                pitch: 32,
+            },
+        };
+        let dense = Region {
+            layout: RegionLayout::Dense,
+            ..hs
+        };
+        let streams = [StreamSpec {
+            tensor: 0,
+            row_advance: 4,
+            col_advance: 0,
+        }];
+        // One stepping frame: the W-load rides it at (wos/off_step)·pitch,
+        // excluding nothing (the only frame).
+        let frames = [FrameCtx {
+            frame: Some(0),
+            streams: &streams,
+            weight_off_step: 2,
+        }];
+        let (mask, rides) = classify_w_load(&frames, &hs).expect("classifies");
+        assert_eq!(mask, 0, "the only frame is ridden, not excluded");
+        assert_eq!(rides, vec![(0, 32)], "1 block step · pitch 32");
+        // A multi-block step: wos 4 over off_step 2 -> 2 block steps.
+        let frames = [FrameCtx {
+            frame: Some(0),
+            streams: &streams,
+            weight_off_step: 4,
+        }];
+        let (_, rides) = classify_w_load(&frames, &hs).expect("classifies");
+        assert_eq!(rides, vec![(0, 64)]);
+        // A step that is not a block multiple bails.
+        let frames = [FrameCtx {
+            frame: Some(0),
+            streams: &streams,
+            weight_off_step: 3,
+        }];
+        let err = classify_w_load(&frames, &hs)
             .expect_err("must bail")
             .to_string();
-        assert!(err.contains("weight_off_step"), "{err}");
+        assert!(err.contains("not a multiple"), "{err}");
+        // Two frames, the inner one stepping: the W-load rides the inner
+        // frame and excludes the outer one (bit 0).
+        let frames = [
+            FrameCtx {
+                frame: Some(0),
+                streams: &streams,
+                weight_off_step: 0,
+            },
+            FrameCtx {
+                frame: Some(1),
+                streams: &streams,
+                weight_off_step: 2,
+            },
+        ];
+        let (mask, rides) = classify_w_load(&frames, &hs).expect("classifies");
+        assert_eq!(mask, 0b0001, "the outer frame is excluded");
+        assert_eq!(rides, vec![(1, 32)]);
+        // No stepping level: iteration-invariant — every active frame
+        // excluded when frames are active, the default 0 otherwise.
+        let frames = [FrameCtx {
+            frame: Some(0),
+            streams: &streams,
+            weight_off_step: 0,
+        }];
+        let (mask, rides) = classify_w_load(&frames, &hs).expect("classifies");
+        assert_eq!(mask, 0xf);
+        assert!(rides.is_empty());
+        let (mask, rides) = classify_w_load(&[], &hs).expect("classifies");
+        assert_eq!(mask, 0);
+        assert!(rides.is_empty());
+        // A count == 1 level pushes no frame: its weight step contributes
+        // nothing (only t = 0 runs) — invariant under the outer frame.
+        let frames = [FrameCtx {
+            frame: None,
+            streams: &streams,
+            weight_off_step: 2,
+        }];
+        let (mask, rides) = classify_w_load(&frames, &hs).expect("classifies");
+        assert_eq!(mask, 0, "no active frame to exclude");
+        assert!(rides.is_empty());
+        // A dense region ignores b_off: iteration-invariant even under a
+        // stepping frame (the golden's dense read agrees).
+        let frames = [FrameCtx {
+            frame: Some(0),
+            streams: &streams,
+            weight_off_step: 2,
+        }];
+        let (mask, rides) = classify_w_load(&frames, &dense).expect("classifies");
+        assert_eq!(mask, 0xf);
+        assert!(rides.is_empty());
+    }
+
+    /// A head loop stepping `weight_off_step` over a weight tensor's head
+    /// blocks (plan Phase 5c — the GDN head loop's body shape, minimally):
+    /// the loop streams `x` (row_advance 4 -> frame step 32) and its body
+    /// matmul reads the (4 x 8) weight `w` in (2 x 8) row blocks at
+    /// `b_off + t·2` — the region's pitch is the frame step (32 > the
+    /// natural 16, so the blocks are padded). The resident state `s`
+    /// accumulates the streamed row (the Add's A-load rides the frame at
+    /// 32 — the same delta as the stepping W-load: one frame, one delta);
+    /// the quantized product writes back to `y`.
+    ///
+    /// The emitted frame carries delta = the block pitch: the body runs at
+    /// the iteration-0 addresses, the W-load at `block_addr(0)` (riding the
+    /// frame, no exclusion), and the frame steps both riders by the pitch
+    /// per iteration.
+    #[test]
+    fn w_stepping_loop_body_schedulable() {
+        let p = wstep_loop_program();
+        let c = e2e_cfg();
+        let plan = build_plan(&p, &c).expect("plans");
+        // The weight region: 2 pitched blocks of (2 x 8) at the frame step.
+        let w = plan.region(1).expect("w region");
+        assert_eq!(
+            w.layout,
+            RegionLayout::HeadSliced {
+                heads: 2,
+                block_rows: 2,
+                block_cols: 8,
+                off_step: 2,
+                pitch: 32,
+            },
+            "{:?}",
+            w.layout
+        );
+        let s = schedule(&p, &plan, &c).expect("schedules");
+        s.verify(&c).expect("legal");
+        // One frame: LOOP_BEGIN(2, 32) — the stream A-load and the stepping
+        // W-load share the pitch delta.
+        let lbs: Vec<usize> = (0..s.uops.len())
+            .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
+            .collect();
+        assert_eq!(lbs.len(), 1, "one frame: {:?}", s.uops);
+        assert_eq!(s.uops[lbs[0]].len, 2, "the trip count");
+        assert_eq!(s.uops[lbs[0]].ext_addr, 32, "the block-pitch delta");
+        // The body: the stream A-load (mask 0 — rides the frame) and the
+        // W-load at block_addr(0) (riding the frame, no exclusion), the
+        // packed load at the weight precision.
+        let body = &s.uops[lbs[0] + 1..s.uops.len() - 1];
+        let loads: Vec<&MicroOp> = body.iter().filter(|u| u.kind == UopKind::DmaLoad).collect();
+        assert_eq!(loads.len(), 2, "the A-load + the W-load: {body:?}");
+        assert!(
+            loads.iter().all(|u| u.frame_mask() == 0),
+            "both DMAs ride the one frame: {loads:?}"
+        );
+        let w_load = loads
+            .iter()
+            .find(|u| u.dst == sdac_ir::microcode::BANK_W0 || u.dst == sdac_ir::microcode::BANK_W1)
+            .copied()
+            .expect("a W-bank W-load");
+        assert_eq!(w_load.ext_addr, w.block_addr(0), "the block-0 address");
+        assert_eq!(
+            w_load.flags & 0x3,
+            Precision::Int8.dma_pack_flag() & 0x3,
+            "the packed weight load"
+        );
+        assert_eq!(w_load.m_off, 2, "the block's rows");
+        assert_eq!(w_load.n_off, 8, "the block's cols");
+    }
+
+    /// The W-stepping head loop the 5c scheduler test schedules (the e2e
+    /// bit-exact test mirrors it): the resident state `s` (1 x 8, zero
+    /// A-load) accumulates the streamed `x` row per iteration (Add, in
+    /// place), the body matmul reads the (2 x 8) weight block at
+    /// `b_off + t·2` (the (4 x 8) tensor's row blocks; the region's pitch
+    /// is the frame step 32), and the quantized product writes back to `y`.
+    fn wstep_loop_program() -> Program {
+        let tensors = vec![
+            Tensor::new(0, "x", 5, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 4, 8, 8, Domain::W),
+            Tensor::new(2, "s", 1, 8, 8, Domain::A8),
+            Tensor::new(3, "c", 1, 8, 32, Domain::C),
+            Tensor::new(4, "y", 1, 8, 8, Domain::A8),
+        ];
+        let body = vec![
+            PrimOp::Vec(VecOp {
+                kind: VecKind::Add,
+                in1: 0,
+                in2: 2,
+                out: 2,
+                m: 1,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 0,
+                in1_bits: 8,
+                in2_bits: 8,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            }),
+            PrimOp::MatMul(MatMul {
+                a: 2,
+                b: 1,
+                c: 3,
+                m: 1,
+                n: 8,
+                k: 2,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+                zero_acc: true,
+            }),
+            PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1: 3,
+                in2: NO_TENSOR,
+                out: 4,
+                m: 1,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            }),
+        ];
+        let loop_op = PrimOp::Loop {
+            count: 2,
+            streams: vec![StreamSpec {
+                tensor: 0,
+                row_advance: 4,
+                col_advance: 0,
+            }],
+            weight_off_step: 2,
+            body,
+        };
+        Program::single("wstep-loop", 7, tensors, vec![loop_op], 0, 4)
     }
 
     /// A body matmul with `zero_acc == false` (a resident accumulator, plan
@@ -5485,10 +5842,12 @@ mod tests {
             FrameCtx {
                 frame: Some(0),
                 streams: &outer_streams,
+                weight_off_step: 0,
             },
             FrameCtx {
                 frame: Some(1),
                 streams: &inner_streams,
+                weight_off_step: 0,
             },
         ];
         // x rides both frames: no exclusion; step = row_advance · stride.
@@ -5514,6 +5873,7 @@ mod tests {
         let one = [FrameCtx {
             frame: Some(0),
             streams: &outer_streams,
+            weight_off_step: 0,
         }];
         let (mask, rides) = classify_dma(&one, 1, 8);
         assert_eq!(mask, 0xf, "y rides no pushed frame under one level");

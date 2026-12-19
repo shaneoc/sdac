@@ -40,14 +40,10 @@ pub struct Tensor {
 }
 
 impl Tensor {
-    pub(crate) fn new(
-        id: u32,
-        name: &str,
-        rows: u32,
-        cols: u32,
-        bits: u32,
-        domain: Domain,
-    ) -> Self {
+    /// A new tensor: `rows × cols` elements of the value domain, value
+    /// width `bits`. Public for the hand-built test programs (the
+    /// lowering interns its own).
+    pub fn new(id: u32, name: &str, rows: u32, cols: u32, bits: u32, domain: Domain) -> Self {
         Tensor {
             id,
             name: name.into(),

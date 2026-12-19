@@ -1269,10 +1269,14 @@ pub enum PrimOp {
     // threading the inherited stream bases and weight offset): each
     // level pushes one hardware LOOP frame and every body DMA's address
     // stepping is classified against the frame stack (doc §5.2). A
-    // non-zero weight_off_step is still rejected at schedule time (the
-    // body's W-domain stepping lands with the head-loop lowerings); the
-    // plan already stages the loop-stepped weight blocks — the region's
-    // block pitch becomes the stepping frame's byte delta (doc §5.2).
+    // non-zero weight_off_step steps the body matmuls' W-domain B: the
+    // per-iteration W-load reads block b_off + t·weight_off_step at the
+    // region's block_addr, riding the innermost stepping level's frame at
+    // the region's block pitch — the stepping frame's byte delta (the
+    // plan stages the loop-stepped blocks and pitches the region to it,
+    // doc §5.2). A level with no W-domain body matmul carries the knob
+    // inertly (the golden's weight-offset threading only feeds W-domain
+    // reads).
     // A persistent KV-cache / state write (top-level only): store `m` rows
     // of `src` into the persistent `dst` region at row base = the runtime
     // pos_offset. The scheduler lowers it to a DmaStore with FLAG_KV_POS
@@ -1762,9 +1766,14 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    pass B `Y`, the flash `O_acc`: the golden's per-iteration C reset
    excludes it, it carries across iterations) bails until the
    resident-C emission lands with Phase 5), with an A8 `a`
-   and a **stream** `b` (a W-domain B would need a static W-load, an A8
-   re-pack B an in-frame A-load; a column-stream B bails — the
-   k-tiled body matmul lands with Phase 3c); a body `Vec` is
+   and a **stream** or **weight** `b`: a stream B is W-loaded per
+   iteration from its region row (the frame steps it); a W-domain B is
+   W-loaded per iteration from the block at `block_addr(b_off)` — a
+   `weight_off_step ≠ 0` level's head blocks step at the region's block
+   pitch, riding the stepping frame (the W-load's step equals the
+   streams' step: one delta per frame; an A8 re-pack B would need an
+   in-frame A-load and a column-stream B bails — the k-tiled body
+   matmul lands with Phase 3c); a body `Vec` is
    `ScaleShift`/`Add`/`Sub`/`Extend`/`Scale`/`RoPE` only (the
    strip-scheduled kinds are unrollable only outside a frame) and
    `vec_fit`-bounded. A body `RoPE` (the head loop) is in place
