@@ -51,7 +51,11 @@
 //! every DMA uop launched while the frame is active (so the loop body can
 //! sweep a row of a strided off-chip region). `LOOP_END` (op 9) closes the
 //! innermost open frame; when its trip count has been exhausted the PC
-//! back-jumps to `start − 1`. The sequencer supports up to 3 nested frames.
+//! back-jumps to `start − 1`. The sequencer supports up to 4 nested frames
+//! (`LOOP_DEPTH`). Each DMA uop carries a 4-bit per-frame stepping-exclude
+//! mask in `flags[7:4]` (see [`DMA_FRAME_MASK_BITS`]): bit f = 1 excludes
+//! frame f from this uop's address stepping, so a body can mix DMAs that
+//! ride different frame combinations (and iteration-invariant DMAs).
 
 use anyhow::{Result, bail};
 
@@ -93,8 +97,36 @@ pub const DMA_PACK_TERNARY: u8 = 2;
 /// pre-existing store keeps `flags = 0` (flag clear) and encodes unchanged.
 pub const FLAG_KV_POS: u8 = 1 << 0;
 
+/// Per-frame stepping-exclude mask of a DMA uop (`flags[7:4]`, DMA ops
+/// only): while nested loop frames are active, a DMA's off-chip pointer
+/// advances by `Σ_{f active, mask[f] == 0} iter_f · delta_f` — bit f of
+/// the mask **excludes** frame f from this uop's stepping.
+///
+/// The mask is an EXCLUDE encoding on purpose: `0` (every pre-existing
+/// DMA uop) keeps every active frame's contribution — bit-identical to
+/// the unconditional `Σ iter_f · delta_f` the frames first shipped
+/// with — while `0b1111` ([`DMA_FRAME_STEP_NONE`]) makes the uop
+/// iteration-invariant (its address rides neither frame). An include
+/// encoding could not express "no frame contributes". Inactive frames
+/// hold `iter = 0`, so mask bits for frames that were never pushed
+/// contribute 0 regardless.
+///
+/// `Schedule::verify` accepts any mask value on a `DmaLoad`/`DmaStore`
+/// and rejects the bits on every other kind — except `VecPost`, which
+/// kind-aliases bits [5:4] (the wide-strip mode bits + `FLAG_KV_MASK`,
+/// validated per kind; bits [7:6] stay rejected there). A uop has
+/// exactly one kind, so the aliasing is unambiguous.
+pub const DMA_FRAME_MASK_SHIFT: u32 = 4;
+/// The frame-mask bit field (`flags[7:4]`).
+pub const DMA_FRAME_MASK_BITS: u8 = 0xf0;
+/// Exclude every frame: the uop's off-chip address never advances inside
+/// a loop body (iteration-invariant DMAs — e.g. a `CacheWrite` store
+/// whose address rides the runtime `pos_offset`, not a frame).
+pub const DMA_FRAME_STEP_NONE: u8 = DMA_FRAME_MASK_BITS;
+
 /// The source element width (bits) of a `DmaLoad` packing-mode flag:
-/// `8 >> flags` for the legal flags `0..=2`.
+/// `8 >> flags` for the legal flags `0..=2` (the frame-mask bits
+/// `flags[7:4]` are masked off before the call).
 pub fn dma_pack_bits(flags: u8) -> Result<u32> {
     match flags {
         DMA_PACK_INT8 => Ok(8),
@@ -116,14 +148,17 @@ pub enum UopKind {
     Nop = 6,
     Halt = 7,
     /// Push a hardware loop frame: `len` = trip count, `ext_addr` =
-    /// per-iteration byte delta for DMAs launched inside the frame.
+    /// per-iteration byte delta for the DMAs launched inside the frame
+    /// that do not exclude it (see [`DMA_FRAME_MASK_BITS`]).
     LoopBegin = 8,
     /// Close the innermost open loop frame.
     LoopEnd = 9,
 }
 
 /// Maximum nesting depth of [`UopKind::LoopBegin`] frames in `uop_seq`.
-pub const LOOP_DEPTH: u32 = 3;
+/// 4 covers the deepest lowering a ModelGraph layer needs: GQA flash
+/// attention nests group × head-in-group × query-tile × KV-tile.
+pub const LOOP_DEPTH: u32 = 4;
 
 impl UopKind {
     pub fn from_u8(v: u8) -> Result<Self> {
@@ -480,6 +515,20 @@ impl MicroOp {
         self
     }
 
+    /// Set the per-frame stepping-exclude mask (`flags[7:4]`; DMA ops
+    /// only — see [`DMA_FRAME_MASK_BITS`]). `mask` bit f = 1 excludes
+    /// frame f from this uop's off-chip address stepping inside loop
+    /// frames; `0` (the default) keeps every active frame's contribution.
+    pub fn with_frame_mask(mut self, mask: u8) -> Self {
+        self.flags = (self.flags & !DMA_FRAME_MASK_BITS) | ((mask & 0xf) << DMA_FRAME_MASK_SHIFT);
+        self
+    }
+
+    /// The per-frame stepping-exclude mask (`flags[7:4]`, DMA ops only).
+    pub fn frame_mask(&self) -> u8 {
+        (self.flags & DMA_FRAME_MASK_BITS) >> DMA_FRAME_MASK_SHIFT
+    }
+
     /// The bank family a DMA op targets (0 = W, 1 = A, 2 = C).
     fn dma_family(&self) -> u8 {
         let bank = match self.kind {
@@ -570,7 +619,10 @@ impl MicroOp {
     /// matching [`Self::loop_end`]. `delta` is added to the `ext_addr` of
     /// every DMA uop launched inside the active frame, once per iteration,
     /// so a body sweeping a row/strip of a strided region advances its
-    /// off-chip pointer automatically (all nested frames' deltas are summed).
+    /// off-chip pointer automatically. A DMA whose
+    /// [`DMA_FRAME_MASK_BITS`](DMA_FRAME_MASK_BITS) mask excludes the
+    /// frame (or every frame) skips its contribution; the remaining
+    /// active frames' deltas are summed.
     pub fn loop_begin(count: u32, delta: u32) -> Self {
         MicroOp {
             kind: UopKind::LoopBegin,
@@ -892,6 +944,46 @@ mod tests {
         assert_eq!(dma_pack_bits(DMA_PACK_INT4).expect("bits"), 4);
         assert_eq!(dma_pack_bits(DMA_PACK_TERNARY).expect("bits"), 2);
         assert!(dma_pack_bits(3).is_err());
+        // The pack mode is read from flags[1:0]; a frame mask above it
+        // does not disturb it (the caller masks the bits off first).
+        let masked = (0b1010u8 << DMA_FRAME_MASK_SHIFT) | DMA_PACK_INT4;
+        assert_eq!(
+            dma_pack_bits(masked & !DMA_FRAME_MASK_BITS).expect("bits"),
+            4
+        );
+    }
+
+    #[test]
+    fn frame_mask_round_trip() {
+        // The exclude mask rides `flags[7:4]` and round-trips through the
+        // words, coexisting with the kind-specific flag bits below it.
+        assert_eq!(DMA_FRAME_MASK_BITS, 0xf0);
+        assert_eq!(DMA_FRAME_STEP_NONE, 0xf0);
+        // Default: every active frame contributes (mask 0).
+        assert_eq!(MicroOp::dma_load(BANK_A0, 0x1000, 64).frame_mask(), 0);
+        assert_eq!(MicroOp::dma_store(BANK_A0, 0x1000, 64).frame_mask(), 0);
+        // A masked W load keeps its packing mode.
+        let op = MicroOp::dma_load_shape_packed(BANK_W0, 0x400, 4, 8, 4, DMA_PACK_INT4)
+            .with_frame_mask(0b1010);
+        let back = MicroOp::from_words(op.to_words()).expect("decodes");
+        assert_eq!(op, back, "round trip for {op:?}");
+        assert_eq!(back.frame_mask(), 0b1010);
+        assert_eq!(back.flags & !DMA_FRAME_MASK_BITS, DMA_PACK_INT4);
+        // A masked store keeps FLAG_KV_POS (the no-step mask ORed in as
+        // the flag field).
+        let mut st = MicroOp::dma_store_shape(BANK_A0, 0x100, 1, 8, 8);
+        st.flags |= FLAG_KV_POS | DMA_FRAME_STEP_NONE;
+        let back = MicroOp::from_words(st.to_words()).expect("decodes");
+        assert_eq!(st, back, "round trip for {st:?}");
+        assert_eq!(back.frame_mask(), 0xf);
+        assert_eq!(back.flags & !DMA_FRAME_MASK_BITS, FLAG_KV_POS);
+        // The builder only writes bits [7:4] — it never clobbers the
+        // kind-specific flags below.
+        let op = MicroOp::dma_load(BANK_A0, 0x1000, 64).with_frame_mask(0x3);
+        assert_eq!(op.flags, 0x30);
+        // LOOP_DEPTH covers the GQA flash nesting (group x head-in-group
+        // x query x KV).
+        assert_eq!(LOOP_DEPTH, 4);
     }
 
     #[test]

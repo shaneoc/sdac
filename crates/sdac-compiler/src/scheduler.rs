@@ -35,9 +35,10 @@ use anyhow::{Result, anyhow, bail, ensure};
 use sdac_ir::HwConfig;
 use sdac_ir::Precision;
 use sdac_ir::microcode::{
-    BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1, FLAG_KV_MASK, FLAG_KV_POS, MicroOp,
-    UopKind, VEC_DIV_STEPS, VEC_FLAG_ACCUM, VEC_FLAG_ACCUM_SE, VEC_FLAG_APPLY, VEC_FLAG_COMPUTE,
-    VEC_FLAG_RESET, VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind, dma_pack_bits,
+    BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1, DMA_FRAME_MASK_BITS, FLAG_KV_MASK,
+    FLAG_KV_POS, MicroOp, UopKind, VEC_DIV_STEPS, VEC_FLAG_ACCUM, VEC_FLAG_ACCUM_SE,
+    VEC_FLAG_APPLY, VEC_FLAG_COMPUTE, VEC_FLAG_RESET, VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind,
+    dma_pack_bits,
 };
 use sdac_ir::tiling::{matmul_tiles, vec_fit};
 
@@ -137,6 +138,20 @@ impl Schedule {
         for (i, u) in uops.iter().enumerate() {
             let back = MicroOp::from_words(u.to_words())?;
             ensure!(back == *u, "uop {i} does not round-trip through its words");
+            // The per-frame stepping-exclude mask (flags[7:4]) is DMA-only.
+            // VEC_POST kind-aliases bits [5:4] (the wide-strip mode bits +
+            // FLAG_KV_MASK; `check_vec_mode` rejects bits [7:6]) and every
+            // other non-DMA kind rejects the field here (compute carries
+            // only the zero-acc bit, the rest carry no flags).
+            match u.kind {
+                UopKind::DmaLoad | UopKind::DmaStore | UopKind::VecPost => {}
+                _ => ensure!(
+                    u.flags & DMA_FRAME_MASK_BITS == 0,
+                    "uop {i}: the DMA frame mask bits [7:4] are illegal on {:?} (flags = {})",
+                    u.kind,
+                    u.flags
+                ),
+            }
             let is_c = |b: u8| b == BANK_C0 || b == BANK_C1;
             let is_a = |b: u8| b == BANK_A0 || b == BANK_A1;
             match u.kind {
@@ -153,7 +168,14 @@ impl Schedule {
                     // precision 2x/4x DMA bandwidth path), but a wider
                     // source would overflow the W slices.
                     if u.dst < BANK_A0 {
-                        let src_bits = dma_pack_bits(u.flags)?;
+                        // A W load's flags: the frame mask [7:4] plus the
+                        // source packing mode [1:0]; bits [3:2] reserved.
+                        ensure!(
+                            u.flags & 0x0c == 0,
+                            "uop {i}: W-load flags bits [3:2] are reserved (flags = {})",
+                            u.flags
+                        );
+                        let src_bits = dma_pack_bits(u.flags & !DMA_FRAME_MASK_BITS)?;
                         ensure!(
                             src_bits <= cfg.precision.weight_bits(),
                             "uop {i}: W-load source packing {src_bits}-bit exceeds the \
@@ -162,8 +184,9 @@ impl Schedule {
                         );
                     } else {
                         ensure!(
-                            u.flags == 0,
-                            "uop {i}: only W loads carry a packing mode (flags = {})",
+                            u.flags & !DMA_FRAME_MASK_BITS == 0,
+                            "uop {i}: only W loads carry a packing mode; A/C loads carry at \
+                             most the DMA frame mask (flags = {})",
                             u.flags
                         );
                     }
@@ -196,8 +219,9 @@ impl Schedule {
                 UopKind::DmaStore => {
                     ensure!(is_a(u.src) || is_c(u.src), "uop {i}: only A/C stores exist");
                     ensure!(
-                        u.flags & !FLAG_KV_POS == 0,
-                        "uop {i}: stores carry only the FLAG_KV_POS flag (flags = {})",
+                        u.flags & !(FLAG_KV_POS | DMA_FRAME_MASK_BITS) == 0,
+                        "uop {i}: stores carry only the FLAG_KV_POS flag and the DMA frame \
+                         mask (flags = {})",
                         u.flags
                     );
                     ensure!(u.m_off >= 1, "uop {i}: zero-row DMA transfer");
@@ -3883,7 +3907,9 @@ fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
             let row_bytes = if u.dst >= BANK_C0 {
                 4 * cols
             } else if u.dst < BANK_A0 {
-                let src_bits = u64::from(dma_pack_bits(u.flags).unwrap_or(8));
+                // The frame mask [7:4] does not affect the transfer width.
+                let src_bits =
+                    u64::from(dma_pack_bits(u.flags & !DMA_FRAME_MASK_BITS).unwrap_or(8));
                 (cols * src_bits).div_ceil(8)
             } else {
                 cols
@@ -4792,6 +4818,61 @@ mod tests {
         bad.uops[idx].flags = 2;
         let err = bad.verify(&e2e_cfg()).expect_err("must bail").to_string();
         assert!(err.contains("FLAG_KV_POS"), "{err}");
+    }
+
+    #[test]
+    fn verify_accepts_dma_frame_masks() {
+        // The per-frame stepping-exclude mask (flags[7:4]) is legal on any
+        // DMA uop: a masked W load keeps its packing mode, masked A/C loads
+        // and stores verify (the looped lowerings mark every body DMA).
+        let (_p, _plan, s) = schedule_model(vec![mm(8, 8, 8)]).expect("schedules");
+        let mut masked = s.clone();
+        let mut n_dma = 0;
+        for u in masked.uops.iter_mut() {
+            if matches!(u.kind, UopKind::DmaLoad | UopKind::DmaStore) {
+                let pack = u.flags & !DMA_FRAME_MASK_BITS;
+                u.flags = pack | (0b1010 << 4);
+                n_dma += 1;
+            }
+        }
+        assert!(n_dma >= 2, "the schedule has DMAs to mask");
+        masked.verify(&e2e_cfg()).expect("masked DMAs verify");
+    }
+
+    #[test]
+    fn verify_rejects_frame_mask_on_other_kinds() {
+        let (_p, _plan, s) = schedule_model(vec![mm(8, 8, 8)]).expect("schedules");
+        // Mask bits on a COMPUTE_TILE uop: rejected.
+        let idx = s
+            .uops
+            .iter()
+            .position(|u| u.kind == UopKind::ComputeTile)
+            .expect("a compute");
+        let mut bad = s.clone();
+        bad.uops[idx].flags |= 0x10;
+        let err = bad.verify(&e2e_cfg()).expect_err("must bail").to_string();
+        assert!(err.contains("frame mask"), "{err}");
+        // Reserved bits [3:2] on a W load: rejected.
+        let widx = s
+            .uops
+            .iter()
+            .position(|u| u.kind == UopKind::DmaLoad && u.dst < BANK_A0)
+            .expect("a W load");
+        let mut bad2 = s.clone();
+        bad2.uops[widx].flags |= 0x04;
+        let err = bad2.verify(&e2e_cfg()).expect_err("must bail").to_string();
+        assert!(err.contains("reserved"), "{err}");
+    }
+
+    #[test]
+    fn est_cycles_ignores_dma_frame_mask() {
+        // The mask gates the address stepping, not the transfer width: a
+        // masked W load costs the same as the unmasked one.
+        let cfg = e2e_cfg();
+        let w =
+            MicroOp::dma_load_shape_packed(BANK_W0, 0, 8, 8, 8, sdac_ir::microcode::DMA_PACK_INT4);
+        let masked = w.with_frame_mask(0xf);
+        assert_eq!(uop_busy(&w, &cfg), uop_busy(&masked, &cfg));
     }
 
     /// A hand-built masked-softmax program: mm -> Softmax(kv_mask). The

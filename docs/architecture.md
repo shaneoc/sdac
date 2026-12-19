@@ -404,7 +404,7 @@ pre-existing schedule (all row offsets 0) encodes bit-identically.
 | 5    | `HARVEST`    | none                                                               |
 | 6    | `NOP`        | none                                                               |
 | 7    | `HALT`       | none                                                               |
-| 8    | `LOOP_BEGIN` | `len` = trip count, `ext_addr` = per-iteration byte `delta` for DMAs inside the frame |
+| 8    | `LOOP_BEGIN` | `len` = trip count, `ext_addr` = per-iteration byte `delta` for the DMAs inside the frame that do not exclude it (`flags[7:4]`) |
 | 9    | `LOOP_END`   | none (closes the innermost open frame)                             |
 
 A DMA uop carries an explicit transfer **shape**: `m_off` = row count,
@@ -429,6 +429,23 @@ launch the sequencer adds `pos_offset * stride` to the uop's off-chip
 of the persistent KV cache instead of row 0. The bit is kind-distinct from the
 `DmaLoad` packing mode (a store never carries a load), and additive — every
 pre-existing store keeps `flags = 0` and encodes unchanged.
+
+A DMA uop's `flags[7:4]` carry the **per-frame stepping-exclude mask**
+(`DMA_FRAME_MASK_BITS`, `ir::microcode`): while hardware loop frames are
+active (§4.4), the uop's off-chip address advances by
+`Σ_{f active, mask[f] = 0} iter_f · delta_f` — bit f = 1 **excludes** frame f
+from this uop's stepping. The exclude encoding is deliberate: mask `0` (every
+pre-existing DMA) keeps every active frame's contribution — bit-identical to
+the unconditional sum the frames first shipped with — while `0b1111`
+(`DMA_FRAME_STEP_NONE`) makes the uop iteration-invariant (its address rides
+neither frame; e.g. a `CacheWrite` store addressed by the runtime
+`pos_offset`). A body can therefore mix DMAs that ride different frame
+combinations (GQA: `ktr8` loads riding group × KV but not head × query,
+per-head weight blocks riding group × head but not query). The field is
+kind-aliased: `VecPost` keeps bits [5:4] for its mode flags + `FLAG_KV_MASK`
+(bits [7:6] rejected); every other non-DMA kind rejects the field.
+`Schedule::verify` accepts any mask value on a `DmaLoad`/`DmaStore` (a W
+load's reserved bits [3:2] must be zero).
 
 Bank ids are in the **microcode space and unified across every unit** (DMA,
 `COMPUTE_TILE`, and the vector pipe's `dst`/`src`): 0=W0, 1=W1, 2=A0, 3=A1,
@@ -1084,14 +1101,21 @@ is idle and its per-unit "need" is satisfied; the PC advances on launch. A
    than one iteration remaining decrements `remaining`, bumps `iter`, and
    back-jumps the PC to the frame's body (`start_pc + 1`, the first body uop),
    so nested inner `LOOP_BEGIN`s re-arm naturally on each outer pass; the
-   final `LOOP_END` pops. Up to `LOOP_DEPTH = 3` nested frames. Every DMA
-   launched while frames are active gets
-   `ext_addr += Σ iter_f · delta_f` (low 32 bits, over all active frames), so
-   a body can sweep the rows/strips of a strided off-chip region without
-   re-encoding the address. Loop uops launch like `NOP`s (no unit, no banks)
-   and add zero cycles to the 2-cycle rhythm. A `LOOP_BEGIN` always pushes
-   (the PC never re-visits an active begin — back-jumps land in the body), and
-   the compiler never emits a zero-trip frame.
+   final `LOOP_END` pops. Up to `LOOP_DEPTH = 4` nested frames (GQA flash
+   nests group × head-in-group × query × KV). Every DMA launched while
+   frames are active gets
+   `ext_addr += Σ_{f active, mask[f] = 0} iter_f · delta_f` (low 32 bits),
+   gated by the uop's `flags[7:4]` per-frame stepping-exclude mask
+   (§2.3): mask `0` (every pre-existing DMA) sums all active frames —
+   bit-identical to the unconditional sum — and `0b1111`
+   (`DMA_FRAME_STEP_NONE`) steps with neither. So a body can sweep the
+   rows/strips of a strided off-chip region without re-encoding the address,
+   while individual DMAs ride any combination of frames (or none:
+   iteration-invariant addresses). Inactive frames hold `iter = 0`, so their
+   terms vanish regardless of the mask. Loop uops launch like `NOP`s (no
+   unit, no banks) and add zero cycles to the 2-cycle rhythm. A `LOOP_BEGIN`
+   always pushes (the PC never re-visits an active begin — back-jumps land
+   in the body), and the compiler never emits a zero-trip frame.
 
 ### 4.5 Self-test & harvest
 

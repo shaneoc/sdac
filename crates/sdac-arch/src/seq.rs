@@ -22,10 +22,15 @@
 //!   decrements the frame's remaining count, bumps its iteration counter,
 //!   and back-jumps the PC to the frame's body (`start_pc + 1`) — nested
 //!   inner `LOOP_BEGIN`s re-arm naturally on each outer pass. A final
-//!   `LOOP_END` pops. Up to 3 nested frames (`LOOP_DEPTH`); every DMA
-//!   launched while frames are active gets `ext_addr += Σ iter_f · delta_f`
-//!   (low 32 bits), so a loop body can sweep rows/strips of a strided
-//!   off-chip region. Loop uops launch like NOPs (no unit, no banks) and
+//!   `LOOP_END` pops. Up to 4 nested frames (`LOOP_DEPTH`); every DMA
+//!   launched while frames are active gets
+//!   `ext_addr += Σ_{f active, mask[f] = 0} iter_f · delta_f` (low 32
+//!   bits), where the uop's `flags[7:4]` per-frame exclude mask
+//!   ([`DMA_FRAME_MASK_BITS`](sdac_ir::microcode::DMA_FRAME_MASK_BITS))
+//!   gates which frames contribute — mask 0 (every pre-existing DMA) keeps
+//!   all active frames, so a loop body can sweep rows/strips of a strided
+//!   off-chip region while individual DMAs ride any combination of frames
+//!   (or none). Loop uops launch like NOPs (no unit, no banks) and
 //!   add zero cycles to the 2-cycle rhythm.
 //! - `SELF_TEST` / `HARVEST`: exclusive use of all six banks.
 
@@ -355,7 +360,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     // 1); nested inner LOOP_BEGINs re-arm on each outer pass. A LOOP_END
     // with `rem <= 1` pops the frame. Trip count 0 is not representable
     // (the body would run once); the compiler never emits it.
-    const LOOP_FRAMES: usize = 3;
+    const LOOP_FRAMES: usize = 4;
     let mut h_lb_pc = Vec::with_capacity(LOOP_FRAMES);
     let mut h_lb_rem = Vec::with_capacity(LOOP_FRAMES);
     let mut h_lb_iter = Vec::with_capacity(LOOP_FRAMES);
@@ -366,28 +371,34 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
         h_lb_iter.push(b.reg_new(&format!("lb_iter{f}"), Word::from_u64(0, 32), None)?);
         h_lb_delta.push(b.reg_new(&format!("lb_delta{f}"), Word::from_u64(0, 32), None)?);
     }
-    let h_ldepth = b.reg_new("lb_depth", Word::from_u64(0, 2), None)?;
+    let h_ldepth = b.reg_new("lb_depth", Word::from_u64(0, 3), None)?;
     let lb_pc = h_lb_pc.iter().map(|h| h.out()).collect::<Vec<_>>();
     let lb_rem = h_lb_rem.iter().map(|h| h.out()).collect::<Vec<_>>();
     let lb_iter = h_lb_iter.iter().map(|h| h.out()).collect::<Vec<_>>();
     let lb_delta = h_lb_delta.iter().map(|h| h.out()).collect::<Vec<_>>();
     let ldepth0 = h_ldepth.out();
 
-    let z2 = b.const_("lb_z2", Word::from_u64(0, 2))?;
-    let one2 = b.const_("lb_one2", Word::from_u64(1, 2))?;
-    let two2 = b.const_("lb_two2", Word::from_u64(2, 2))?;
-    let d0 = b.eq("lb_d0", &ldepth0, &z2)?;
-    let d1 = b.eq("lb_d1", &ldepth0, &one2)?;
-    let d2 = b.eq("lb_d2", &ldepth0, &two2)?;
-    let d12 = b.or_("lb_d12", &d1, &d2)?;
-    let d012 = b.or_("lb_d012", &d0, &d12)?;
-    let d3 = b.not_("lb_d3", &d012)?;
-    // Top frame = depth-1: 0 when depth==1, 1 when depth==2, 2 when depth==3
-    // (the depth-0 selection is guarded out by `le_valid`).
-    let top_pc_a = b.mux("lb_top_pc_s", &d2, &lb_pc[1], &lb_pc[2])?;
-    let top_pc = b.mux("lb_top_pc", &d1, &lb_pc[0], &top_pc_a)?;
-    let top_rem_a = b.mux("lb_top_rem_s", &d2, &lb_rem[1], &lb_rem[2])?;
-    let top_rem = b.mux("lb_top_rem", &d1, &lb_rem[0], &top_rem_a)?;
+    let z3 = b.const_("lb_z3", Word::from_u64(0, 3))?;
+    let one3 = b.const_("lb_one3", Word::from_u64(1, 3))?;
+    let two3 = b.const_("lb_two3", Word::from_u64(2, 3))?;
+    let three3 = b.const_("lb_three3", Word::from_u64(3, 3))?;
+    let four3 = b.const_("lb_four3", Word::from_u64(4, 3))?;
+    let d0 = b.eq("lb_d0", &ldepth0, &z3)?;
+    let d1 = b.eq("lb_d1", &ldepth0, &one3)?;
+    let d2 = b.eq("lb_d2", &ldepth0, &two3)?;
+    let d3 = b.eq("lb_d3", &ldepth0, &three3)?;
+    let d4 = b.eq("lb_d4", &ldepth0, &four3)?;
+    // Top frame = depth-1: 0 when depth==1, 1 when depth==2, 2 when
+    // depth==3, 3 when depth==4 (the depth-0 selection is guarded out by
+    // `le_valid`).
+    let top_pc_s4 = b.mux("lb_top_pc_s4", &d4, &lb_pc[3], &lb_pc[2])?;
+    let top_pc_s3 = b.mux("lb_top_pc_s3", &d3, &lb_pc[2], &top_pc_s4)?;
+    let top_pc_s2 = b.mux("lb_top_pc_s2", &d2, &lb_pc[1], &top_pc_s3)?;
+    let top_pc = b.mux("lb_top_pc", &d1, &lb_pc[0], &top_pc_s2)?;
+    let top_rem_s4 = b.mux("lb_top_rem_s4", &d4, &lb_rem[3], &lb_rem[2])?;
+    let top_rem_s3 = b.mux("lb_top_rem_s3", &d3, &lb_rem[2], &top_rem_s4)?;
+    let top_rem_s2 = b.mux("lb_top_rem_s2", &d2, &lb_rem[1], &top_rem_s3)?;
+    let top_rem = b.mux("lb_top_rem", &d1, &lb_rem[0], &top_rem_s2)?;
     let depth_ge1 = b.not_("lb_dge1", &d0)?;
     let c_one32 = b.const_("lb_one32", Word::from_u64(1, 32))?;
     let c_two32 = b.const_("lb_two32", Word::from_u64(2, 32))?;
@@ -405,19 +416,22 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     // `depth-1` ever changes).
     let mut ext_term = Vec::with_capacity(LOOP_FRAMES);
     for f in 0..LOOP_FRAMES {
-        // Push index = current depth (0, 1, or 2).
+        // Push index = current depth (0..=3).
         let is_push_idx = match f {
             0 => d0,
             1 => d1,
-            _ => d2,
+            2 => d2,
+            _ => d3,
         };
         let is_top_idx = {
             // top index = depth-1: 0 when depth==1, 1 when depth==2, 2 when
-            // depth==3 (depth==0 is guarded out by `le_valid`).
+            // depth==3, 3 when depth==4 (depth==0 is guarded out by
+            // `le_valid`).
             match f {
                 0 => d1,
                 1 => d2,
-                _ => d3,
+                2 => d3,
+                _ => d4,
             }
         };
         let fresh = b.and_(&format!("lb_fresh{f}"), &fresh_push, &is_push_idx)?;
@@ -437,25 +451,39 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
         b.reg_finish(h_lb_rem[f], &rem_n)?;
         b.reg_finish(h_lb_iter[f], &it_n)?;
         b.reg_finish(h_lb_delta[f], &delta_n)?;
-        // Address contribution of frame f: iter_f * delta_f (low 32 bits).
+        // Address contribution of frame f: iter_f * delta_f (low 32 bits),
+        // gated by the uop's per-frame stepping-exclude mask (`flags[4+f]`,
+        // doc §2.3): bit f = 1 EXCLUDES frame f from this uop's stepping.
+        // Mask 0 (every pre-existing DMA uop) keeps every active frame's
+        // term — bit-identical to the unconditional sum. Inactive frames
+        // hold `iter = 0`, so their terms vanish regardless of the mask.
         let prod = b.mul_u(&format!("lb_prod{f}"), &lb_iter[f], &lb_delta[f])?;
-        ext_term.push(slc(&mut b, &format!("lb_prod32{f}"), &prod, 0, 32)?);
+        let prod32 = slc(&mut b, &format!("lb_prod32{f}"), &prod, 0, 32)?;
+        let excl = slc(
+            &mut b,
+            &format!("lb_excl{f}"),
+            &d_flags,
+            4 + f as u32,
+            5 + f as u32,
+        )?;
+        ext_term.push(b.mux(&format!("lb_term{f}"), &excl, &z32, &prod32)?);
     }
-    // Depth: +1 on a fresh push, -1 on a pop (3-bit carry room, then the
-    // 2-bit value; the compiler keeps depth <= LOOP_FRAMES).
-    let depth3 = b.zero_ext("lb_depth3", &ldepth0, 3)?;
-    let fresh3 = b.zero_ext("lb_fresh3", &fresh_push, 3)?;
-    let pop3 = b.zero_ext("lb_pop3", &pop_frame, 3)?;
-    let d_add = b.add_u("lb_dadd", &depth3, &fresh3)?;
-    let d_sub = b.sub_u("lb_dsub", &d_add, &pop3)?;
-    let depth_n2 = slc(&mut b, "lb_depthN2", &d_sub, 0, 2)?;
-    b.reg_finish(h_ldepth, &depth_n2)?;
+    // Depth: +1 on a fresh push, -1 on a pop (4-bit carry room, then the
+    // 3-bit value; the compiler keeps depth <= LOOP_FRAMES).
+    let depth4 = b.zero_ext("lb_depth4", &ldepth0, 4)?;
+    let fresh4 = b.zero_ext("lb_fresh4", &fresh_push, 4)?;
+    let pop4 = b.zero_ext("lb_pop4", &pop_frame, 4)?;
+    let d_add = b.add_u("lb_dadd", &depth4, &fresh4)?;
+    let d_sub = b.sub_u("lb_dsub", &d_add, &pop4)?;
+    let depth_n = slc(&mut b, "lb_depthN", &d_sub, 0, 3)?;
+    b.reg_finish(h_ldepth, &depth_n)?;
 
-    // DMA ext advance: base + Σ iter_f * delta_f (mod 2^32), plus the
-    // FLAG_KV_POS positional shift (below).
+    // DMA ext advance: base + Σ_{mask[f] = 0} iter_f * delta_f (mod 2^32),
+    // plus the FLAG_KV_POS positional shift (below).
     let ext_sum1 = b.add_u("lb_ext1", &ext_term[0], &ext_term[1])?;
     let ext_sum2 = b.add_u("lb_ext2", &ext_sum1, &ext_term[2])?;
-    let d_ext_base = b.add_u("lb_exteff", &d_ext, &ext_sum2)?;
+    let ext_sum3 = b.add_u("lb_ext3", &ext_sum2, &ext_term[3])?;
+    let d_ext_base = b.add_u("lb_exteff", &d_ext, &ext_sum3)?;
     // FLAG_KV_POS (DmaStore flags[0]): shift the store's off-chip address by
     // `pos_offset * stride` (mod 2^32) so K_new/V_new land at KV-cache row
     // `pos_offset`. Gated on `is_store` (a load never carries the bit) and the
@@ -549,7 +577,9 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let h_dbank = b.reg_new("dma_bank_q", Word::from_u64(0, 3), Some(dma_launch))?;
     let dbank_q = b.reg_finish(h_dbank, &d_bank3)?;
     let h_dext = b.reg_new("dma_ext_q", Word::from_u64(0, 32), Some(dma_launch))?;
-    // Active loop frames advance the off-chip pointer: ext + Σ iter·delta.
+    // Active loop frames advance the off-chip pointer: ext +
+    // Σ_{mask[f] = 0} iter·delta (the uop's flags[7:4] exclude mask gates
+    // which frames contribute).
     let dext_q = b.reg_finish(h_dext, &d_ext_eff)?;
     let h_drows = b.reg_new("dma_rows_q", Word::from_u64(0, 16), Some(dma_launch))?;
     let drows_q = b.reg_finish(h_drows, &d_moff)?;
@@ -1042,6 +1072,106 @@ mod tests {
             }
         }
         assert_eq!(exts, want);
+    }
+
+    #[test]
+    fn seq_nested_loops_four_deep() {
+        // The full LOOP_DEPTH of 4 frames: 2 x 2 x 2 x 2 with deltas
+        // 64/16/4/1 — ext = i*64 + j*16 + k*4 + l (row-major). The GQA
+        // flash lowering (group x head-in-group x query x KV) needs this
+        // depth.
+        let mut ctx = Context::new();
+        build_seq(&mut ctx, 10).expect("build");
+        ctx.check().expect("check");
+        let program = vec![
+            MicroOp::loop_begin(2, 64),
+            MicroOp::loop_begin(2, 16),
+            MicroOp::loop_begin(2, 4),
+            MicroOp::loop_begin(2, 1),
+            MicroOp::dma_load_shape(BANK_A0, 0, 1, 8, 8),
+            MicroOp::loop_end(),
+            MicroOp::loop_end(),
+            MicroOp::loop_end(),
+            MicroOp::loop_end(),
+            MicroOp::halt(),
+        ];
+        let (exts, halted) = loop_run(ctx, &program);
+        assert!(halted, "program halted");
+        let mut want = Vec::new();
+        for i in 0..2u64 {
+            for j in 0..2u64 {
+                for k in 0..2u64 {
+                    for l in 0..2u64 {
+                        want.push(i * 64 + j * 16 + k * 4 + l);
+                    }
+                }
+            }
+        }
+        assert_eq!(exts, want);
+    }
+
+    #[test]
+    fn seq_frame_mask_selects_frames() {
+        // The per-uop exclude mask (flags[7:4]): two nested frames —
+        // outer delta 64 (frame 0), inner delta 8 (frame 1) — around three
+        // DMAs with different masks:
+        // - mask 0b0000: both frames step (the pre-existing behavior);
+        // - mask 0b0001: frame 0 excluded — only the inner frame steps;
+        // - mask 0b0010: frame 1 excluded — only the outer frame steps.
+        let mut ctx = Context::new();
+        build_seq(&mut ctx, 11).expect("build");
+        ctx.check().expect("check");
+        let dma = |base: u32, mask: u8| {
+            MicroOp::dma_load_shape(BANK_A0, base, 1, 8, 8).with_frame_mask(mask)
+        };
+        let program = vec![
+            MicroOp::loop_begin(2, 64),
+            MicroOp::loop_begin(3, 8),
+            dma(0, 0b0000),
+            dma(1000, 0b0001),
+            dma(2000, 0b0010),
+            MicroOp::nop(),
+            MicroOp::loop_end(),
+            MicroOp::nop(),
+            MicroOp::loop_end(),
+            MicroOp::nop(),
+            MicroOp::halt(),
+        ];
+        let (exts, halted) = loop_run(ctx, &program);
+        assert!(halted, "program halted");
+        let mut want = Vec::new();
+        for i in 0..2u64 {
+            for j in 0..3u64 {
+                want.push(i * 64 + j * 8); // both frames
+                want.push(1000 + j * 8); // inner only
+                want.push(2000 + i * 64); // outer only
+            }
+        }
+        assert_eq!(exts, want);
+    }
+
+    #[test]
+    fn seq_frame_mask_none_is_iteration_invariant() {
+        // mask 0b1111 (DMA_FRAME_STEP_NONE): the uop's address never
+        // advances inside the frames — the invariant-DMA case (e.g. a
+        // CacheWrite store whose address rides the runtime pos_offset).
+        let mut ctx = Context::new();
+        build_seq(&mut ctx, 8).expect("build");
+        ctx.check().expect("check");
+        let program = vec![
+            MicroOp::loop_begin(2, 64),
+            MicroOp::loop_begin(3, 8),
+            // The builder takes the unshifted 4-bit mask: 0b1111 is the
+            // DMA_FRAME_STEP_NONE flag field (0xf0).
+            MicroOp::dma_load_shape(BANK_A0, 512, 1, 8, 8).with_frame_mask(0xf),
+            MicroOp::loop_end(),
+            MicroOp::loop_end(),
+            MicroOp::nop(),
+            MicroOp::halt(),
+        ];
+        let (exts, halted) = loop_run(ctx, &program);
+        assert!(halted, "program halted");
+        assert_eq!(exts, vec![512; 6]);
     }
 
     #[test]
