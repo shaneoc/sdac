@@ -1836,7 +1836,11 @@ impl<'a> Ctx<'a> {
     ///   `block_addr(b_off)`, riding the stepping `weight_off_step` level's
     ///   frame at the region's block pitch — an A8 re-pack B would need an
     ///   in-frame A-load and bails), and a narrow body-only C (no two body
-    ///   matmuls share a C: the body zero-accumulates every matmul);
+    ///   matmuls share a C: a fresh-C matmul zero-accumulates every
+    ///   iteration; a resident accumulator (`zero_acc = false`, plan
+    ///   Phase 5d-2) instead carries — its C tenant is pre-placed by the
+    ///   level-0 one-shot zero C-load below and the compute's zero-acc
+    ///   flag clears. A nested level or a multi-matmul body bails);
     /// - `Vec`: single-shot in-bank `ScaleShift` (C in -> A8 out; a stream
     ///   out is A-stored per iteration; an out that is already a bank tenant
     ///   is overwritten in place — the loop state's decay write-back),
@@ -1851,8 +1855,13 @@ impl<'a> Ctx<'a> {
     /// stream's region becomes the canonical per-iteration source; a bank
     /// copy cannot advance with the frame) and the state zero A-loads
     /// (the unproduced body reads — the golden resolves them to zero and
-    /// the off-chip fill leaves their regions zero). The body is emitted
-    /// once with the iteration-0 addresses into a [`Body`]; for `count >= 2`
+    /// the off-chip fill leaves their regions zero).
+    /// The resident accumulator (`zero_acc = false`, plan Phase 5d-2) adds
+    /// a third one-shot: a pre-frame C-load zero-initializes its C tenant
+    /// from the zero-staged CSlot region (the compute then carries across
+    /// iterations; the golden's c_reset excludes it, doc §5.1).
+    /// The body is emitted once with the iteration-0 addresses into a
+    /// [`Body`]; for `count >= 2`
     /// every body DMA riding this level's frame must step by the same
     /// per-iteration byte delta (the frame's `delta`, [`frame_delta`]),
     /// else the loop is inexpressible (bail). For `count == 1` the body
@@ -1937,23 +1946,70 @@ impl<'a> Ctx<'a> {
         let all_frames: Vec<FrameCtx> = frames.iter().copied().chain(std::iter::once(me)).collect();
 
         // ---- validate the body; collect the body matmul C outputs -------
+        // The body matmul count + the resident-accumulator positions
+        // (the `zero_acc = false` body matmuls — the one-shot zero C-load
+        // below keys off them; the single-matmul check keys off the count).
+        let body_mm_count = body
+            .iter()
+            .filter(|b| matches!(b, PrimOp::MatMul(_)))
+            .count();
+        let resident: Vec<usize> = body
+            .iter()
+            .enumerate()
+            .filter_map(|(j, b)| match b {
+                PrimOp::MatMul(mm) if !mm.zero_acc => Some(j),
+                _ => None,
+            })
+            .collect();
         let mut mm_c: Vec<u32> = Vec::new();
         for (j, b) in body.iter().enumerate() {
             match b {
                 PrimOp::MatMul(mm) => {
-                    // A resident accumulator (`zero_acc == false`): the
-                    // resident-C emission (tenant persists across
-                    // iterations, not evicted) lands with the GDN head
-                    // loop (Phase 5) — until then the v1 body zero-
-                    // accumulates every C, and a `false` would silently
-                    // miscompile against the golden's carrying contract.
+                    // A resident accumulator (`zero_acc = false`, plan
+                    // Phase 5d-2): the C tenant persists across iterations —
+                    // the pre-frame zero C-load one-shot below zero-
+                    // initializes it, and the body matmul's compute
+                    // accumulates into it (the RTL's SRAM RMW-add branch;
+                    // the golden's carrying contract, doc §5.1). Level 0
+                    // only: a nested level's one-shot would re-zero per
+                    // enclosing iteration while the golden carries the
+                    // accumulator across every enclosing visit. Single-
+                    // matmul bodies only: a second body matmul on the
+                    // accumulator's C bank would clobber the tenant at
+                    // runtime (the bank juggling lands with the GDN
+                    // lowering).
                     ensure!(
-                        mm.zero_acc,
-                        "op {i}.{j}: the body matmul with zero_acc = false \
-                         (resident accumulator) is not schedulable yet — the \
-                         resident-C emission lands with the GDN head loop \
-                         (Phase 5)"
+                        level == 0 || mm.zero_acc,
+                        "op {i}.{j}: a nested resident accumulator \
+                         (zero_acc = false) is not supported — the pre-frame \
+                         zero C-load cannot run once per program at a nested \
+                         level (the golden carries the accumulator across \
+                         the enclosing iterations)"
                     );
+                    ensure!(
+                        mm.zero_acc || body_mm_count == 1,
+                        "op {i}.{j}: a resident accumulator (zero_acc = \
+                         false) supports a single-matmul body — a second \
+                         body matmul would clobber the accumulator's C \
+                         tenant (the bank juggling lands with the GDN \
+                         lowering)"
+                    );
+                    if !mm.zero_acc {
+                        let acc_name = self.program.tensor(mm.c)?.name.clone();
+                        let rc = self.plan.region(mm.c).ok_or_else(|| {
+                            anyhow!(
+                                "op {i}.{j}: the resident accumulator `{}` has \
+                                 no region",
+                                acc_name
+                            )
+                        })?;
+                        ensure!(
+                            matches!(rc.layout, RegionLayout::CSlot),
+                            "op {i}.{j}: the resident accumulator `{}` needs a \
+                             zeroed CSlot region for the pre-frame C-load",
+                            acc_name
+                        );
+                    }
                     mm_c.push(mm.c);
                     let t = matmul_tiles(mm.m, mm.n, mm.k, self.cfg)?;
                     ensure!(
@@ -2399,6 +2455,49 @@ impl<'a> Ctx<'a> {
             self.upsert_a_tenant(b, s, true, off, t.rows);
             self.loop_live.push(s);
         }
+        // The resident accumulator (plan Phase 5d-2): zero-initialize its C
+        // tenant with a one-shot C-load from the zero-staged CSlot region —
+        // BEFORE the frame, so the body matmul (`zero_acc = false`)
+        // accumulates into it across iterations (the RTL's SRAM RMW-add
+        // branch; the golden's carrying contract, doc §5.1). Level 0 only
+        // (validated above): no frame is active yet, the mask stays 0. The
+        // compute pair (and so the C-load's bank) follows the accumulator's
+        // A operand — a full tenant at row 0 placed before the loop (the
+        // state, or a top-level resident).
+        for &j in &resident {
+            let mm = match &body[j] {
+                PrimOp::MatMul(mm) => mm,
+                _ => unreachable!("validated above"),
+            };
+            let a_bank = match self.bank_of_a(mm.a) {
+                Some((b, true, 0)) => b,
+                _ => bail!(
+                    "op {i}.{j}: the resident accumulator's A operand `{}` is not \
+                     a full bank tenant at row 0 before the loop — a body-produced \
+                     A would need in-frame placement (the stream-A A-load lands \
+                     with Phase 5d-3)",
+                    self.program.tensor(mm.a)?.name
+                ),
+            };
+            let c_bank = if a_bank == BANK_A1 { BANK_C1 } else { BANK_C0 };
+            self.evict_c(c_bank, i)?;
+            let rc = self
+                .plan
+                .region(mm.c)
+                .ok_or_else(|| anyhow!("op {i}.{j}: accumulator {} has no region", mm.c))?;
+            self.uops.push(MicroOp::dma_load_shape(
+                c_bank,
+                rc.ext_addr,
+                mm.m as u16,
+                mm.n as u16,
+                rc.stride as u16,
+            ));
+            self.banks[c_bank as usize].push(Tenant::C {
+                t: mm.c,
+                row_off: 0,
+                rows: mm.m,
+            });
+        }
         // A nested level's one-shots run INSIDE the enclosing frame(s) — the
         // nested frame emits into the enclosing body — so their fixed-region
         // addresses must not step with the frame, or they would read/write the
@@ -2501,7 +2600,12 @@ impl<'a> Ctx<'a> {
     /// pair is the A bank's own pair; the stream B is W-loaded per
     /// iteration (one region row re-shaped to (k, n): row `i` of the bank
     /// takes slice bytes `[i*n, i*n+n)` — stride `n` in the region); the C
-    /// zero-accumulates (fresh every iteration).
+    /// zero-accumulates (fresh every iteration) — except a resident
+    /// accumulator (`zero_acc = false`, plan Phase 5d-2): its C tenant is
+    /// pre-placed by the level-0 one-shot zero C-load and carries across
+    /// iterations (the compute's zero-acc flag clears; the C bank's RMW-add
+    /// branch accumulates). A nested level or a multi-matmul body bails
+    /// (validated in `loop_body`).
     fn body_matmul(
         &mut self,
         i: usize,
@@ -2525,15 +2629,37 @@ impl<'a> Ctx<'a> {
              matmul reads its A operand at bank row 0",
             a_t.name
         );
-        // The compute pair of the A bank; its C/W banks are cleared of the
-        // previous body op's tenants (dead by construction — the body C
-        // outputs are consumed within the iteration).
+        // The compute pair of the A bank. A resident accumulator
+        // (`zero_acc = false`, plan Phase 5d-2): its C tenant was pre-
+        // placed by the one-shot zero C-load (the level-0 one-shot above) —
+        // validate it sits in the bank this matmul's compute pair writes,
+        // and do NOT evict it (the tenant is the running sum) or re-place
+        // it. A fresh C: clear the bank of the previous body op's tenants
+        // (dead by construction — the body C outputs are consumed within
+        // the iteration).
         let (w_bank, c_bank) = if a_bank == BANK_A1 {
             (BANK_W1, BANK_C1)
         } else {
             (BANK_W0, BANK_C0)
         };
-        self.evict_c(c_bank, i)?;
+        let resident = !mm.zero_acc;
+        if resident {
+            match self.bank_of_c(mm.c) {
+                Some(b) if b == c_bank => {}
+                Some(b) => bail!(
+                    "op {i}.{j}: the resident accumulator `{}` sits in C bank {b}, \
+                     the matmul's compute pair writes {c_bank}",
+                    self.program.tensor(mm.c)?.name
+                ),
+                None => bail!(
+                    "op {i}.{j}: the resident accumulator `{}` has no pre-placed C \
+                     tenant — the one-shot zero C-load did not run",
+                    self.program.tensor(mm.c)?.name
+                ),
+            }
+        } else {
+            self.evict_c(c_bank, i)?;
+        }
         self.evict_w(w_bank)?;
         let b_region = self
             .plan
@@ -2585,10 +2711,13 @@ impl<'a> Ctx<'a> {
             )
         };
         body.dma(load, mask, rides);
-        // Zero-accumulate: the body C is fresh every iteration (doc §5.2).
+        // The compute's zero-accumulate flag: a fresh C zeroes on the first
+        // k-tile write (fresh every iteration, doc §5.2); a resident
+        // accumulator (`zero_acc = false`) carries — the C bank's RMW-add
+        // branch accumulates into the pre-placed tenant across iterations.
         body.vec(MicroOp::compute(
             c_bank,
-            true,
+            mm.zero_acc,
             0,
             0,
             0,
@@ -2602,11 +2731,13 @@ impl<'a> Ctx<'a> {
             row_off: 0,
             rows: mm.k,
         });
-        self.banks[c_bank as usize].push(Tenant::C {
-            t: mm.c,
-            row_off: 0,
-            rows: mm.m,
-        });
+        if !resident {
+            self.banks[c_bank as usize].push(Tenant::C {
+                t: mm.c,
+                row_off: 0,
+                rows: mm.m,
+            });
+        }
         Ok(())
     }
 
@@ -5352,58 +5483,6 @@ mod tests {
         );
     }
 
-    /// A hand-built single-level loop (the Phase 2 golden nested test
-    /// without the outer head level): a loop whose body computes each
-    /// stream row's dot product and quantizes it back into the stream.
-    fn dot_loop_program(weight_off_step: u32) -> Program {
-        let tensors = vec![
-            Tensor::new(0, "x", 4, 2, 8, Domain::A8),
-            Tensor::new(1, "c", 1, 1, 32, Domain::C),
-        ];
-        let body = PrimOp::Loop {
-            count: 2,
-            streams: vec![StreamSpec {
-                tensor: 0,
-                row_advance: 1,
-                col_advance: 0,
-            }],
-            weight_off_step,
-            body: vec![
-                PrimOp::MatMul(MatMul {
-                    a: 0,
-                    b: 0,
-                    c: 1,
-                    m: 1,
-                    n: 1,
-                    k: 2,
-                    a_off: 0,
-                    b_off: 0,
-                    c_off: 0,
-                    weight: Precision::Int8,
-                    zero_acc: true,
-                }),
-                PrimOp::Vec(VecOp {
-                    kind: VecKind::ScaleShift,
-                    in1: 1,
-                    in2: NO_TENSOR,
-                    out: 0,
-                    m: 1,
-                    n: 1,
-                    off1: 0,
-                    off2: 0,
-                    off_out: 0,
-                    shift: 10,
-                    in1_bits: 32,
-                    in2_bits: 0,
-                    out_bits: 8,
-                    pos: 0,
-                    kv_mask: false,
-                }),
-            ],
-        };
-        Program::single("dot", 7, tensors, vec![body], 0, 0)
-    }
-
     /// [`classify_w_load`]: the frame-stepping classification of a
     /// W-domain body W-load — it rides the innermost `weight_off_step ≠ 0`
     /// level's frame at the region's block pitch and excludes every other
@@ -5657,26 +5736,104 @@ mod tests {
         Program::single("wstep-loop", 7, tensors, vec![loop_op], 0, 4)
     }
 
-    /// A body matmul with `zero_acc == false` (a resident accumulator, plan
-    /// Phase 5a) bails: the resident-C emission lands with the GDN head
-    /// loop (Phase 5) — until then the v1 body zero-accumulates every C,
-    /// and a `false` would silently miscompile against the golden's
-    /// carrying contract.
+    /// A resident accumulator (plan Phase 5d-2) schedules: the body matmul's
+    /// `zero_acc = false` C tenant is pre-placed by a pre-frame zero C-load
+    /// (one DmaLoad into a C bank, before LOOP_BEGIN, 1 row x 8 words) and
+    /// the compute carries (`FLAG_ZERO_ACC` clear). `Schedule::verify`
+    /// re-checks the encoding.
     #[test]
-    fn scheduler_rejects_zero_acc_false_body_matmul() {
-        let mut p = dot_loop_program(0);
-        match &mut p.ops_mut()[0] {
-            PrimOp::Loop { body, .. } => match &mut body[0] {
-                PrimOp::MatMul(mm) => mm.zero_acc = false,
-                _ => panic!("the body's first op is the matmul"),
-            },
-            _ => panic!("the program's first op is the loop"),
+    fn scheduler_resident_accumulator_schedulable() {
+        let p = resident_acc_program();
+        let c = e2e_cfg();
+        let plan = build_plan(&p, &c).expect("plans");
+        let s = schedule(&p, &plan, &c).expect("schedules");
+        s.verify(&c).expect("legal");
+        // The frame: one LOOP_BEGIN (count 4).
+        let lb = (0..s.uops.len())
+            .find(|&i| s.uops[i].kind == UopKind::LoopBegin)
+            .expect("LOOP_BEGIN");
+        assert_eq!(s.uops[lb].len, 4, "trip count");
+        // The pre-frame zero C-load: one DmaLoad into a C bank, before the
+        // frame (it must NOT be inside — it would re-zero every iteration).
+        let c_loads: Vec<usize> = (0..lb)
+            .filter(|&i| {
+                s.uops[i].kind == UopKind::DmaLoad
+                    && (s.uops[i].dst == BANK_C0 || s.uops[i].dst == BANK_C1)
+            })
+            .collect();
+        assert_eq!(c_loads.len(), 1, "the one pre-frame C-load: {:?}", s.uops);
+        let cl = &s.uops[c_loads[0]];
+        assert_eq!(cl.m_off, 1, "1 row");
+        assert_eq!(cl.n_off, 8, "8 words");
+        // The single compute (the body matmul) carries: FLAG_ZERO_ACC clear.
+        let comps: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::ComputeTile)
+            .collect();
+        assert_eq!(comps.len(), 1, "one body matmul: {:?}", s.uops);
+        assert_eq!(
+            comps[0].flags & sdac_ir::microcode::FLAG_ZERO_ACC,
+            0,
+            "the resident accumulator's compute carries (zero_acc = false)"
+        );
+    }
+
+    /// A nested resident accumulator bails: the pre-frame zero C-load cannot
+    /// run once per program at a nested level (the golden carries the
+    /// accumulator across the enclosing iterations — doc §5.1).
+    #[test]
+    fn scheduler_rejects_nested_resident_accumulator() {
+        let mut p = resident_acc_program();
+        let inner = p.subroutines[0].ops.remove(0);
+        // Wrap in an outer loop (no streams): the resident-accumulator loop
+        // is now level 1.
+        let outer = PrimOp::Loop {
+            count: 2,
+            streams: vec![],
+            weight_off_step: 0,
+            body: vec![inner],
+        };
+        p.subroutines[0].ops.push(outer);
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let err = schedule(&p, &plan, &e2e_cfg())
+            .expect_err("must bail")
+            .to_string();
+        assert!(err.contains("nested resident accumulator"), "{err}");
+    }
+
+    /// A resident accumulator in a multi-matmul body bails: a second body
+    /// matmul would clobber the accumulator's C tenant at runtime (the bank
+    /// juggling lands with the GDN lowering).
+    #[test]
+    fn scheduler_rejects_multi_matmul_resident_accumulator() {
+        let mut p = resident_acc_program();
+        // A second C tensor + a fresh-C matmul onto it (so the body has two
+        // matmuls; the resident one's count check bails first).
+        p.tensors.push(Tensor::new(5, "acc2", 1, 8, 32, Domain::C));
+        if let PrimOp::Loop { body, .. } = &mut p.subroutines[0].ops[0] {
+            body.insert(
+                2,
+                PrimOp::MatMul(MatMul {
+                    a: 1,
+                    b: 3,
+                    c: 5,
+                    m: 1,
+                    n: 8,
+                    k: 8,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: Precision::Int8,
+                    zero_acc: true,
+                }),
+            );
         }
         let plan = build_plan(&p, &e2e_cfg()).expect("plans");
         let err = schedule(&p, &plan, &e2e_cfg())
             .expect_err("must bail")
             .to_string();
-        assert!(err.contains("zero_acc = false"), "{err}");
+        assert!(err.contains("single-matmul body"), "{err}");
     }
 
     /// A top-level matmul with `zero_acc == false` bails: the contract is
@@ -6314,6 +6471,95 @@ mod tests {
         };
         // x (0) is the model input (staged); y (3) is the output.
         Program::single("nested-state", 7, tensors, vec![outer], 0, 3)
+    }
+
+    /// The resident-accumulator program the 5d-2 test schedules (and the
+    /// e2e test runs): a time-like loop (count 4, streams `x`/`y` at
+    /// `row_advance 1`) whose body accumulates the streamed `x` row into the
+    /// state `s` (in place), multiplies `s` by the static weight `w` onto the
+    /// **resident accumulator** `acc` (`zero_acc = false` — the C tenant
+    /// carries across iterations, zero-initialized by the pre-frame C-load),
+    /// and writes the quantized running sum back to `y`. The accumulation is
+    /// the observable: `y_t = quant(Σ_{t' <= t} s_{t'} · w)`.
+    fn resident_acc_program() -> Program {
+        let tensors = vec![
+            Tensor::new(0, "x", 4, 8, 8, Domain::A8),
+            Tensor::new(1, "s", 1, 8, 8, Domain::A8),
+            Tensor::new(2, "acc", 1, 8, 32, Domain::C),
+            Tensor::new(3, "w", 8, 8, 8, Domain::W),
+            Tensor::new(4, "y", 4, 8, 8, Domain::A8),
+        ];
+        let body = vec![
+            // s += x (in place)
+            PrimOp::Vec(VecOp {
+                kind: VecKind::Add,
+                in1: 0,
+                in2: 1,
+                out: 1,
+                m: 1,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 0,
+                in1_bits: 8,
+                in2_bits: 8,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            }),
+            // acc += s · w (resident accumulator)
+            PrimOp::MatMul(MatMul {
+                a: 1,
+                b: 3,
+                c: 2,
+                m: 1,
+                n: 8,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+                zero_acc: false,
+            }),
+            // y = quantize(acc) (stream write-back)
+            PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1: 2,
+                in2: NO_TENSOR,
+                out: 4,
+                m: 1,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            }),
+        ];
+        let loop_op = PrimOp::Loop {
+            count: 4,
+            streams: vec![
+                StreamSpec {
+                    tensor: 0,
+                    row_advance: 1,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: 4,
+                    row_advance: 1,
+                    col_advance: 0,
+                },
+            ],
+            weight_off_step: 0,
+            body,
+        };
+        // x (0) is the model input (staged); y (4) is the output.
+        Program::single("resident-acc", 7, tensors, vec![loop_op], 0, 4)
     }
 
     /// A frame whose riders do not share one per-iteration byte step

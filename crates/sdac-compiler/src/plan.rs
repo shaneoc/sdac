@@ -20,7 +20,9 @@
 //!   `n_t = min(cols, pe_cols)`): the width-limited C-store writes one
 //!   slot per n-strip (the C-domain final output and any wide C
 //!   intermediate, `cols > pe_cols` — those are C-loaded back per strip
-//!   by the strip-scheduled vector ops);
+//!   by the strip-scheduled vector ops — and the resident loop
+//!   accumulators, whose zeroed image a pre-frame C-load one-shot
+//!   zero-initializes the bank tenant, plan Phase 5d-2);
 //! - `HeadSliced`: `heads` blocks of `block_rows` rows ×
 //!   `packed_row_bytes(block_cols, precision)` bytes (per-head weight
 //!   slices of FusedAttention; block `b_off/off_step`). A loop-stepped
@@ -202,15 +204,32 @@ impl TensorPlan {
 ///     region's block pitch is then the stepping frame's byte delta);
 ///   - every other A8 tensor: `ASlot` (A-store eviction / A→W re-pack /
 ///     pass-B re-load / A8 final output);
-///   - every C-domain tensor with `cols > pe_cols`, and the C-domain model
-///     output: `CSlot` (strip-stored by the producer matmul, C-loaded per
-///     strip by the strip-scheduled vector ops). The remaining C tensors
-///     (live, `cols <= pe_cols`) never leave their C banks — there is no
-///     region for them.
+///   - every C-domain tensor with `cols > pe_cols`, the C-domain model
+///     output, and the resident loop accumulators (a `zero_acc = false`
+///     body matmul's C — the zeroed CSlot image is the pre-frame C-load's
+///     source, plan Phase 5d-2): `CSlot` (strip-stored by the producer
+///     matmul, C-loaded per strip by the strip-scheduled vector ops). The
+///     remaining C tensors (live, `cols <= pe_cols`) never leave their C
+///     banks — there is no region for them.
 pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
     let mut regions: Vec<Region> = Vec::new();
     let mut total: u64 = 0;
     let w_precisions = weight_precisions(program)?;
+    // The resident accumulators (plan Phase 5d-2): the C tensors that are
+    // the `c` of a loop-body matmul with `zero_acc = false` — the frame
+    // accumulates into their bank tenant across iterations, and a pre-frame
+    // zero C-load one-shot zero-initializes it. Even a narrow live C
+    // (bank-only by default) needs a zeroed off-chip image for that load:
+    // force CSlot (the fill leaves it zero).
+    let resident_accs: std::collections::HashSet<u32> = program
+        .subroutines
+        .iter()
+        .flat_map(|sub| crate::program::flatten_ops(&sub.ops))
+        .filter_map(|op| match op {
+            PrimOp::MatMul(mm) if !mm.zero_acc => Some(mm.c),
+            _ => None,
+        })
+        .collect();
     let push = |regions: &mut Vec<Region>, total: &mut u64, region: Region| -> Result<()> {
         *total = (*total + 3) & !3;
         let mut r = region;
@@ -323,8 +342,10 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
                 // C bank holds pe_cols words per row. The C-domain model
                 // output always stages (even when narrow); the wide
                 // intermediates stage so the strip-scheduled vector ops can
-                // C-load them per strip.
-                if !is_output && t.cols <= cfg.pe_cols {
+                // C-load them per strip. A resident accumulator (a `zero_acc
+                // = false` body matmul's C, plan Phase 5d-2) stages too —
+                // its zeroed CSlot image is the pre-frame C-load's source.
+                if !is_output && t.cols <= cfg.pe_cols && !resident_accs.contains(&t.id) {
                     // Narrow live C: bank-only, no region.
                 } else {
                     // The C-store writes one beat-padded slot per n-strip

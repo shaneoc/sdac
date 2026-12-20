@@ -1760,12 +1760,16 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    same way). **Body class:** every body op is single-tile and
    in-bank — a body `MatMul` is one m/n/k tile at zero offsets with a
    C-domain `c` that is **narrow** (`n ≤ pe_cols`), non-stream, and unique
-   per body matmul (the body zero-accumulates every matmul — zero_acc =
-   true; cross-matmul C accumulation is inexpressible between
+   per body matmul (a fresh-C matmul zero-accumulates every iteration —
+   zero_acc = true; cross-matmul C accumulation is inexpressible between
    iterations. A zero_acc = false resident accumulator (the in-loop
    pass B `Y`, the flash `O_acc`: the golden's per-iteration C reset
-   excludes it, it carries across iterations) bails until the
-   resident-C emission lands with Phase 5), with an A8 `a`
+   excludes it, it carries across iterations) is schedulable at level 0
+   in a single-matmul body — the plan gives it a zeroed CSlot region and
+   a pre-frame one-shot C-load zero-initializes its bank tenant, the
+   compute's zero-acc flag clears so the C bank's RMW-add branch carries
+   (plan Phase 5d-2); a nested level or a multi-matmul body bails),
+   with an A8 `a`
    and a **stream** or **weight** `b`: a stream B is W-loaded per
    iteration from its region row (the frame steps it); a W-domain B is
    W-loaded per iteration from the block at `block_addr(b_off)` — a
@@ -1930,8 +1934,12 @@ is **fresh every iteration** — the interpreter resets the C output before
 each iteration's body (the zero-accumulation contract, doc §5.2; the
 hardware zero-accumulates the body C at iteration 0's launch and the
 frame's per-iteration relaunch), so accumulation is only *within* one
-iteration; and (2) a body READ of a tensor **produced nowhere** (the loop
-state) resolves to **zero** — the golden zero-fills such operands
+iteration — **except** a resident accumulator (`zero_acc = false`, plan
+Phase 5d-2), whose C the reset excludes: it carries across iterations
+(the scheduler's pre-frame zero C-load zero-initializes its bank tenant,
+the compute's zero-acc flag clears); and (2) a body READ of a tensor
+**produced nowhere** (the loop state) resolves to **zero** — the golden
+zero-fills such operands
 (`body_view`), mirroring the scheduler's one-shot zero A-load of the state
 region. Nested loops are executed recursively, and the scheduler frames
 them recursively (each level pushes its own frame, doc §5.2): a nested

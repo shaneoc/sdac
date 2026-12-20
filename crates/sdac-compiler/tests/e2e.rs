@@ -757,6 +757,122 @@ fn e2e_nested_loop_state_reset_bit_exact() -> Result<()> {
     check_output(&h, &p, &c, &golden)
 }
 
+/// A resident-accumulator loop (plan Phase 5d-2 — the GDN pass-B `Y`
+/// shape, minimally): a time-like loop (count 4, streams `x`/`y` at
+/// `row_advance 1`) whose body accumulates the streamed `x` row into the
+/// state `s` (in place), multiplies `s` by the static weight `w` onto the
+/// **resident accumulator** `acc` (`zero_acc = false`), and writes the
+/// quantized running sum back to `y`.
+///
+/// The harness run must match the golden bit for bit: `acc`'s C tenant is
+/// zero-initialized by the pre-frame C-load one-shot (the plan forces its
+/// CSlot image) and then carries across iterations — the compute's
+/// `zero_acc = false` flag makes the C bank's RMW-add branch accumulate
+/// instead of overwrite. The golden's carrying contract (doc §5.1) is the
+/// reference; a per-iteration reset (the fresh-C zero-accumulation) would
+/// quantize only the current row's product and diverge from head 1 on.
+#[test]
+fn e2e_resident_accumulator_bit_exact() -> Result<()> {
+    let c = cfg();
+    let p = resident_acc_program();
+    let plan = build_plan(&p, &c)?;
+    let sched = schedule(&p, &plan, &c)?;
+    let ext_len = ((plan.total_bytes as usize) + 63) & !63;
+    let mut h = Harness::new(&c, sched.uops.len() as u32, ext_len)?;
+    fill_ext(&mut h.ext, &p, &plan)?;
+    h.load_program(&sched.uops)?;
+    h.run_single_pass(0, sched.subroutines[1].start_pc, 1_000_000)?;
+    let golden = golden_run_seeded(&p, &c)?;
+    check_output(&h, &p, &c, &golden)
+}
+
+/// The resident-accumulator program the e2e test runs (mirrors the
+/// scheduler unit test's `resident_acc_program`): `x` (4 x 8, the model
+/// input) streams one row per iteration into the state `s` (1 x 8,
+/// accumulated in place); `acc` (1 x 8, C) is the resident accumulator the
+/// matmul `acc += s · w` carries across iterations; `w` (8 x 8) is the
+/// static weight; `y` (4 x 8, the output) gets the quantized running sum.
+fn resident_acc_program() -> Program {
+    let tensors = vec![
+        Tensor::new(0, "x", 4, 8, 8, Domain::A8),
+        Tensor::new(1, "s", 1, 8, 8, Domain::A8),
+        Tensor::new(2, "acc", 1, 8, 32, Domain::C),
+        Tensor::new(3, "w", 8, 8, 8, Domain::W),
+        Tensor::new(4, "y", 4, 8, 8, Domain::A8),
+    ];
+    let body = vec![
+        // s += x (in place)
+        PrimOp::Vec(VecOp {
+            kind: VecKind::Add,
+            in1: 0,
+            in2: 1,
+            out: 1,
+            m: 1,
+            n: 8,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: 0,
+            in1_bits: 8,
+            in2_bits: 8,
+            out_bits: 8,
+            pos: 0,
+            kv_mask: false,
+        }),
+        // acc += s · w (resident accumulator)
+        PrimOp::MatMul(MatMul {
+            a: 1,
+            b: 3,
+            c: 2,
+            m: 1,
+            n: 8,
+            k: 8,
+            a_off: 0,
+            b_off: 0,
+            c_off: 0,
+            weight: Precision::Int8,
+            zero_acc: false,
+        }),
+        // y = quantize(acc) (stream write-back)
+        PrimOp::Vec(VecOp {
+            kind: VecKind::ScaleShift,
+            in1: 2,
+            in2: NO_TENSOR,
+            out: 4,
+            m: 1,
+            n: 8,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+            in1_bits: 32,
+            in2_bits: 0,
+            out_bits: 8,
+            pos: 0,
+            kv_mask: false,
+        }),
+    ];
+    let loop_op = PrimOp::Loop {
+        count: 4,
+        streams: vec![
+            StreamSpec {
+                tensor: 0,
+                row_advance: 1,
+                col_advance: 0,
+            },
+            StreamSpec {
+                tensor: 4,
+                row_advance: 1,
+                col_advance: 0,
+            },
+        ],
+        weight_off_step: 0,
+        body,
+    };
+    // x (0) is the model input (staged); y (4) is the output.
+    Program::single("resident-acc-e2e", 7, tensors, vec![loop_op], 0, 4)
+}
+
 /// The nested-state program the e2e test runs (mirrors the scheduler unit
 /// test's `nested_state_program`): `x` (4 x 8, the model input) and `y`
 /// (4 x 8, the output) stream at both levels; `s` (1 x 8) is the inner
