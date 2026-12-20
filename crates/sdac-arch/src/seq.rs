@@ -451,13 +451,25 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
         b.reg_finish(h_lb_rem[f], &rem_n)?;
         b.reg_finish(h_lb_iter[f], &it_n)?;
         b.reg_finish(h_lb_delta[f], &delta_n)?;
-        // Address contribution of frame f: iter_f * delta_f (low 32 bits),
+        // Address contribution of frame f: iter_f * step_f (low 32 bits),
         // gated by the uop's per-frame stepping-exclude mask (`flags[4+f]`,
         // doc §2.3): bit f = 1 EXCLUDES frame f from this uop's stepping.
         // Mask 0 (every pre-existing DMA uop) keeps every active frame's
         // term — bit-identical to the unconditional sum. Inactive frames
         // hold `iter = 0`, so their terms vanish regardless of the mask.
-        let prod = b.mul_u(&format!("lb_prod{f}"), &lb_iter[f], &lb_delta[f])?;
+        //
+        // step_f is the frame's latched delta (`lb_delta[f]`, from
+        // `LOOP_BEGIN`'s `ext_addr`) — except for a FLAG_EXT_STEP_AUX
+        // DmaStore (`flags[1]`), which carries its own per-iteration byte
+        // step in its `len` field (a looped CacheWrite's cache-group pitch,
+        // independent of the stream pitch). The mux selects `d_len` for such
+        // a store and `lb_delta[f]` otherwise; with the flag clear — every
+        // pre-existing store — step_f is `lb_delta[f]` and the address is
+        // bit-identical to before.
+        let aux_flag = slc(&mut b, &format!("auxst{f}"), &d_flags, 1, 2)?;
+        let aux_st = b.and_(&format!("auxstst{f}"), &aux_flag, &is_store)?;
+        let step_f = b.mux(&format!("lb_step{f}"), &aux_st, &d_len, &lb_delta[f])?;
+        let prod = b.mul_u(&format!("lb_prod{f}"), &lb_iter[f], &step_f)?;
         let prod32 = slc(&mut b, &format!("lb_prod32{f}"), &prod, 0, 32)?;
         let excl = slc(
             &mut b,

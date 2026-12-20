@@ -176,6 +176,15 @@ pub fn run_all_sub(
                         }
                     }
                 };
+                // The A8 re-pack B's row window (the decode V cache's
+                // stacked group window): B view row `t` is region row
+                // `b_row_off + t`. A W-domain B's `b_off` selected the
+                // weight block (applied above), so its row window is 0.
+                let b_row_off = if program.tensor(mm.b)?.domain == Domain::W {
+                    0
+                } else {
+                    mm.b_off
+                };
                 let c_old = data[mm.c as usize].clone().unwrap_or_default();
                 let mut c = vec![0i32; (mm.m * mm.n) as usize];
                 for r in 0..mm.m {
@@ -187,7 +196,7 @@ pub fn run_all_sub(
                             // sub-row ranges of X; every other program
                             // carries 0).
                             let av = a[(r + mm.a_off) as usize * a_t.cols as usize + t as usize];
-                            let bv = b[t as usize * mm.n as usize + j as usize];
+                            let bv = b[(t + b_row_off) as usize * mm.n as usize + j as usize];
                             acc += i64::from(av) * i64::from(bv);
                         }
                         let base = c_old
@@ -344,9 +353,16 @@ pub fn run_all_sub(
                     dst_t.cols
                 );
                 ensure!(
-                    pos_offset + cw.m <= dst_t.rows,
+                    cw.iter_step == 0,
+                    "op {i}: CacheWrite iter_step > 0 is a loop-body op, not a top-level op"
+                );
+                // The stacked cache's static group window: the merge row is
+                // `row_off + pos_offset` (the golden mirror of the scheduler's
+                // FLAG_KV_POS store at region row row_off).
+                ensure!(
+                    cw.row_off + pos_offset + cw.m <= dst_t.rows,
                     "op {i}: CacheWrite rows [{} + {}) exceed dst `{}`'s {} rows",
-                    pos_offset,
+                    cw.row_off + pos_offset,
                     cw.m,
                     dst_t.name,
                     dst_t.rows
@@ -361,9 +377,10 @@ pub fn run_all_sub(
                     None => vec![0i32; (dst_t.rows * dst_t.cols) as usize],
                 };
                 let cols = src_t.cols as usize;
+                let row0 = cw.row_off + pos_offset;
                 for r in 0..cw.m {
                     for c in 0..cols {
-                        dst_data[(pos_offset + r) as usize * cols + c] = src[r as usize * cols + c];
+                        dst_data[(row0 + r) as usize * cols + c] = src[r as usize * cols + c];
                     }
                 }
                 data[cw.dst as usize] = Some(dst_data);
@@ -605,11 +622,13 @@ fn vec_compute(
                         );
                     }
                 }
-                // Sign-extension is the identity on the stored value.
+                // Sign-extension is the identity on the stored value. `pos`
+                // is the in1 row window (the decode K cache's stacked group
+                // window): output row r reads in1 row `pos + r`.
                 VecKind::Extend => {
                     for j in 0..v.n {
                         o[r as usize * v.n as usize + j as usize] =
-                            in1[r as usize * v.n as usize + j as usize];
+                            in1[(r + v.pos) as usize * v.n as usize + j as usize];
                     }
                 }
                 VecKind::Silu => {
@@ -1100,6 +1119,7 @@ fn run_loop(
                 data,
                 i,
                 j,
+                t,
                 bop,
                 &bases,
                 boff,
@@ -1116,9 +1136,12 @@ fn run_loop(
 /// top-level `MatMul`/`Vec` arms over the body operand views
 /// (`body_view`), with the stream write-back for a stream `out`. `bases`
 /// are this level's (tensor -> stream address) stream addresses;
-/// `b_off_extra` the enclosing levels' accumulated weight `b_off` step.
-/// `i`/`j` are the (loop op, body position) of error messages.
-/// `top_produced` threads to a nested `run_loop` (the state scan's key).
+/// `b_off_extra` the enclosing levels' accumulated weight `b_off` step;
+/// `loop_iter` this level's current iteration (the loop-body CacheWrite's
+/// group-window advance rides it — the scheduler's aux-step store steps the
+/// cache address by `loop_iter * iter_step`). `i`/`j` are the (loop op,
+/// body position) of error messages. `top_produced` threads to a nested
+/// `run_loop` (the state scan's key).
 #[allow(clippy::too_many_arguments)]
 fn run_body_op(
     program: &Program,
@@ -1127,6 +1150,7 @@ fn run_body_op(
     data: &mut [Option<Vec<i32>>],
     i: usize,
     j: usize,
+    loop_iter: u32,
     op: &PrimOp,
     bases: &[StreamAddr],
     b_off_extra: u32,
@@ -1273,8 +1297,65 @@ fn run_body_op(
                 top_produced,
             )?;
         }
-        PrimOp::CacheWrite(_) => {
-            bail!("loop op {i}.{j}: CacheWrite is a top-level op (not a loop-body op)")
+        PrimOp::CacheWrite(cw) => {
+            // The looped CacheWrite (Phase 6b): merge `cw.m` rows of `src`
+            // into `dst`'s view at row `cw.row_off + loop_iter * cw.iter_step
+            // + pos_offset` — the group window the aux-step store writes (the
+            // scheduler's FLAG_EXT_STEP_AUX DmaStore steps the cache address
+            // by `iter_step * stride` per iteration of this level).
+            let src_t = program.tensor(cw.src)?;
+            let dst_t = program.tensor(cw.dst)?;
+            ensure!(
+                src_t.domain == Domain::A8 && dst_t.domain == Domain::A8,
+                "loop op {i}.{j}: CacheWrite operands must be A8 (src `{}`, dst `{}`)",
+                src_t.name,
+                dst_t.name
+            );
+            ensure!(
+                dst_t.persistent,
+                "loop op {i}.{j}: CacheWrite dst `{}` is not a persistent tensor",
+                dst_t.name
+            );
+            ensure!(
+                src_t.rows >= cw.m && cw.m >= 1,
+                "loop op {i}.{j}: CacheWrite row count {} exceeds src `{}`'s {} rows",
+                cw.m,
+                src_t.name,
+                src_t.rows
+            );
+            ensure!(
+                src_t.cols == dst_t.cols,
+                "loop op {i}.{j}: CacheWrite src `{}` ({} cols) != dst `{}` ({} cols)",
+                src_t.name,
+                src_t.cols,
+                dst_t.name,
+                dst_t.cols
+            );
+            let row0 = cw.row_off + loop_iter * cw.iter_step + pos_offset;
+            ensure!(
+                row0 + cw.m <= dst_t.rows,
+                "loop op {i}.{j}: CacheWrite rows [{}, {}) exceed dst `{}`'s {} rows",
+                row0,
+                row0 + cw.m,
+                dst_t.name,
+                dst_t.rows
+            );
+            let src = data[cw.src as usize]
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("loop op {i}.{j}: CacheWrite src not produced"))?
+                .clone();
+            let mut dst_data: Vec<i32> = match data[cw.dst as usize].take() {
+                Some(d) => d,
+                None if dst_t.persistent => persistent_from_ext(program, plan, ext, cw.dst)?,
+                None => vec![0i32; (dst_t.rows * dst_t.cols) as usize],
+            };
+            let cols = src_t.cols as usize;
+            for r in 0..cw.m {
+                for c in 0..cols {
+                    dst_data[(row0 + r) as usize * cols + c] = src[r as usize * cols + c];
+                }
+            }
+            data[cw.dst as usize] = Some(dst_data);
         }
     }
     Ok(())
@@ -3041,6 +3122,8 @@ mod tests {
                 src: 3,
                 dst: 4,
                 m: 8,
+                row_off: 0,
+                iter_step: 0,
             }),
         ];
         let decode_ops = vec![PrimOp::MatMul(MatMul {

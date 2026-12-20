@@ -35,8 +35,8 @@ use anyhow::{Result, anyhow, bail, ensure};
 use sdac_ir::HwConfig;
 use sdac_ir::Precision;
 use sdac_ir::microcode::{
-    BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1, DMA_FRAME_MASK_BITS, FLAG_KV_MASK,
-    FLAG_KV_POS, MicroOp, UopKind, VEC_DIV_STEPS, VEC_FLAG_ACCUM, VEC_FLAG_ACCUM_SE,
+    BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1, DMA_FRAME_MASK_BITS, FLAG_EXT_STEP_AUX,
+    FLAG_KV_MASK, FLAG_KV_POS, MicroOp, UopKind, VEC_DIV_STEPS, VEC_FLAG_ACCUM, VEC_FLAG_ACCUM_SE,
     VEC_FLAG_APPLY, VEC_FLAG_COMPUTE, VEC_FLAG_RESET, VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind,
     dma_pack_bits,
 };
@@ -221,9 +221,9 @@ impl Schedule {
                 UopKind::DmaStore => {
                     ensure!(is_a(u.src) || is_c(u.src), "uop {i}: only A/C stores exist");
                     ensure!(
-                        u.flags & !(FLAG_KV_POS | DMA_FRAME_MASK_BITS) == 0,
-                        "uop {i}: stores carry only the FLAG_KV_POS flag and the DMA frame \
-                         mask (flags = {})",
+                        u.flags & !(FLAG_KV_POS | FLAG_EXT_STEP_AUX | DMA_FRAME_MASK_BITS) == 0,
+                        "uop {i}: stores carry only the FLAG_KV_POS / FLAG_EXT_STEP_AUX flags \
+                         and the DMA frame mask (flags = {})",
                         u.flags
                     );
                     ensure!(u.m_off >= 1, "uop {i}: zero-row DMA transfer");
@@ -844,9 +844,10 @@ pub(crate) fn loop_state_tensors(
                 .filter(|&t| t != NO_TENSOR)
                 .filter(|&t| program.tensor(t).is_ok_and(|x| x.domain == Domain::A8))
                 .collect(),
-            // A nested level and a CacheWrite carry no A8 body reads here
-            // (the scheduler validates a CacheWrite out of a body; the
-            // golden treats it opaquely too).
+            // A nested level carries no A8 body reads here (its scan runs
+            // on the inner body). A loop-body CacheWrite (Phase 6b) reads
+            // its src from a BANK tenant - the emission's bank check is
+            // the validation - so it carries no region read to zero-init.
             PrimOp::Loop { .. } | PrimOp::CacheWrite(_) => Vec::new(),
         };
         for &t in &a8_reads {
@@ -1329,6 +1330,11 @@ impl<'a> Ctx<'a> {
         let src_t = self.program.tensor(cw.src)?;
         let dst_t = self.program.tensor(cw.dst)?;
         ensure!(
+            cw.iter_step == 0,
+            "op {i}: CacheWrite iter_step > 0 is a loop-body op (the aux-step \
+             store), not a top-level op"
+        );
+        ensure!(
             src_t.domain == Domain::A8 && dst_t.domain == Domain::A8,
             "op {i}: CacheWrite operands must be A8 (src `{}`, dst `{}`)",
             src_t.name,
@@ -1371,6 +1377,17 @@ impl<'a> Ctx<'a> {
             dst_region.cols,
             self.cfg.pe_rows
         );
+        // The stacked cache's static group window: the store targets rows
+        // [row_off, row_off + m) of the region (the runtime FLAG_KV_POS
+        // shift adds pos_offset on top — the golden bounds-checks the sum).
+        ensure!(
+            cw.row_off + cw.m <= dst_region.rows,
+            "op {i}: CacheWrite rows [{}, {}) exceed dst `{}`'s {} rows",
+            cw.row_off,
+            cw.row_off + cw.m,
+            dst_t.name,
+            dst_region.rows
+        );
         // The source must be bank-resident at the op (its producer — the
         // K/V quantize — left it there; nothing between them evicts it),
         // full-region: the store reads the tenant's bank rows directly.
@@ -1394,7 +1411,7 @@ impl<'a> Ctx<'a> {
         );
         let mut u = MicroOp::dma_store_shape(
             bank,
-            dst_region.ext_addr,
+            dst_region.ext_addr + cw.row_off * dst_region.stride,
             cw.m as u16,
             dst_region.cols as u16,
             dst_region.stride as u16,
@@ -1405,6 +1422,153 @@ impl<'a> Ctx<'a> {
         // The dst region is staged now (the cache rows written plus the
         // zero tail a_load_full reads); mark it written so a later
         // load-before-read check accepts the region.
+        self.ext_written[cw.dst as usize] = true;
+        Ok(())
+    }
+
+    /// Lower a loop-body [`CacheWrite`] (loop op `i`, body op `j`): the
+    /// aux-step `DmaStore` of `cw.m` rows from `src`'s full bank tenant into
+    /// `dst`'s stacked-cache region at the loop iteration's group window.
+    ///
+    /// The store rides the innermost active frame — the group loop whose
+    /// iteration counter selects the cache window — with
+    /// [`FLAG_EXT_STEP_AUX`](sdac_ir::microcode::FLAG_EXT_STEP_AUX): the
+    /// sequencer steps its address by the uop's own `len` (the cache-group
+    /// pitch, `iter_step * stride` bytes) per iteration instead of the
+    /// frame's latched stream delta. Every other active frame is excluded
+    /// (the stepping mask) — their iterations do not advance the cache
+    /// window. The store records NO frame-stepping ride (its step is the
+    /// uop's own `len`, uniform by construction), so the frame's delta
+    /// uniformity check sees only the stream DMAs.
+    ///
+    /// With no active frame (a `count == 1` level and no enclosing frame —
+    /// e.g. `kv_heads == 1`) the store is iteration-invariant: the plain
+    /// `FLAG_KV_POS` encoding, bit-identical to the top-level write.
+    ///
+    /// Contract (with the golden's [`run_body_op`](crate::golden) arm): the
+    /// `iter_step` advance rides the innermost FRAMED loop's iteration —
+    /// the level whose `run_loop` drives this body. The lowering places
+    /// body CacheWrites directly in the group loop's body, so the two agree
+    /// by construction.
+    fn body_cache_write(
+        &mut self,
+        i: usize,
+        j: usize,
+        cw: &CacheWrite,
+        body: &mut Body,
+        frames: &[FrameCtx],
+    ) -> Result<()> {
+        let src_t = self.program.tensor(cw.src)?;
+        let dst_t = self.program.tensor(cw.dst)?;
+        ensure!(
+            src_t.domain == Domain::A8 && dst_t.domain == Domain::A8,
+            "op {i}.{j}: CacheWrite operands must be A8 (src `{}`, dst `{}`)",
+            src_t.name,
+            dst_t.name
+        );
+        ensure!(
+            dst_t.persistent,
+            "op {i}.{j}: CacheWrite dst `{}` is not a persistent tensor",
+            dst_t.name
+        );
+        ensure!(
+            src_t.rows >= cw.m && cw.m >= 1,
+            "op {i}.{j}: CacheWrite row count {} exceeds src `{}`'s {} rows",
+            cw.m,
+            src_t.name,
+            src_t.rows
+        );
+        ensure!(
+            cw.iter_step >= 1,
+            "op {i}.{j}: a loop-body CacheWrite must carry iter_step >= 1 \
+             (the cache-group pitch)"
+        );
+        let dst_region = self.plan.region(cw.dst).ok_or_else(|| {
+            anyhow!(
+                "op {i}.{j}: persistent CacheWrite dst `{}` has no off-chip region",
+                dst_t.name
+            )
+        })?;
+        ensure!(
+            matches!(dst_region.layout, RegionLayout::ASlot),
+            "op {i}.{j}: CacheWrite dst `{}` region is not an A-store slot",
+            dst_t.name
+        );
+        ensure!(
+            src_t.cols == dst_region.cols,
+            "op {i}.{j}: CacheWrite src `{}` ({} cols) != dst `{}` ({} cols)",
+            src_t.name,
+            src_t.cols,
+            dst_t.name,
+            dst_region.cols
+        );
+        ensure!(
+            dst_region.cols <= self.cfg.pe_rows,
+            "op {i}.{j}: CacheWrite row width {} exceeds pe_rows={} (one A slice per column)",
+            dst_region.cols,
+            self.cfg.pe_rows
+        );
+        ensure!(
+            cw.row_off + cw.m <= dst_region.rows,
+            "op {i}.{j}: CacheWrite rows [{}, {}) exceed dst `{}`'s {} rows",
+            cw.row_off,
+            cw.row_off + cw.m,
+            dst_t.name,
+            dst_region.rows
+        );
+        // The source must be bank-resident at the op (the looped lowering's
+        // k8/v8o one-shots: the quantize left a full tenant, nothing between
+        // them evicts it) — the store reads the tenant's bank rows directly.
+        let (bank, full, row_off) = self.bank_of_a(cw.src).ok_or_else(|| {
+            anyhow!(
+                "op {i}.{j}: CacheWrite src `{}` is not in an A bank",
+                src_t.name
+            )
+        })?;
+        ensure!(
+            full,
+            "op {i}.{j}: CacheWrite src `{}` has only a partial region in bank {bank}; \
+             the store would read stale bank rows",
+            src_t.name
+        );
+        ensure!(
+            row_off + cw.m <= self.cfg.a_slice_depth(),
+            "op {i}.{j}: CacheWrite src row range [{row_off}, {}) exceeds the A slice depth {}",
+            row_off + cw.m,
+            self.cfg.a_slice_depth()
+        );
+        // The frame mask: exclude every active frame except the innermost
+        // (the group loop whose iteration counter steps the cache window).
+        let innermost = frames.iter().rev().find_map(|f| f.frame);
+        let mut mask = 0u8;
+        for f in frames {
+            if let Some(fi) = f.frame {
+                if Some(fi) != innermost {
+                    mask |= 1 << fi;
+                }
+            }
+        }
+        let mut u = MicroOp::dma_store_shape(
+            bank,
+            dst_region.ext_addr + cw.row_off * dst_region.stride,
+            cw.m as u16,
+            dst_region.cols as u16,
+            dst_region.stride as u16,
+        )
+        .with_row_off_a(row_off as u16);
+        if innermost.is_some() {
+            // The aux-step store: the per-iteration byte step rides the uop's
+            // `len` (the sequencer muxes it in for FLAG_EXT_STEP_AUX stores).
+            u.flags = sdac_ir::microcode::FLAG_KV_POS | sdac_ir::microcode::FLAG_EXT_STEP_AUX;
+            u.len = cw.iter_step * dst_region.stride;
+        } else {
+            // No frame to ride (a count == 1 level, no enclosing frame):
+            // iteration-invariant, the plain top-level encoding.
+            u.flags = sdac_ir::microcode::FLAG_KV_POS;
+        }
+        // `body.dma` applies the (unshifted) mask; the empty rides keep the
+        // store out of the frame's delta uniformity check.
+        body.dma(u, mask, Vec::new());
         self.ext_written[cw.dst as usize] = true;
         Ok(())
     }
@@ -1434,8 +1598,18 @@ impl<'a> Ctx<'a> {
     /// staged by the caller). The load reads the region's full row width
     /// (data + slot padding): the extra padding bytes land in bank slices
     /// the consumer never reads (its k/width is the data width, and A/W
-    /// writes beyond the slice count are dropped).
-    fn a_load_full(&mut self, t: u32, bank: u8, row_off: u32, rows: u32) -> Result<()> {
+    /// writes beyond the slice count are dropped). `ext_row_off` shifts the
+    /// off-chip SOURCE window: the load starts at region row `ext_row_off`
+    /// (the decode K cache's stacked group window — the compiler folds the
+    /// row offset into the address, no new uop field); 0 reads from row 0.
+    fn a_load_full(
+        &mut self,
+        t: u32,
+        bank: u8,
+        row_off: u32,
+        rows: u32,
+        ext_row_off: u32,
+    ) -> Result<()> {
         let region = self
             .plan
             .region(t)
@@ -1451,10 +1625,17 @@ impl<'a> Ctx<'a> {
              A slice depth {}",
             self.cfg.a_slice_depth()
         );
+        ensure!(
+            ext_row_off + rows <= region.rows,
+            "A tensor {t}: A-load window [{}, {}) exceeds the region's {} rows",
+            ext_row_off,
+            ext_row_off + rows,
+            region.rows
+        );
         self.uops.push(
             MicroOp::dma_load_shape(
                 bank,
-                region.ext_addr,
+                region.ext_addr + ext_row_off * region.stride,
                 rows as u16,
                 region.stride as u16,
                 region.stride as u16,
@@ -2630,7 +2811,10 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 PrimOp::CacheWrite(_) => {
-                    bail!("op {i}.{j}: CacheWrite is a top-level op (not a loop-body op)")
+                    // The looped CacheWrite (Phase 6b): validated + emitted
+                    // below (the aux-step store into the stacked cache). Its
+                    // src must be bank-resident at the op — the emission's
+                    // bank check is the validation.
                 }
             }
         }
@@ -2722,9 +2906,10 @@ impl<'a> Ctx<'a> {
                 PrimOp::MatMul(mm) => [mm.a, mm.b],
                 PrimOp::Vec(v) => [v.in1, v.in2],
                 // A nested level is opaque here (its streams are staged
-                // by the inner level's own scan).
-                PrimOp::Loop { .. } => [NO_TENSOR; 2],
-                PrimOp::CacheWrite(_) => unreachable!("validated above"),
+                // by the inner level's own scan). A CacheWrite reads its
+                // src from a BANK tenant (not the region) and writes its
+                // dst — neither is a region read to stage.
+                PrimOp::Loop { .. } | PrimOp::CacheWrite(_) => [NO_TENSOR; 2],
             };
             for &t in operands.iter().filter(|&&t| t != NO_TENSOR) {
                 if is_stream(t) && !reads.contains(&t) {
@@ -2772,8 +2957,10 @@ impl<'a> Ctx<'a> {
             let operands = match b {
                 PrimOp::MatMul(mm) => [mm.a, mm.b],
                 PrimOp::Vec(v) => [v.in1, v.in2],
-                PrimOp::Loop { .. } => [NO_TENSOR; 2],
-                PrimOp::CacheWrite(_) => unreachable!("validated above"),
+                // A CacheWrite reads its src from a BANK tenant and writes
+                // its dst — neither is a region read needing staging (and
+                // its src is body-written, so it is no plain read either).
+                PrimOp::Loop { .. } | PrimOp::CacheWrite(_) => [NO_TENSOR; 2],
             };
             for &t in operands.iter().filter(|&&t| t != NO_TENSOR) {
                 let a8 = self.program.tensor(t).is_ok_and(|x| x.domain == Domain::A8);
@@ -2857,7 +3044,7 @@ impl<'a> Ctx<'a> {
                  reads its A operand at bank (0,0))",
                 t.name
             );
-            self.a_load_full(s, b, off, t.rows)?;
+            self.a_load_full(s, b, off, t.rows, 0)?;
             self.upsert_a_tenant(b, s, true, off, t.rows);
             self.loop_live.push(s);
         }
@@ -2955,7 +3142,9 @@ impl<'a> Ctx<'a> {
                     body_uops.uops.extend(frame_uops);
                     body_uops.rides.extend(res?);
                 }
-                PrimOp::CacheWrite(_) => unreachable!("validated above"),
+                PrimOp::CacheWrite(cw) => {
+                    self.body_cache_write(i, j, cw, &mut body_uops, &all_frames)?
+                }
             }
         }
 
@@ -3489,6 +3678,12 @@ impl<'a> Ctx<'a> {
             // A read (src A bank) -> C write: the in1 tenant may sit at a
             // row offset (co-location).
             VecKind::Extend => {
+                ensure!(
+                    v.pos == 0,
+                    "op {i}.{j}: body Extend does not support an in1 row window \
+                     (pos = {})",
+                    v.pos
+                );
                 let (src, off) = match self.bank_of_a(v.in1) {
                     Some((b, true, off)) => (b, off),
                     _ => bail!(
@@ -3715,10 +3910,22 @@ impl<'a> Ctx<'a> {
                 region.ext_addr
             }
             RegionLayout::HeadSliced { .. } => region.block_addr(b_off),
-            // A->W re-pack: the A8 region's rows are the k index.
+            // A->W re-pack: the A8 region's rows are the k index. `b_off`
+            // is the stacked region's row window (the decode V cache's group
+            // window): the base moves to region row `b_off` and the tile
+            // reads from there — the compiler folds the offset into the
+            // W-load's address (no new uop field).
             RegionLayout::ASlot => {
-                ensure!(b_off == 0, "op {i}: b_off != 0 on a re-pack region");
-                region.ext_addr
+                ensure!(
+                    b_off + st.row + st.rows <= region.rows,
+                    "op {i}: re-pack rows [{}, {}) of tensor {t} exceed its {} rows \
+                     (b_off = {})",
+                    b_off + st.row,
+                    b_off + st.row + st.rows,
+                    region.rows,
+                    b_off
+                );
+                region.ext_addr + b_off * region.stride
             }
             _ => bail!("op {i}: weight region of tensor {t} is not loadable"),
         };
@@ -3888,14 +4095,28 @@ impl<'a> Ctx<'a> {
                     // The A src tenant may sit at a row offset (co-location):
                     // the pipe reads rows [row_off_asrc, row_off_asrc+m).
                     let (src, asrc_off) = match self.bank_of_a(v.in1) {
-                        Some((b, true, off)) => (b, off),
+                        Some((b, true, off)) => {
+                            ensure!(
+                                v.pos == 0,
+                                "op {i}: Extend in1 row window (pos = {}) on a bank-resident \
+                                 operand — the window only applies to a region A-load",
+                                v.pos
+                            );
+                            (b, off)
+                        }
                         _ => {
                             // Partial or absent: place + A-load the full
-                            // region at the tenant's row offset.
+                            // region at the tenant's row offset. `pos` is the
+                            // in1 row window (the decode K cache's stacked
+                            // group window): the A-load's off-chip source
+                            // starts at region row `pos`.
                             let (b, off) = self.place_a(i, v.m)?;
                             self.ensure_a_staged(v.in1, i)?;
-                            self.a_load_full(v.in1, b, off, v.m)?;
-                            self.upsert_a_tenant(b, v.in1, true, off, v.m);
+                            self.a_load_full(v.in1, b, off, v.m, v.pos)?;
+                            // A windowed load holds only the window: the
+                            // tenant is partial (a full mark would A-store
+                            // the window to region row 0 if ever staged).
+                            self.upsert_a_tenant(b, v.in1, v.pos == 0, off, v.m);
                             (b, off)
                         }
                     };
@@ -3955,7 +4176,7 @@ impl<'a> Ctx<'a> {
                         _ => {
                             let (b, off) = self.place_a(i, v.m)?;
                             self.ensure_a_staged(v.in2, i)?;
-                            self.a_load_full(v.in2, b, off, v.m)?;
+                            self.a_load_full(v.in2, b, off, v.m, 0)?;
                             (b, off)
                         }
                     };
@@ -4034,7 +4255,7 @@ impl<'a> Ctx<'a> {
                         _ => {
                             let (b, off) = self.place_a(i, v.m)?;
                             self.ensure_a_staged(v.in2, i)?;
-                            self.a_load_full(v.in2, b, off, v.m)?;
+                            self.a_load_full(v.in2, b, off, v.m, 0)?;
                             (b, off)
                         }
                     };
@@ -4051,7 +4272,7 @@ impl<'a> Ctx<'a> {
                             self.ensure_a_staged(v.in1, i)?;
                             self.drop_tenant(dst, v.in1);
                             self.evict_a(src, i)?;
-                            self.a_load_full(v.in1, src, 0, v.m)?;
+                            self.a_load_full(v.in1, src, 0, v.m, 0)?;
                             0
                         }
                     };
@@ -4752,6 +4973,12 @@ impl<'a> Ctx<'a> {
     /// region): per strip A-load the source bytes, sign-extend in the
     /// pipe, and C-strip-store the words.
     fn vec_strip_extend(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        ensure!(
+            v.pos == 0,
+            "op {i}: strip-scheduled Extend does not support an in1 row window \
+             (pos = {})",
+            v.pos
+        );
         self.plan
             .region(v.out)
             .ok_or_else(|| anyhow!("op {i}: staged C tensor {} has no region", v.out))?;
@@ -7876,6 +8103,8 @@ mod tests {
                 src: 3,
                 dst: 4,
                 m: 8,
+                row_off: 0,
+                iter_step: 0,
             }),
         ];
         Program::single("cw", 7, tensors, ops, 0, 3)
@@ -7911,9 +8140,34 @@ mod tests {
             .position(|u| u.kind == UopKind::DmaStore)
             .expect("a store");
         let mut bad = s.clone();
-        bad.uops[idx].flags = 2;
+        // flags = 4 (bit [2]) is not FLAG_KV_POS (bit 0), FLAG_EXT_STEP_AUX
+        // (bit 1), or the frame mask (bits [7:4]) — rejected on a store.
+        bad.uops[idx].flags = 4;
         let err = bad.verify(&e2e_cfg()).expect_err("must bail").to_string();
         assert!(err.contains("FLAG_KV_POS"), "{err}");
+    }
+
+    #[test]
+    fn verify_accepts_ext_step_aux_store() {
+        // A FLAG_EXT_STEP_AUX store (the looped CacheWrite shape) carries the
+        // flag plus its per-iteration byte step in `len`; the verify table
+        // accepts it and the uop round-trips through its words.
+        let p = cache_write_program();
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let s = schedule(&p, &plan, &e2e_cfg()).expect("schedules");
+        let mut aux = s.clone();
+        let idx = aux
+            .uops
+            .iter()
+            .position(|u| u.kind == UopKind::DmaStore)
+            .expect("a store");
+        aux.uops[idx].flags |= sdac_ir::microcode::FLAG_EXT_STEP_AUX;
+        aux.uops[idx].len = 1024; // the aux step (cache-group pitch)
+        aux.verify(&e2e_cfg()).expect("aux-step store verifies");
+        // The flagged store round-trips: flags + len survive the word encode.
+        let back = MicroOp::from_words(aux.uops[idx].to_words()).expect("round-trip");
+        assert!(back.flags & sdac_ir::microcode::FLAG_EXT_STEP_AUX != 0);
+        assert_eq!(back.len, 1024);
     }
 
     #[test]

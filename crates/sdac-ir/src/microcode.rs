@@ -97,6 +97,22 @@ pub const DMA_PACK_TERNARY: u8 = 2;
 /// pre-existing store keeps `flags = 0` (flag clear) and encodes unchanged.
 pub const FLAG_KV_POS: u8 = 1 << 0;
 
+/// `DmaStore` aux-step flag (`flags[1]`, store-only): the store carries its
+/// OWN per-iteration byte step in its `len` field instead of riding the
+/// enclosing loop frame's latched delta (`lb_delta[f]`, set from
+/// `LOOP_BEGIN`'s `ext_addr`).
+///
+/// A looped `CacheWrite` advances the cache group pitch per head-loop
+/// iteration, which is independent of the stream pitch the frame latches — so
+/// the store muxes in its own step. Only legal on a `DmaStore` (a load never
+/// sets it; the W-load packing-mode and A/C-load flag checks reject it). The
+/// per-frame address term becomes `iter_f * len` for such a store (still
+/// gated by the per-frame stepping-exclude mask, `flags[7:4]`). This bit is
+/// kind-distinct from `FLAG_KV_POS` (`flags[0]`) and the frame mask
+/// (`flags[7:4]`); additive: every pre-existing store keeps `flags[1] = 0`
+/// and encodes unchanged.
+pub const FLAG_EXT_STEP_AUX: u8 = 1 << 1;
+
 /// Per-frame stepping-exclude mask of a DMA uop (`flags[7:4]`, DMA ops
 /// only): while nested loop frames are active, a DMA's off-chip pointer
 /// advances by `Σ_{f active, mask[f] == 0} iter_f · delta_f` — bit f of

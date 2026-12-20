@@ -263,23 +263,42 @@ pub struct Subroutine {
 }
 
 /// A KV-cache write: store `m` rows of `src` into the persistent `dst`
-/// region at row base = the runtime `pos_offset` (doc §5.1). The scheduler
-/// lowers it to a `DmaStore` into `dst`'s region with `FLAG_KV_POS`, so the
-/// sequencer shifts the store's off-chip address by `pos_offset * stride`:
-/// prefill runs at `pos_offset = 0` (rows `[0, m)`), decode step `t` writes
-/// row `t`. The golden merges `src`'s rows into `dst`'s view at row
-/// `pos_offset` (dst view = the produced value, else a persistent ext read,
-/// else zeros) and writes every produced persistent tensor back to its
-/// region at the end of the run.
+/// region at row base = `row_off` + the runtime `pos_offset` (doc §5.1).
+/// The scheduler lowers it to a `DmaStore` into `dst`'s region with
+/// `FLAG_KV_POS`, so the sequencer shifts the store's off-chip address by
+/// `pos_offset * stride`: prefill runs at `pos_offset = 0`, decode step `t`
+/// shifts by `t`. The golden merges `src`'s rows into `dst`'s view at row
+/// `row_off + pos_offset` (dst view = the produced value, else a persistent
+/// ext read, else zeros) and writes every produced persistent tensor back
+/// to its region at the end of the run.
+///
+/// The cache is STACKED: one tensor per layer (`kc{li}` / `vc{li}`,
+/// `kv_heads * max_seq` rows), KV group `t` occupying rows
+/// `t * max_seq .. (t+1) * max_seq`. `row_off` is the static group window
+/// the unrolled (decode / unrolled-prefill) writes target; a looped
+/// CacheWrite (inside the looped prefill's group loop) instead advances
+/// `dst`'s write window by `iter_step` rows per loop iteration (the group
+/// pitch) — the scheduler lowers that to `FLAG_EXT_STEP_AUX` carrying the
+/// byte step in the uop's `len` field, so the per-iteration advance rides
+/// the group frame's iteration counter instead of the frame's stream
+/// delta. The two fields are mutually exclusive in practice (static vs
+/// per-iteration); both default to 0 for a plain row-`pos_offset` write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheWrite {
     /// The source tensor (A8, `>= m` rows, `cols` = the cache row width).
     pub src: u32,
-    /// The persistent destination tensor (A8, `max_seq × cols`, the KV
-    /// cache / state region).
+    /// The persistent destination tensor (A8, the stacked KV cache /
+    /// state region).
     pub dst: u32,
     /// The rows written (prefill: `prefill_len`; decode: 1).
     pub m: u32,
+    /// The static row offset within `dst` (the stacked cache's group
+    /// window `kv_h * max_seq`); 0 for a write at the region's row 0.
+    pub row_off: u32,
+    /// The rows `dst`'s write window advances per iteration of the
+    /// enclosing loop (the looped CacheWrite's cache-group pitch); 0 for a
+    /// top-level (non-looped) write. Only meaningful inside a loop body.
+    pub iter_step: u32,
 }
 
 /// A lowered model: the tensor list and the named subroutines. `seed` is the

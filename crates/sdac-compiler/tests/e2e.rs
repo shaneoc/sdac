@@ -14,7 +14,9 @@ use sdac_compiler::{
     lower_cached, schedule,
 };
 use sdac_hdl::word::Word;
-use sdac_ir::microcode::{BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, UopKind, VecKind};
+use sdac_ir::microcode::{
+    BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, FLAG_EXT_STEP_AUX, UopKind, VecKind,
+};
 use sdac_ir::model::LayerSpec;
 use sdac_ir::rng::XorShift64;
 use sdac_ir::{HwConfig, ModelGraph, Precision};
@@ -1765,6 +1767,65 @@ fn e2e_cached_gqa_rope_bit_exact() -> Result<()> {
     let p = lower_cached(&g, &c, prefill_len, max_seq)?;
     let plan = build_plan(&p, &c)?;
     let sched = schedule(&p, &plan, &c)?;
+
+    let (_h, hw) = run_cached(&p, &plan, &sched, &c, prefill_len, max_seq)?;
+    let golden = golden_cached(&p, &plan, prefill_len, max_seq)?;
+    assert_eq!(hw[0], golden[0], "prefill output");
+    for (i, t) in (prefill_len..max_seq).enumerate() {
+        assert_eq!(hw[i + 1], golden[i + 1], "decode output at pos_offset {t}");
+    }
+    Ok(())
+}
+
+/// The looped cached prefill (Phase 6b): m=8, d=16, heads=2, kv_heads=2 on
+/// 16x16 passes the attention head-loop gate (d <= pe_cols, d_h = 8
+/// beat-aligned, m | g*R*d_h = 8 | 128), so the prefill attention lowers to
+/// the O(1) head loops with the looped CacheWrites. kv_heads=2 (g=1: the
+/// A1 group loop is FRAMED, count=2 — the nesting the kv_heads=1 test
+/// inlines) exercises the aux-step store end to end: the group loop's frame
+/// steps the cache write window by `max_seq * stride` bytes per iteration
+/// (the uop's `len` under FLAG_EXT_STEP_AUX), and the decode read-back reads
+/// each group's stacked window (rows kv_h*max_seq..). Still bit-exact vs
+/// the golden. (A g >= 2 looped GQA needs d_h % 8 == 0 with heads >= 4, so
+/// d >= 32 — the 32x32 cosim's geometry, Phase 6d.)
+#[test]
+fn e2e_cached_looped_prefill_bit_exact() -> Result<()> {
+    let c = cfg16();
+    // prefill_len doubles as the prefill pass's m (the cached flow's
+    // m_override), so it must be beat-aligned for the head-loop gate: 8.
+    let (prefill_len, max_seq) = (8u32, 16u32);
+    let g = cached_graph(8, 16, 2, max_seq, Some(2), Some(8));
+    let p = lower_cached(&g, &c, prefill_len, max_seq)?;
+    let plan = build_plan(&p, &c)?;
+    let sched = schedule(&p, &plan, &c)?;
+
+    // Structural: the looped prefill emits exactly two aux-step stores (the
+    // K + V cache writes of the one attention layer), each stepping the
+    // stacked cache window by max_seq rows per group-loop iteration. The
+    // GDN layer's state writes stay top-level (its loops are Single-only).
+    let kc_id = p
+        .tensors
+        .iter()
+        .position(|t| t.name == "kc0")
+        .expect("kc0 tensor");
+    let vc_id = p
+        .tensors
+        .iter()
+        .position(|t| t.name == "vc0")
+        .expect("vc0 tensor");
+    let kc_stride = plan.region(kc_id as u32).expect("kc0 region").stride;
+    let vc_stride = plan.region(vc_id as u32).expect("vc0 region").stride;
+    let aux: Vec<&sdac_ir::microcode::MicroOp> = sched
+        .uops
+        .iter()
+        .filter(|u| u.kind == UopKind::DmaStore && u.flags & FLAG_EXT_STEP_AUX != 0)
+        .collect();
+    assert_eq!(aux.len(), 2, "the looped prefill's K + V aux-step stores");
+    assert!(
+        aux.iter().all(|u| u.len == max_seq * kc_stride)
+            && aux.iter().all(|u| u.len == max_seq * vc_stride),
+        "the aux step is the group pitch (max_seq * stride) per iteration"
+    );
 
     let (_h, hw) = run_cached(&p, &plan, &sched, &c, prefill_len, max_seq)?;
     let golden = golden_cached(&p, &plan, prefill_len, max_seq)?;

@@ -1050,14 +1050,17 @@ fn lower_attention(
                 if let Some(rd) = rope_dim {
                     ops.push(PrimOp::Vec(rope_op(k8, 1, d_h, rd, 0, 0)));
                 }
-                // The new token's rotated K lands at cache row pos_offset. The
+                // The new token's rotated K lands at the STACKED cache's
+                // group-t window (rows t*max_seq..), row pos_offset. The
                 // write rides k8's bank tenant, so it must happen before the
                 // V projection's row-0 A-load (which would evict k8).
-                let kc = intern_persistent(tensors, &format!("kc{li}_{kv_h}"), max_seq, d_h);
+                let kc = intern_persistent(tensors, &format!("kc{li}"), kv_heads * max_seq, d_h);
                 ops.push(PrimOp::CacheWrite(CacheWrite {
                     src: k8,
                     dst: kc,
                     m: 1,
+                    row_off: kv_h * max_seq,
+                    iter_step: 0,
                 }));
                 ops.push(PrimOp::MatMul(MatMul {
                     a: x,
@@ -1073,32 +1076,44 @@ fn lower_attention(
                     zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(v32, v8, 1, d_h, qkv_shift)));
-                // The new token's V lands at cache row pos_offset.
-                let vc = intern_persistent(tensors, &format!("vc{li}_{kv_h}"), max_seq, d_h);
+                // The new token's V lands at the STACKED cache's group-t
+                // window, row pos_offset.
+                let vc = intern_persistent(tensors, &format!("vc{li}"), kv_heads * max_seq, d_h);
                 ops.push(PrimOp::CacheWrite(CacheWrite {
                     src: v8,
                     dst: vc,
                     m: 1,
+                    row_off: kv_h * max_seq,
+                    iter_step: 0,
                 }));
-                // K^T re-pack chain over the cache: the Extend A-loads kc
-                // (the persistent region, the new row included) and the chain
-                // produces ktr8 (d_h, max_seq) for S's B re-pack.
+                // K^T re-pack chain over the cache: the Extend A-loads the
+                // group's row window of kc (the persistent region, the new
+                // row included — `pos` carries the window the scheduler folds
+                // into the A-load's off-chip address) and the chain produces
+                // ktr8 (d_h, max_seq) for S's B re-pack.
                 let k8c =
                     Tensor::intern(tensors, &format!("k8c{gtag}"), max_seq, d_h, 8, Domain::C);
                 let ktr =
                     Tensor::intern(tensors, &format!("ktr{gtag}"), d_h, max_seq, 8, Domain::C);
                 let ktr8 =
                     Tensor::intern(tensors, &format!("ktr8{gtag}"), d_h, max_seq, 8, Domain::A8);
-                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                ops.push(PrimOp::Vec(VecOp {
                     kind: VecKind::Extend,
                     in1: kc,
+                    in2: NO_TENSOR,
                     out: k8c,
                     m: max_seq,
                     n: d_h,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
                     shift: 0,
                     in1_bits: 8,
+                    in2_bits: 0,
                     out_bits: 8,
-                })));
+                    pos: kv_h * max_seq,
+                    kv_mask: false,
+                }));
                 ops.push(PrimOp::Vec(vec_op(VecOpSpec {
                     kind: VecKind::Transpose,
                     in1: k8c,
@@ -1160,7 +1175,9 @@ fn lower_attention(
                 kv_mask: true,
             }));
             // O_h = P8_h·V_cache  (1, d_h, k=max_seq; B is the A->W re-pack of
-            // the group's V cache — the masked P8 tail contributes 0).
+            // the group's row window of the STACKED V cache — `b_off` carries
+            // the window the scheduler folds into the re-pack W-load's base
+            // address; the masked P8 tail contributes 0).
             ops.push(PrimOp::MatMul(MatMul {
                 a: p8,
                 b: vc,
@@ -1169,7 +1186,7 @@ fn lower_attention(
                 n: d_h,
                 k: max_seq,
                 a_off: 0,
-                b_off: 0,
+                b_off: kv_h * max_seq,
                 c_off: 0,
                 weight,
                 zero_acc: true,
@@ -1183,8 +1200,10 @@ fn lower_attention(
         // regardless of `heads`/`kv_heads` (the uop-ROM invariant), but it
         // needs the packed streams beat-aligned, the ktr8 group pitch
         // integral, and every body matmul single-tile:
-        // - `Single` cache mode only (the prefill path's CacheWrite body op
-        //   lands with Phase 6b; the unrolled fallback keeps it);
+        // - `Single` or `Prefill` cache mode (the prefill path's looped
+        //   CacheWrite body op, the aux-step store into the stacked cache;
+        //   decode stays unrolled until Phase 6c, and the unrolled fallback
+        //   keeps the cache writes);
         // - `d <= pe_cols` — Loop B's C width (Y, d wide) + the projections'
         //   n-tiles;
         // - `d_h % beat == 0` / `m % beat == 0` — the packed streams'
@@ -1202,7 +1221,7 @@ fn lower_attention(
         // pre-loop schedules.
         let beat = cfg.dma_bus_bits / 8;
         let r_gate = m.max(d);
-        let looped = matches!(cache_mode, CacheMode::Single)
+        let looped = matches!(cache_mode, CacheMode::Single | CacheMode::Prefill { .. })
             && d <= cfg.pe_cols
             && d_h % beat == 0
             && m % beat == 0
@@ -1224,7 +1243,7 @@ fn lower_attention(
             && rope_dim.is_none_or(|rd| rd <= d_h && d_h <= cfg.pe_rows);
         if looped {
             return lower_attention_head_loops(
-                tensors, ops, li, x, cur_k, weight, m, d, heads, kv_heads, rope_dim,
+                tensors, ops, li, x, cur_k, weight, m, d, heads, kv_heads, rope_dim, cache_mode,
             );
         }
         // Single-block fast path: the whole m×m attention in one pass per
@@ -1296,14 +1315,18 @@ fn lower_attention(
                 if let Some(rd) = rope_dim {
                     ops.push(PrimOp::Vec(rope_op(k8, m, d_h, rd, 0, 0)));
                 }
-                // Cached prefill: the rotated K lands in the persistent cache
-                // at row 0 (the prefill pass runs at pos_offset = 0).
+                // Cached prefill: the rotated K lands in the STACKED cache's
+                // group-t window at row 0 (the prefill pass runs at
+                // pos_offset = 0).
                 if let CacheMode::Prefill { max_seq } = cache_mode {
-                    let kc = intern_persistent(tensors, &format!("kc{li}_{kv_h}"), max_seq, d_h);
+                    let kc =
+                        intern_persistent(tensors, &format!("kc{li}"), kv_heads * max_seq, d_h);
                     ops.push(PrimOp::CacheWrite(CacheWrite {
                         src: k8,
                         dst: kc,
                         m,
+                        row_off: kv_h * max_seq,
+                        iter_step: 0,
                     }));
                 }
                 ops.push(PrimOp::Vec(vec_op(VecOpSpec {
@@ -1351,13 +1374,17 @@ fn lower_attention(
                     zero_acc: true,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)));
-                // Cached prefill: the V lands in the persistent cache at row 0.
+                // Cached prefill: the V lands in the STACKED cache's group-t
+                // window at row 0.
                 if let CacheMode::Prefill { max_seq } = cache_mode {
-                    let vc = intern_persistent(tensors, &format!("vc{li}_{kv_h}"), max_seq, d_h);
+                    let vc =
+                        intern_persistent(tensors, &format!("vc{li}"), kv_heads * max_seq, d_h);
                     ops.push(PrimOp::CacheWrite(CacheWrite {
                         src: v8,
                         dst: vc,
                         m,
+                        row_off: kv_h * max_seq,
+                        iter_step: 0,
                     }));
                 }
                 (ktr8, v8)
@@ -1729,7 +1756,7 @@ fn lower_attention(
 /// SS-placed resident A tenant — the pipe rotates it in place at its row
 /// offset). The pass-A A operand `x` rides the plain-read in-body A-load
 /// (re-loaded per iteration — the body clobbers its row-0 window).
-#[allow(clippy::too_many_arguments)] // tensors/ops/li/x/cur_k/weight + the layer dims
+#[allow(clippy::too_many_arguments)] // tensors/ops/li/x/cur_k/weight/cache_mode + the layer dims
 fn lower_attention_head_loops(
     tensors: &mut Vec<Tensor>,
     ops: &mut Vec<PrimOp>,
@@ -1742,6 +1769,7 @@ fn lower_attention_head_loops(
     heads: u32,
     kv_heads: u32,
     rope_dim: Option<u32>,
+    cache_mode: CacheMode,
 ) -> Result<(u32, Option<u32>)> {
     let x = ensure_a8(tensors, ops, x, cur_k, &format!("ax{li}"))?;
     let d_h = d / heads;
@@ -1877,6 +1905,21 @@ fn lower_attention_head_loops(
     if let Some(rd) = rope_dim {
         a1_body.push(PrimOp::Vec(rope_op(k8, m, d_h, rd, 0, 0)));
     }
+    // Cached prefill (Phase 6b): the group's rotated K lands in the STACKED
+    // cache (kc{li}, kv_heads*max_seq rows) at the loop iteration t's window
+    // - the aux-step CacheWrite (iter_step = max_seq rows = the group pitch).
+    // The store rides k8's full bank tenant (right after the RoPE, nothing
+    // in between evicts it).
+    if let CacheMode::Prefill { max_seq } = cache_mode {
+        let kc = intern_persistent(tensors, &format!("kc{li}"), kv_heads * max_seq, d_h);
+        a1_body.push(PrimOp::CacheWrite(CacheWrite {
+            src: k8,
+            dst: kc,
+            m,
+            row_off: 0,
+            iter_step: max_seq,
+        }));
+    }
     a1_body.extend_from_slice(&[
         // The K^T re-pack chain on the *quantized* K8 (the unrolled path's
         // chain verbatim): Extend (A->C), Transpose (C->C, the two C
@@ -1912,11 +1955,30 @@ fn lower_attention_head_loops(
             in1_bits: 8,
             out_bits: 8,
         })),
-        // V_{kv_h} = X·Wv[:,kv_h], then the v8 stream write-back at the
-        // A1 base (the group's V at rows [kv_h·g·R, ...)).
+        // V_{kv_h} = X·Wv[:,kv_h] (the cached V write + the v8 stream
+        // write-back follow the re-pack chain, below).
         proj(wv, v32),
-        PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)),
     ]);
+    if let CacheMode::Prefill { max_seq } = cache_mode {
+        // Cached V write: the one-shot quantize (v8o) feeds the aux-step
+        // store into the stacked cache's iteration-t window. The v8 stream
+        // write-back below re-quantizes v32 into v8 (the O matmul's B reads
+        // v8's region, and a stream write-back drops its bank tenant, so the
+        // cache store needs its own A8 source).
+        let v8o = Tensor::intern(tensors, &format!("v8o{li}"), m, d_h, 8, Domain::A8);
+        a1_body.push(PrimOp::Vec(scale_shift_op(v32, v8o, m, d_h, qkv_shift)));
+        let vc = intern_persistent(tensors, &format!("vc{li}"), kv_heads * max_seq, d_h);
+        a1_body.push(PrimOp::CacheWrite(CacheWrite {
+            src: v8o,
+            dst: vc,
+            m,
+            row_off: 0,
+            iter_step: max_seq,
+        }));
+    }
+    // The v8 stream write-back at the A1 base (the group's V at rows
+    // [kv_h*g*R, ...)).
+    a1_body.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)));
     a1_body.push(PrimOp::Loop {
         count: g,
         streams: vec![StreamSpec {

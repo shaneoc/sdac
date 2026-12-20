@@ -414,7 +414,9 @@ shares the `k_off` bit slot (`w1[16:32]`), which it is mutually exclusive
 with by op kind. `stride == 0` selects the natural contiguous layout
 (§4.2); a nonzero `stride` strides a wider region (a sub-tile
 load/store). `len = rows·cols` is bookkeeping only; the hardware derives
-everything else from the shape fields. A W-bank load's `flags[1:0]` carry
+everything else from the shape fields (one exception: a `FLAG_EXT_STEP_AUX`
+store's `len` is its per-iteration byte step, below). A W-bank load's
+`flags[1:0]` carry
 the source off-chip **packing mode** (`DMA_PACK_INT8/INT4/TERNARY` =
 0/1/2): `n_off` stays the *logical* element count, the packed row is
 `ceil(n_off / E)` bytes (`E` = 1/2/4 elements/byte), and `stride` is the
@@ -430,6 +432,19 @@ of the persistent KV cache instead of row 0. The bit is kind-distinct from the
 `DmaLoad` packing mode (a store never carries a load), and additive — every
 pre-existing store keeps `flags = 0` and encodes unchanged.
 
+A `DmaStore`'s `flags[1]` is **`FLAG_EXT_STEP_AUX`** (the looped
+`CacheWrite` lowering, doc §5.1): the store rides the innermost active
+hardware loop frame, but its per-iteration address step is the uop's own
+`len` — the stacked-cache group pitch, `iter_step * stride` bytes — not the
+frame's latched stream delta. The sequencer muxes `len` in for such stores
+(`step = aux ? len : delta_f`), so one loop body's cache write advances its
+cache-group window with the loop iteration counter while every other body
+DMA keeps stepping by the frame delta (the looped prefill's group loop).
+The bit is store-only (`Schedule::verify` rejects it elsewhere), composes
+with `FLAG_KV_POS` (both set: the runtime `pos_offset` shift plus the aux
+step), and the store records no frame ride — the frame's delta-uniformity
+check sees only the stream DMAs. Every pre-existing store keeps `flags[1] = 0`.
+
 A DMA uop's `flags[7:4]` carry the **per-frame stepping-exclude mask**
 (`DMA_FRAME_MASK_BITS`, `ir::microcode`): while hardware loop frames are
 active (§4.4), the uop's off-chip address advances by
@@ -438,8 +453,8 @@ from this uop's stepping. The exclude encoding is deliberate: mask `0` (every
 pre-existing DMA) keeps every active frame's contribution — bit-identical to
 the unconditional sum the frames first shipped with — while `0b1111`
 (`DMA_FRAME_STEP_NONE`) makes the uop iteration-invariant (its address rides
-neither frame; e.g. a `CacheWrite` store addressed by the runtime
-`pos_offset`). A body can therefore mix DMAs that ride different frame
+neither frame; e.g. a nested level's fixed-region one-shots). A body can
+therefore mix DMAs that ride different frame
 combinations (GQA: `ktr8` loads riding group × KV but not head × query,
 per-head weight blocks riding group × head but not query). The field is
 kind-aliased: `VecPost` keeps bits [5:4] for its mode flags + `FLAG_KV_MASK`
@@ -1277,11 +1292,17 @@ pub enum PrimOp {
     // doc §5.2). A level with no W-domain body matmul carries the knob
     // inertly (the golden's weight-offset threading only feeds W-domain
     // reads).
-    // A persistent KV-cache / state write (top-level only): store `m` rows
-    // of `src` into the persistent `dst` region at row base = the runtime
-    // pos_offset. The scheduler lowers it to a DmaStore with FLAG_KV_POS
-    // (doc §5.1).
-    CacheWrite { src, dst, m },
+    // A persistent KV-cache / state write: store `m` rows of `src` into the
+    // persistent `dst` region at row base = row_off + the runtime pos_offset.
+    // The cache is STACKED: one tensor per layer (kc{li}/vc{li},
+    // kv_heads*max_seq rows), KV group t owning rows t*max_seq..(t+1)*max_seq.
+    // `row_off` is the static group window (the unrolled decode / prefill
+    // writes); a looped CacheWrite inside the prefill group loop instead sets
+    // `iter_step` (the group pitch) and leaves row_off = 0 — the scheduler
+    // lowers that to a FLAG_EXT_STEP_AUX DmaStore carrying the byte step in
+    // the uop's len (doc §2.3), so the write window rides the group loop's
+    // iteration counter. Top-level writes carry iter_step = 0.
+    CacheWrite { src, dst, m, row_off, iter_step },
 }
 pub struct Subroutine { name: String, ops: Vec<PrimOp>, input: u32, output: u32 }
 pub struct Program { model: String, seed: u64, tensors: Vec<Tensor>,
@@ -1528,32 +1549,46 @@ Per Decision 9 there is **no per-layer cache opt-in**: when `max_seq_len` is
 set, every `FusedAttention` gets a KV cache and every `GatedDeltaNet` a
 persistent state.
 
-The persistent regions — per-KV-group caches `kc{li}_{kv_h}` / `vc{li}_{kv_h}`
-(`max_seq × d_h`) and per-head GDN states `s{li}_{h}` (`d_h × d_h`) — are
-interned by name (`intern_persistent`): the prefill pass creates them and the
-decode pass finds the same ids, so one region per layer is carried across runs
-in one `ext` image (placed in the plan's contiguous persistent front block,
-doc §5.2). The harness enters `prefill` once at `pos_offset = 0`, then `decode`
-once per step at the step's `pos_offset` (`prefill_len`, `prefill_len + 1`,
-...) — no reset between (doc §4.4/§4.7).
+The persistent regions — **stacked** KV caches `kc{li}` / `vc{li}`
+(`kv_heads · max_seq × d_h`; KV group `t` owns rows `t·max_seq..(t+1)·max_seq`)
+and per-head GDN states `s{li}_{h}` (`d_h × d_h`) — are interned by name
+(`intern_persistent`): the prefill pass creates them and the decode pass finds
+the same ids, so one region per layer is carried across runs in one `ext` image
+(placed in the plan's contiguous persistent front block, doc §5.2). Stacking
+the groups into one tensor per layer keeps the persistent footprint O(kv_heads)
+and lets the looped prefill's group loop advance the write window with the
+loop iteration (below). The harness enters `prefill` once at `pos_offset = 0`,
+then `decode` once per step at the step's `pos_offset` (`prefill_len`,
+`prefill_len + 1`, ...) — no reset between (doc §4.4/§4.7).
 
-- **FusedAttention prefill** (`m = prefill_len`, single-block fast path): the
-  single-pass expansion, except each group's rotated K / V are `CacheWrite`'d
-  into the persistent `kc` / `vc` caches at row base `pos_offset = 0`. The K
-  write must precede the V projection's row-0 A-load (which would evict the k8
-  bank tenant).
-- **FusedAttention decode** (`m = 1`): per-head
+- **FusedAttention prefill** (`m = prefill_len`): when the attention head-loop
+  fast path gates (doc §5.1's `lower_attention_head_loops`), the prefill rides
+  the O(1) head loops and each group's rotated K / V are **looped `CacheWrite`
+  body ops** into the stacked `kc` / `vc` caches: the store carries
+  `iter_step = max_seq` (the group pitch) and lowers to a `FLAG_EXT_STEP_AUX`
+  `DmaStore` (doc §2.3) whose per-iteration byte step is the uop's `len`, so
+  iteration `t` writes group `t`'s window `t·max_seq..` at row base
+  `pos_offset = 0`. The K write rides the k8 tenant right after RoPE (before
+  the K^T re-pack chain's row-0 A-load); the V write needs a one-shot
+  `v8o` quantize (the `v8` stream write-back re-quantizes `v32` for the O
+  matmul's B and drops its bank tenant). The unrolled fallback (gate miss)
+  keeps the single-pass expansion with top-level `CacheWrite`s carrying the
+  static `row_off = kv_h · max_seq` window — bit-identical schedules.
+- **FusedAttention decode** (`m = 1`, unrolled): per-head
   `Q8 = X·Wq[:,h] + ScaleShift + RoPE(pos = 0)` (the runtime `pos_offset` port
   supplies Q's position; the cached K rows carry their own baked-in
   positions); per-KV-group `K8` / `V8` projections + RoPE (pos = 0);
   `CacheWrite K8 -> kc` **before** the V projection (same eviction reason),
-  `V8 -> vc` after. The K^T re-pack chain reads the whole cache back —
-  `Extend(kc -> k8c, m = max_seq)` (the A-load covers the persistent region,
-  the new row included) -> `Transpose` -> `ScaleShift(0)` -> `ktr8`; then
-  `S = Q8·ktr8` (1 × max_seq), `Softmax` carrying **`FLAG_KV_MASK`**, and
-  `O = P8·vc` (the masked P8 tail contributes 0). The decode `o_shift` is
-  `shift_to_bits(max_seq, 8)` — a context-window-fixed shift shared by every
-  decode step.
+  `V8 -> vc` after — both with the static stacked window `row_off = kv_h ·
+  max_seq` folded into the store's address. The K^T re-pack chain reads the
+  group's cache window back — `Extend(kc -> k8c, m = max_seq, pos = kv_h ·
+  max_seq)` (the `pos` field is the in1 row window the scheduler folds into
+  the A-load's off-chip source address; the new row included) -> `Transpose`
+  -> `ScaleShift(0)` -> `ktr8`; then `S = Q8·ktr8` (1 × max_seq), `Softmax`
+  carrying **`FLAG_KV_MASK`**, and `O = P8·vc` with `b_off = kv_h · max_seq`
+  (the re-pack W-load's base reads the group's window; the masked P8 tail
+  contributes 0). The decode `o_shift` is `shift_to_bits(max_seq, 8)` — a
+  context-window-fixed shift shared by every decode step.
 - **Decode mask geometry.** The hardware `FLAG_KV_MASK` compares a uop-**local**
   column `j` against `pos_offset + v_m` (doc §4.3), which is exact only when
   the uop's column window starts at global column 0. The decode softmax is
@@ -2100,8 +2135,11 @@ at `pos_offset = 0`, then `decode` once per step at the step's `pos_offset` —
 against the **same** `ext` image, whose persistent KV/state regions carry the
 cache across steps. `pos_offset` feeds RoPE's angle base (`row + pos_offset`),
 the KV-mask bound (`col >= pos_offset + m`, `FLAG_KV_MASK`), and `CacheWrite`'s
-row base (the golden merges `src`'s rows into `dst`'s view at row `pos_offset`;
-`dst`'s view is the produced value, else a persistent ext read, else zeros). At
+row base (the golden merges `src`'s rows into `dst`'s view at row
+`row_off + pos_offset` — a loop-body CacheWrite at
+`row_off + iter · iter_step + pos_offset`, the group window the aux-step
+store writes; `dst`'s view is the produced value, else a persistent ext read,
+else zeros). At
 the end of every run the golden writes **every produced persistent tensor** back
 to its region (guarded to the plan's persistent front block, doc §5.2), so the
 cache carries across subroutine runs in one image. A decode step's persistent
