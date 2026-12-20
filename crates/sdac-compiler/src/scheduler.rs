@@ -6013,6 +6013,58 @@ mod tests {
         );
     }
 
+    /// The uop-ROM invariant (plan Decision 8): the looped GDN's uop count
+    /// is O(1) in `heads` — the repetition factor lives in the frame
+    /// `count`, never in the uop stream. Sweeping `heads` at a fixed `d`
+    /// (the real-world scaling axis — d_h = d/heads changes): the uop count
+    /// is IDENTICAL for heads = 2 and heads = 4 (the frame counts differ,
+    /// not the uops) and exactly the four head-frame uops (2 LOOP_BEGIN +
+    /// 2 LOOP_END) more than heads = 1 (count = 1 pushes no frame). The
+    /// 32x32/4 KiB geometry passes the gate at every d_h in the sweep
+    /// (d_h = 32/16/8, all beat-aligned; d = 32 <= pe_cols; m = 8 <= the
+    /// slice depths).
+    #[test]
+    fn gdn_head_loops_rom_o1_in_heads() {
+        let cfg = HwConfig {
+            pe_rows: 32,
+            pe_cols: 32,
+            weight_sram_kb: 4,
+            act_sram_kb: 4,
+            acc_sram_kb: 4,
+            vector_lanes: 32,
+            ..e2e_cfg()
+        };
+        let sched = |heads: u32| {
+            let p = lower(
+                &graph(vec![LayerSpec::GatedDeltaNet {
+                    m: 8,
+                    d: 32,
+                    heads,
+                    weight: Precision::Int8,
+                    act: Precision::Int8,
+                }]),
+                &cfg,
+            )
+            .expect("lowers");
+            let plan = build_plan(&p, &cfg).expect("plans");
+            schedule(&p, &plan, &cfg).expect("schedules")
+        };
+        let u1 = sched(1).uops.len();
+        let u2 = sched(2).uops.len();
+        let u4 = sched(4).uops.len();
+        assert_eq!(
+            u2, u4,
+            "heads = 2 and heads = 4 differ only in the frame counts, \
+             not the uop count ({u2} vs {u4})"
+        );
+        assert_eq!(
+            u2 - u1,
+            4,
+            "heads >= 2 pushes the two head frames (2 LOOP_BEGIN + 2 \
+             LOOP_END) over heads = 1, and nothing else ({u1} vs {u2})"
+        );
+    }
+
     /// [`classify_w_load`]: the frame-stepping classification of a
     /// W-domain body W-load — it rides the innermost `weight_off_step ≠ 0`
     /// level's frame at the region's block pitch and excludes every other

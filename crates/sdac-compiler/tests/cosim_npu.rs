@@ -216,6 +216,31 @@ fn cosim_cfg8(model: &str) -> HwConfig {
     }
 }
 
+/// The 16x16 config the GDN head-loop e2e runs (plan Phase 5d-4 — the
+/// geometry gate holds: d_h = 8 beat-aligned, d = 16 <= pe_cols): the RTL
+/// co-sim of the TWO-loop frame shape (the nested head + time frames, the
+/// stepping weight W-loads, the iteration-invariant mask-0xf A-loads, the
+/// resident pass-B accumulator) — none of which the 8x8/32x32 co-sims
+/// reach (their GDNs fall back to the unrolled per-head form).
+fn cosim_cfg16(model: &str) -> HwConfig {
+    HwConfig {
+        model: model.into(),
+        tech: "t".into(),
+        pe_rows: 16,
+        pe_cols: 16,
+        precision: Precision::Int8,
+        weight_sram_kb: 1,
+        act_sram_kb: 1,
+        acc_sram_kb: 1,
+        dma_bus_bits: 64,
+        vector_lanes: 16,
+        fifo_depth: 16,
+        spare_pe_cols: 1,
+        spare_sram_rows: 1,
+        dse: Default::default(),
+    }
+}
+
 /// The full pre-norm block the Rust e2e gate runs on 8x8 (residual save,
 /// GQA attention with partial RoPE, residual add, SwiGLU FFN + output
 /// projection, second residual add).
@@ -434,4 +459,32 @@ fn cosim_llama_block_bit_exact() {
 #[test]
 fn cosim_qwen38_hybrid_block_bit_exact() {
     cosim_model("model_qwen38_hybrid_block.toml", "hybrid", Precision::Int8);
+}
+
+/// The GDN head-loop lowering (plan Phase 5d-4) through the emitted RTL on
+/// the 16x16 geometry — the gate holds (d_h = 8 beat-aligned, d = 16 <=
+/// pe_cols), so the schedule is the TWO-loop form: the nested head + time
+/// frames (LOOP_DEPTH 2), the stepping weight W-loads riding the head frame,
+/// the iteration-invariant mask-0xf `x` / state zero A-loads, and the
+/// resident pass-B accumulator (the C-load zero-init + the SRAM RMW-add).
+/// None of these reach the 8x8/32x32 co-sims (their GDNs fall back to the
+/// unrolled per-head form), so this is the RTL validation of the new frame
+/// shapes — the same model+config the Rust e2e gate (`e2e_gdn_head_loops_
+/// bit_exact`) runs, now through the Verilator RTL.
+#[test]
+fn cosim_gdn_head_loops_16x16_bit_exact() {
+    use sdac_ir::model::LayerSpec;
+    let g = ModelGraph {
+        name: "gdn_loops".into(),
+        max_seq_len: None,
+        seed: 7,
+        layers: vec![LayerSpec::GatedDeltaNet {
+            m: 8,
+            d: 16,
+            heads: 2,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        }],
+    };
+    cosim_cfgd("gdn16", &g, &cosim_cfg16(&g.name));
 }
