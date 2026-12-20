@@ -684,50 +684,54 @@ fn classify_dma(frames: &[FrameCtx], t: u32, stride: u32) -> (u8, Vec<(u32, u32)
 /// active frame excluded (`DMA_FRAME_STEP_NONE`) when frames are active,
 /// the default `0` otherwise.
 fn classify_w_load(frames: &[FrameCtx], region: &Region) -> Result<(u8, Vec<(u32, u32)>)> {
-    // The innermost stepping level with a pushed frame.
-    let mut stepping: Option<(u32, u32)> = None; // (frame, weight_off_step)
+    // The stepping levels with a pushed frame (plan Phase 6a — the looped
+    // attention's Q projection sits two levels under the group frame): the
+    // W-load rides EVERY active `weight_off_step != 0` frame — each level's
+    // iterations advance the block index by `wos/off_step` blocks, and the
+    // frame's delta is that many block pitches per iteration. A `wos == 0`
+    // level's iterations do not advance the weight blocks — that frame is
+    // excluded.
+    let mut stepping: Vec<(u32, u32)> = Vec::new(); // (frame, weight_off_step)
     let mut n_active = 0u32;
     for f in frames {
         if let Some(fi) = f.frame {
             n_active = fi + 1;
             if f.weight_off_step != 0 {
-                stepping = Some((fi, f.weight_off_step));
+                stepping.push((fi, f.weight_off_step));
             }
         }
     }
-    let (fi, wos) = match stepping {
-        Some(s) => s,
-        None => {
-            if n_active > 0 {
-                return Ok((0xf, Vec::new()));
+    let mut mask = 0u8;
+    for f in frames {
+        if let Some(fj) = f.frame {
+            if !stepping.iter().any(|(fi, _)| *fi == fj) {
+                mask |= 1 << fj;
             }
-            return Ok((0, Vec::new()));
         }
-    };
+    }
+    if stepping.is_empty() {
+        if n_active > 0 {
+            return Ok((0xf, Vec::new()));
+        }
+        return Ok((0, Vec::new()));
+    }
     let RegionLayout::HeadSliced { off_step, .. } = region.layout else {
         // A dense region ignores b_off: the block is iteration-invariant
         // (the golden's dense read agrees). Unreachable for a stepping
         // consumer — the plan pitches its tensor's region.
         return Ok((0xf, Vec::new()));
     };
-    ensure!(
-        off_step > 0 && wos % off_step == 0,
-        "the body weight block step {wos} is not a multiple of the region's \
-         block offset step {off_step} — the W-load cannot step the blocks \
-         uniformly"
-    );
-    let step = (wos / off_step) * region.block_pitch();
-    // Exclude every other active frame (the W-load rides only the stepping
-    // one).
-    let mut mask = 0u8;
-    for f in frames {
-        if let Some(fj) = f.frame {
-            if fj != fi {
-                mask |= 1 << fj;
-            }
-        }
+    let mut rides = Vec::new();
+    for &(fi, wos) in &stepping {
+        ensure!(
+            off_step > 0 && wos % off_step == 0,
+            "the body weight block step {wos} is not a multiple of the region's \
+             block offset step {off_step} — the W-load cannot step the blocks \
+             uniformly"
+        );
+        rides.push((fi, (wos / off_step) * region.block_pitch()));
     }
-    Ok((mask, vec![(fi, step)]))
+    Ok((mask, rides))
 }
 
 /// The per-iteration byte delta of hardware frame `frame`: the common
@@ -2229,25 +2233,47 @@ impl<'a> Ctx<'a> {
                             mm.n
                         );
                     } else {
+                        // A stream of this level OR of an enclosing one
+                        // (plan Phase 6a — the looped attention's ktr8/v8
+                        // ride the group frame and are read back by the
+                        // head-in-group body: the B-load DMA rides every
+                        // frame whose level streams the tensor, the
+                        // enclosing levels' steps included — the emission's
+                        // `classify_dma` runs on the full frame stack).
+                        let b_of = |ss: &[StreamSpec]| ss.iter().any(|s| s.tensor == mm.b);
                         ensure!(
-                            is_stream(mm.b),
+                            b_of(streams) || frames.iter().any(|f| b_of(f.streams)),
                             "op {i}.{j}: a body matmul's B operand must be a stream or a \
                              weight (an A8 re-pack B would A-load inside the frame)"
                         );
+                        let b_specs: Vec<&StreamSpec> = streams
+                            .iter()
+                            .chain(frames.iter().flat_map(|f| f.streams.iter()))
+                            .filter(|s| s.tensor == mm.b)
+                            .collect();
                         ensure!(
-                            streams
-                                .iter()
-                                .all(|s| s.tensor != mm.b || s.col_advance == 0),
+                            b_specs.iter().all(|s| s.col_advance == 0),
                             "op {i}.{j}: a column-stream body matmul B is not supported yet \
                              (the k-tiled body matmul lands with Phase 3c)"
                         );
                         let rb = self.plan.region(mm.b).ok_or_else(|| {
                             anyhow!("op {i}.{j}: body stream B tensor {} has no region", mm.b)
                         })?;
+                        // Two stream-B views (plan Phase 6a — the looped
+                        // attention's ktr8/v8 read-backs): the single-region-
+                        // row reshape (k·n == cols — the GDN time loop's
+                        // k̂n row read) or whole region rows (n == cols, the
+                        // view is k rows — the ktr8 (d_h, m) / v8 (m, d_h)
+                        // blocks; the frame step row_advance·stride must
+                        // equal the golden's row base row_advance·cols, so
+                        // the region is beat-aligned: cols == stride).
+                        let single_row = mm.k * mm.n == rb.cols;
+                        let whole_rows = mm.n == rb.cols && mm.k <= rb.rows && rb.cols == rb.stride;
                         ensure!(
-                            mm.k * mm.n == rb.cols,
-                            "op {i}.{j}: body stream B tensor `{}` ({} cols) re-shaped to \
-                             ({}x{}): the region row must hold the op's k*n elements",
+                            single_row || whole_rows,
+                            "op {i}.{j}: body stream B tensor `{}` ({} cols) reads \
+                             ({}x{}): either the region row holds the op's k*n elements, \
+                             or the view is k whole beat-aligned region rows (n == cols)",
                             self.program.tensor(mm.b)?.name,
                             rb.cols,
                             mm.k,
@@ -2266,10 +2292,12 @@ impl<'a> Ctx<'a> {
                                 | VecKind::Scale
                                 | VecKind::RoPE
                                 | VecKind::L2Norm
+                                | VecKind::Softmax
+                                | VecKind::Transpose
                         ),
                         "op {i}.{j}: the v1 loop body supports ScaleShift/Add/Sub/\
-                         Extend/Scale/RoPE/L2Norm only (the strip-scheduled kinds are \
-                         unrollable only outside a frame)"
+                         Extend/Scale/RoPE/L2Norm/Softmax/Transpose only (the \
+                         strip-scheduled kinds are unrollable only outside a frame)"
                     );
                     vec_fit(v.kind, v.m, v.n, self.cfg)?;
                     // A stream operand: the op's (m, n) view is one region
@@ -2366,6 +2394,67 @@ impl<'a> Ctx<'a> {
                                 "op {i}.{j}: body ScaleShift out must be A8"
                             );
                         }
+                        VecKind::Softmax => {
+                            // The looped attention's per-head s -> p8 (plan
+                            // Phase 6a): the single-strip form of the
+                            // top-level C-read -> A-write quantization —
+                            // the pipe runs the row max/sum/exp internally,
+                            // one (m, n) pass (n <= pe_cols — the S region
+                            // is single-column-tile under the fast-path
+                            // gate). `kv_mask` stays false on the Single
+                            // path (the decode path's masked form lands
+                            // with Phase 6c).
+                            ensure!(
+                                self.program.tensor(v.in1)?.domain == Domain::C,
+                                "op {i}.{j}: body Softmax in1 must be C-domain (the bank-resident producer)"
+                            );
+                            ensure!(
+                                self.program.tensor(v.out)?.domain == Domain::A8,
+                                "op {i}.{j}: body Softmax out must be A8"
+                            );
+                            ensure!(
+                                v.n <= self.cfg.pe_cols,
+                                "op {i}.{j}: body Softmax width {} exceeds pe_cols={} — a wide \
+                                 row is strip-scheduled only outside a frame",
+                                v.n,
+                                self.cfg.pe_cols
+                            );
+                            ensure!(
+                                !v.kv_mask,
+                                "op {i}.{j}: a kv_masked body Softmax is not staged yet \
+                                 (the decode path lands with Phase 6c)"
+                            );
+                        }
+                        VecKind::Transpose => {
+                            // The looped attention's K^T re-pack (plan Phase
+                            // 6a): C -> C on the two disjoint C banks (the
+                            // uop validation requires src != dst), single
+                            // strip (n <= pe_cols; the transposed out's
+                            // max(m, n) rows must fit the C depth — the
+                            // lowering's geometry gate checks it).
+                            ensure!(
+                                self.program.tensor(v.in1)?.domain == Domain::C,
+                                "op {i}.{j}: body Transpose in1 must be C-domain"
+                            );
+                            ensure!(
+                                self.program.tensor(v.out)?.domain == Domain::C,
+                                "op {i}.{j}: body Transpose out must be C-domain"
+                            );
+                            ensure!(
+                                v.out != v.in1,
+                                "op {i}.{j}: body Transpose out must differ from in1 \
+                                 (the two disjoint C banks hold different tensors)"
+                            );
+                            ensure!(
+                                v.n <= self.cfg.pe_cols && v.m.max(v.n) <= self.cfg.c_slice_depth(),
+                                "op {i}.{j}: body Transpose ({}, {}) exceeds the \
+                                 geometry (pe_cols={}, C depth={})",
+                                v.m,
+                                v.n,
+                                self.cfg.pe_cols,
+                                self.cfg.c_slice_depth()
+                            );
+                        }
                         VecKind::Add | VecKind::Sub => {
                             ensure!(
                                 v.out == v.in2,
@@ -2429,11 +2518,6 @@ impl<'a> Ctx<'a> {
                                 "op {i}.{j}: body RoPE must be in place (in1 == in2 == out)"
                             );
                             ensure!(
-                                is_stream(v.in1),
-                                "op {i}.{j}: body RoPE in1 must be the loop's column \
-                                 stream (the head block the frame steps)"
-                            );
-                            ensure!(
                                 v.off1 == 0 && v.off_out == 0,
                                 "op {i}.{j}: body RoPE column offsets must be zero — \
                                  the column offset rides the frame stepping \
@@ -2443,19 +2527,51 @@ impl<'a> Ctx<'a> {
                                 self.program.tensor(v.in1)?.domain == Domain::A8,
                                 "op {i}.{j}: body RoPE operands must be A8"
                             );
-                            // The bank-juggling one-shots (tenant placement /
-                            // eviction / staging) emit directly into the uop
-                            // stream: outside every frame that is safe (they
-                            // run once, before the level's LOOP_BEGIN), but
-                            // inside an enclosing frame they would be captured
-                            // into the enclosing body and step with it. Nested
-                            // RoPE lands with the Phase 5/6 bank design.
-                            ensure!(
-                                frames.iter().all(|f| f.frame.is_none()),
-                                "op {i}.{j}: a nested body RoPE is not supported yet — \
-                                 the bank one-shots must run outside the enclosing \
-                                 frame (Phase 5/6)"
-                            );
+                            if is_stream(v.in1) {
+                                // The column-stream form (the standalone
+                                // RoPE head loop): in1 is the loop's column
+                                // stream — the per-head column block the
+                                // frame steps; the emission A-loads the
+                                // block, rotates it, and A-stores it back.
+                                // The bank-juggling one-shots (tenant
+                                // placement / eviction / staging) emit
+                                // directly into the uop stream: outside every
+                                // frame that is safe (they run once, before
+                                // the level's LOOP_BEGIN), but inside an
+                                // enclosing frame they would be captured into
+                                // the enclosing body and step with it.
+                                ensure!(
+                                    frames.iter().all(|f| f.frame.is_none()),
+                                    "op {i}.{j}: a nested column-stream body RoPE is not \
+                                     supported yet — the bank one-shots must run outside \
+                                     the enclosing frame"
+                                );
+                            } else {
+                                // The body-internal form (plan Phase 6a — the
+                                // looped attention's per-head q8 / per-group
+                                // k8): in1 is a resident A tenant the earlier
+                                // body op (the SS quantization) places during
+                                // EMISSION (the validation pre-scan runs
+                                // before any placement — the check here is
+                                // the static producer scan; the emission arm
+                                // bails if the tenant is somehow missing).
+                                // The pipe rotates it in place at its row
+                                // offset: NO DMA, no tenant placement, no
+                                // one-shots — safe at any nesting depth. The
+                                // region is never written (the body-internal
+                                // tensor is dead at the loop level; the bank
+                                // tenant is authoritative).
+                                let produced = body[..j]
+                                    .iter()
+                                    .any(|b| matches!(b, PrimOp::Vec(w) if w.out == v.in1));
+                                ensure!(
+                                    produced,
+                                    "op {i}.{j}: body RoPE in1 `{}` has no body \
+                                     producer — the body-internal form needs the \
+                                     SS quantization to write it first",
+                                    self.program.tensor(v.in1)?.name
+                                );
+                            }
                         }
                         _ => unreachable!("filtered above"),
                     }
@@ -3231,6 +3347,67 @@ impl<'a> Ctx<'a> {
                     self.ext_written[v.out as usize] = false;
                 }
             }
+            // The looped attention's per-head s -> p8 (plan Phase 6a):
+            // the same C-read -> A-write shape as ScaleShift (src C bank,
+            // dst A bank, the VEC_POST mode's Softmax branch — the pipe
+            // runs the row max/sum/exp internally, one (m, n) pass over a
+            // single-strip row). The out tenant placement and the stream
+            // write-back are identical: a body-internal out (the fast
+            // path's p8) is a full tenant with no DMA; a stream out is
+            // partial and A-stored per iteration.
+            VecKind::Softmax => {
+                let in1_name = self.program.tensor(v.in1)?.name.clone();
+                let src = self.bank_of_c(v.in1).ok_or_else(|| {
+                    anyhow!("op {i}.{j}: body Softmax in1 tensor `{in1_name}` is not in a C bank")
+                })?;
+                let region = self.plan.region(v.out).ok_or_else(|| {
+                    anyhow!(
+                        "op {i}.{j}: body Softmax out tensor {} has no region",
+                        v.out
+                    )
+                })?;
+                let stream = streams.iter().any(|s| s.tensor == v.out);
+                // A tenant of the same tensor already in a bank is
+                // overwritten in place — no new placement.
+                let (dst, off) = match self.bank_of_a(v.out) {
+                    Some((b, _, roff)) => {
+                        ensure!(
+                            roff + v.m <= self.cfg.a_slice_depth(),
+                            "op {i}.{j}: body Softmax out tenant rows [{roff}, {}) \
+                             exceed the A depth",
+                            roff + v.m
+                        );
+                        (b, roff)
+                    }
+                    _ => {
+                        let full = !stream && v.m == region.rows;
+                        self.place_a_tenant(v.out, i, full, v.m)?
+                    }
+                };
+                body.vec(
+                    MicroOp::vec_post(dst, src, v.kind, v.shift, v.m as u16, v.n as u16)
+                        .with_row_off_a(off as u16),
+                );
+                if stream {
+                    let (mask, rides) = classify_dma(frames, v.out, region.stride);
+                    body.dma(
+                        MicroOp::dma_store_shape(
+                            dst,
+                            region.ext_addr,
+                            v.m as u16,
+                            v.n as u16,
+                            v.n as u16,
+                        )
+                        .with_row_off_a(off as u16),
+                        mask,
+                        rides,
+                    );
+                    self.ext_written[v.out as usize] = true;
+                    self.drop_tenant(dst, v.out);
+                } else {
+                    self.ext_written[v.out as usize] = false;
+                }
+            }
             // Two-bank A read + A write on dst (out == in2, in place). in1
             // is either a stream — its row is A-loaded co-located above the
             // src bank's live tenants (no eviction — the live tenants are
@@ -3380,7 +3557,45 @@ impl<'a> Ctx<'a> {
             // the frame the region is canonical (every column block stored
             // once): drop the tenant so later readers see the region, not
             // the stale iteration-0 block.
+            VecKind::RoPE if !streams.iter().any(|s| s.tensor == v.in1) => {
+                // The body-internal form (plan Phase 6a — the looped
+                // attention's per-head q8 / per-group k8): the operand is a
+                // resident A tenant — the earlier body op (the SS
+                // quantization) placed it and the validation above checked
+                // it. Rotate in place at the tenant's row offset: ONE vec
+                // uop, NO DMAs (the tenant is already in the bank), no
+                // tenant placement, no one-shots — safe at any nesting
+                // depth. The region is never written (the body-internal
+                // tensor is dead at the loop level; the bank tenant is
+                // authoritative — the ext_written flag stays false like the
+                // non-stream SS out path).
+                let in1_name = self.program.tensor(v.in1)?.name.clone();
+                let (dst, _, off) = self.bank_of_a(v.in1).ok_or_else(|| {
+                    anyhow!("op {i}.{j}: body RoPE in1 tensor `{in1_name}` is not in an A bank")
+                })?;
+                ensure!(
+                    off + v.m <= self.cfg.a_slice_depth(),
+                    "op {i}.{j}: body RoPE tenant rows [{off}, {}) exceed the A depth",
+                    off + v.m
+                );
+                body.vec(
+                    rope_uop(dst, dst, v.m as u16, v.n as u16, v.n, v.off2, v.pos)
+                        .with_row_off_a(off as u16),
+                );
+            }
             VecKind::RoPE => {
+                // The column-stream form (the standalone RoPE head loop):
+                // the (m, n) head block rides the frame stepping — the body
+                // runs at the iteration-0 column 0, and the frame adds
+                // `iter · col_advance` to BOTH the A-load and the A-store
+                // addresses (the stream's one DMA step, delta = col_advance;
+                // both DMAs ride the frame, mask 0). Place a partial tenant
+                // for the block, A-load it, rotate in the pipe (dst = src —
+                // the pipe reads and writes the same bank at `row +
+                // row_off_a`), and A-store the rotated block back. After the
+                // frame the region is canonical (every column block stored
+                // once): drop the tenant so later readers see the region,
+                // not the stale iteration-0 block.
                 let region = self.plan.region(v.in1).ok_or_else(|| {
                     anyhow!(
                         "op {i}.{j}: body RoPE stream tensor {} has no region",
@@ -3436,6 +3651,32 @@ impl<'a> Ctx<'a> {
                 );
                 self.ext_written[v.out as usize] = true;
                 self.drop_tenant(dst, v.in1);
+            }
+            // The looped attention's K^T re-pack (plan Phase 6a): C -> C
+            // on the two disjoint C banks (the uop validation requires
+            // src != dst), writing v.n rows at row 0 of the opposite
+            // bank. The forced dst eviction is silent: every body C
+            // intermediate is dead at the loop level (last_use = 0 —
+            // no top-level reference), so the dst bank holds only dead
+            // tenants (evict_c bails on a live one).
+            VecKind::Transpose => {
+                let in1_name = self.program.tensor(v.in1)?.name.clone();
+                let src = self.bank_of_c(v.in1).ok_or_else(|| {
+                    anyhow!(
+                        "op {i}.{j}: body Transpose in1 C tensor `{in1_name}` is not in a C bank"
+                    )
+                })?;
+                let dst = if src == BANK_C0 { BANK_C1 } else { BANK_C0 };
+                self.evict_c(dst, i)?;
+                body.vec(MicroOp::vec_post(
+                    dst, src, v.kind, 0, v.m as u16, v.n as u16,
+                ));
+                // The transpose writes `v.n` rows to the dst C bank.
+                self.banks[dst as usize].push(Tenant::C {
+                    t: v.out,
+                    row_off: 0,
+                    rows: v.n,
+                });
             }
             _ => bail!(
                 "op {i}.{j}: body vec kind {:?} is not supported (v1)",
@@ -6065,6 +6306,119 @@ mod tests {
         );
     }
 
+    /// The looped attention fast path (plan Phase 6a) schedules: the true
+    /// nesting (heads=4, kv_heads=2, g=2 — every level pushes a frame) and
+    /// the O(1)-in-heads invariant. At the 32x32/4 KiB geometry (m=8,
+    /// d=32, R=32, d_h=8 — d_h beat-aligned, every body matmul
+    /// single-tile):
+    /// - **Frame census** (heads=4, kv=2): A1 (count=2, delta =
+    ///   K_rows·m = g·R·d_h = 512), A2 (count=2, delta = R·d_h = 256),
+    ///   pass-B (count=4, delta = R·d_h = 256) — every frame's riders (the
+    ///   ktr8/v8/o8 write-backs, the S/O mm B-loads, the stepped W-loads)
+    ///   share one pitch, so `frame_delta`'s uniformity holds;
+    /// - **Store census**: exactly the three stream write-backs (ktr8, v8,
+    ///   o8) + the output A-store — no eviction stores (the body-internal
+    ///   tensors are dead at the loop level);
+    /// - **O(1) in heads**: heads=2/kv=1 (g=2: the A2 frame) and
+    ///   heads=2/kv=2 (g=1: the A1 frame) push the SAME two frames and the
+    ///   same uop count — the repetition lives in the counts, never the
+    ///   uop stream.
+    #[test]
+    fn attention_head_loops_schedule() {
+        let cfg32 = HwConfig {
+            pe_rows: 32,
+            pe_cols: 32,
+            weight_sram_kb: 4,
+            act_sram_kb: 4,
+            acc_sram_kb: 4,
+            vector_lanes: 32,
+            ..e2e_cfg()
+        };
+        let attn = |heads: u32, kv: u32| LayerSpec::FusedAttention {
+            m: 8,
+            d: 32,
+            heads,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+            kv_heads: Some(kv),
+            rope_dim: Some(8),
+        };
+        let sched = |heads: u32, kv: u32| {
+            let p = lower(&graph(vec![attn(heads, kv)]), &cfg32).expect("lowers");
+            let plan = build_plan(&p, &cfg32).expect("plans");
+            schedule(&p, &plan, &cfg32).expect("schedules")
+        };
+        // The true nesting: every level pushes a frame.
+        let s = sched(4, 2);
+        let lbs: Vec<usize> = (0..s.uops.len())
+            .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
+            .collect();
+        assert_eq!(lbs.len(), 3, "A1 + A2 + pass-B frames");
+        let frames: Vec<(u32, u32)> = lbs
+            .iter()
+            .map(|&i| (s.uops[i].len, s.uops[i].ext_addr))
+            .collect();
+        // A1: count = kv_heads = 2, delta = K_rows·m = g·R·d_h = 512.
+        // A2: count = g = 2, delta = R·d_h = 256.
+        // B:  count = heads = 4, delta = R·d_h = 256.
+        assert_eq!(frames, vec![(2, 512), (2, 256), (4, 256)]);
+        assert_eq!(
+            count(&s.uops, |u| u.kind == UopKind::LoopEnd),
+            3,
+            "every frame closes"
+        );
+        // The iteration-invariant DMAs: the three body matmul A-loads of
+        // `x` (the K/V projections in A1, the Q projection in A2 — x is
+        // no level's stream, every frame excluded).
+        let invariant_loads: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::DmaLoad && u.frame_mask() == 0xf)
+            .collect();
+        assert_eq!(
+            invariant_loads.len(),
+            3,
+            "the x A-loads (K proj + V proj + Q proj) are iteration-invariant"
+        );
+        // Exactly the three stream write-backs + the output A-store: the
+        // body-internal tensors (k8 / q8 / p8 / ktr / ...) are dead at the
+        // loop level — dropped store-free, no eviction uops inside frames.
+        let stores: Vec<u32> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::DmaStore)
+            .map(|u| u.ext_addr)
+            .collect();
+        assert_eq!(
+            stores.len(),
+            4,
+            "3 stream write-backs + the output A-store, no eviction stores: {stores:?}"
+        );
+        // O(1) in heads: the two nestings push the same two frames over
+        // the same uop count — the repetition factor is the counts, not
+        // the uops.
+        let g2 = sched(2, 1); // g = 2: the A2 frame (A1 inlines at count = 1)
+        let g1 = sched(2, 2); // g = 1: the A1 frame (A2 inlines at count = 1)
+        assert_eq!(
+            g2.uops.len(),
+            g1.uops.len(),
+            "same uop count ({:?})",
+            g2.uops.len()
+        );
+        let lbs2: Vec<usize> = (0..g2.uops.len())
+            .filter(|&i| g2.uops[i].kind == UopKind::LoopBegin)
+            .collect();
+        assert_eq!(lbs2.len(), 2, "two frames in both nestings");
+        let frames2: Vec<(u32, u32)> = lbs2
+            .iter()
+            .map(|&i| (g2.uops[i].len, g2.uops[i].ext_addr))
+            .collect();
+        // g=2: A2 (count=2, delta = R·d_h = 512) + B (count=2, same);
+        // g=1: A1 (count=2, delta = K_rows·m = 512) + B (same) — the two
+        // nestings are frame-isomorphic.
+        assert_eq!(frames2, vec![(2, 512), (2, 512)]);
+    }
+
     /// [`classify_w_load`]: the frame-stepping classification of a
     /// W-domain body W-load — it rides the innermost `weight_off_step ≠ 0`
     /// level's frame at the region's block pitch and excludes every other
@@ -6829,7 +7183,11 @@ mod tests {
         let err = schedule(&p, &plan, &e2e_cfg())
             .expect_err("must bail")
             .to_string();
-        assert!(err.contains("nested body RoPE"), "{err}");
+        // The column-stream form's bank one-shots cannot run inside an
+        // enclosing frame (plan Phase 6a lifted the bail only for the
+        // DMA-free body-internal form — a resident A tenant, no
+        // placement/eviction).
+        assert!(err.contains("nested column-stream body RoPE"), "{err}");
     }
 
     /// A column stream's block width must equal `col_advance` (the

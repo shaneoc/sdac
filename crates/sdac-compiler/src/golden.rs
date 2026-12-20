@@ -944,6 +944,20 @@ fn body_view(
                 region.name,
                 region.rows
             );
+        } else if m * n != region.cols && n == region.cols {
+            // The matmul's stream B whole-region-rows form (plan Phase
+            // 6a — the looped attention's ktr8 (d_h, m) / v8 (m, d_h)
+            // read-backs): the view spans m whole region rows (the single
+            // region row cannot hold k·n elements). The flat slice is the
+            // same contiguous m·n read — the beat-aligned region (the
+            // scheduler's stream-B rule: cols == stride) keeps the golden's
+            // logical rows and the hardware's region rows in agreement.
+            ensure!(
+                m <= region.rows,
+                "loop {what} stream tensor `{}` ({m} rows) exceeds the region's {} rows",
+                region.name,
+                region.rows
+            );
         } else {
             ensure!(
                 m * n == region.cols,
@@ -1030,7 +1044,13 @@ fn run_loop(
         }
         // This level's stream addresses: the inherited base (zero for a
         // top level, or a tensor no enclosing loop streams) + t·row_advance
-        // rows / t·col_advance columns.
+        // rows / t·col_advance columns. An ENCLOSING level's stream this
+        // level does not re-stream keeps the enclosing level's current
+        // address (plan Phase 6a — the looped attention's ktr8/v8 ride the
+        // group frame and are read by the head-in-group body: the hardware's
+        // `classify_dma` rides only the frames whose level streams the
+        // tensor, so the golden's base must not step it here either — the
+        // GDN re-streams every tensor at every level and never needed this).
         let bases: Vec<StreamAddr> = streams
             .iter()
             .map(|s| {
@@ -1042,6 +1062,17 @@ fn run_loop(
                     col_stream: s.col_advance > 0,
                 }
             })
+            .chain(
+                inherited
+                    .iter()
+                    .filter(|a| !streams.iter().any(|s| s.tensor == a.tensor))
+                    .map(|a| StreamAddr {
+                        tensor: a.tensor,
+                        row: a.row,
+                        col: a.col,
+                        col_stream: a.col_stream,
+                    }),
+            )
             .collect();
         let boff = b_off_extra + t * weight_off_step;
         for (j, bop) in body.iter().enumerate() {
@@ -1364,12 +1395,6 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
         if b_t.domain != Domain::W {
             continue;
         }
-        ensure!(
-            c.stepping.len() <= 1,
-            "op {}: a matmul stepping weight_off_step at two nested levels \
-             is not staged yet",
-            c.op_index
-        );
         let region = plan.region(c.b).ok_or_else(|| {
             anyhow::anyhow!(
                 "op {}: no off-chip region for weight tensor {}",
@@ -1377,7 +1402,13 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
                 c.b
             )
         })?;
-        let count = c.stepping.first().map_or(1, |s| s.count);
+        // The consumer's whole block set (plan Phase 6a — a matmul may step
+        // the weight offset at TWO nested levels: the looped attention's Q
+        // projection crosses the group AND the head-in-group frames). The
+        // draw is ONE stream of `blocks().len()` (k x n) chunks — chunk t
+        // stages `c.blocks()[t]` (the visit order: the outermost level
+        // varies slowest, the golden's block walk).
+        let count = c.blocks().len() as u32;
         let chunks = weight_draw_blocks(program, c.op_index, c.k, c.n, count, c.weight);
         for (t, &b_off) in c.blocks().iter().enumerate() {
             if filled.contains(&(c.b, b_off)) {
@@ -2158,6 +2189,251 @@ mod tests {
         // heads = 1 (the degenerate no-frame case) keeps the same op count.
         let p1 = lower(&graph(vec![gdn(1)]), &cfg16).expect("lowers (heads = 1)");
         assert_eq!(p1.ops().len(), 3);
+    }
+
+    /// The looped attention fast path (plan Phase 6a): the looped
+    /// program's golden output matches a naive per-head reference
+    /// bit-for-bit — GQA (heads=2, kv_heads=1, g=2, the A1 level inlines
+    /// at count = 1) and MHA (g=1, the A2 level inlines), both with the
+    /// partial RoPE (rd = 8 <= d_h = 8). The reference recomputes from
+    /// the looped program's OWN weight regions (the looped/unrolled weight
+    /// draws differ by op index — the GDN precedent: chunk h of the loop
+    /// consumer's stream).
+    #[test]
+    fn attention_head_loops_match_naive() {
+        let (m, d, heads) = (8u32, 16u32, 2u32);
+        let cfg16 = cfg16();
+        let attn = |heads: u32, kv: Option<u32>, rope: Option<u32>| LayerSpec::FusedAttention {
+            m,
+            d,
+            heads,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+            kv_heads: kv,
+            rope_dim: rope,
+        };
+        // GQA: kv_heads = 1 (g = 2) — the group loop inlines (count = 1),
+        // the head-in-group loop (count = 2) is the only frame.
+        let p = lower(&graph(vec![attn(heads, Some(1), Some(8))]), &cfg16).expect("lowers");
+        let got = run_seeded(&p, &cfg16).expect("runs");
+        assert_eq!(
+            got,
+            attention_naive_expected(&p, m, d, heads, 1, Some(8)),
+            "GQA+RoPE mismatch"
+        );
+        // The O(1)-in-heads structure: A1 loop + Loop B + final SS.
+        assert_eq!(
+            p.ops().len(),
+            3,
+            "A1 loop + pass-B loop + output quantization, regardless of heads"
+        );
+        let r = m.max(d);
+        match &p.ops()[0] {
+            PrimOp::Loop {
+                count,
+                streams,
+                weight_off_step,
+                body,
+            } => {
+                assert_eq!(*count, 1, "kv_heads = 1: the group loop inlines");
+                assert_eq!(*weight_off_step, 2 * (d / heads));
+                // o8 (ra = g·R), v8 (ra = g·R), ktr8 (ra = K_rows).
+                assert_eq!(streams.len(), 3);
+                assert_eq!(streams[0].row_advance, 2 * r);
+                assert_eq!(streams[1].row_advance, 2 * r);
+                assert_eq!(streams[2].row_advance, (2 * r * (d / heads)) / m);
+                // K mm, SS, RoPE, Extend, Transpose, SS ktr8, V mm, SS v8,
+                // the nested A2 loop.
+                assert_eq!(body.len(), 9);
+                match &body[8] {
+                    PrimOp::Loop {
+                        count: c2,
+                        streams: s2,
+                        weight_off_step: wos2,
+                        body: b2,
+                    } => {
+                        assert_eq!(*c2, heads, "the head-in-group loop");
+                        assert_eq!(*wos2, d / heads);
+                        assert_eq!(s2.len(), 1);
+                        assert_eq!(s2[0].row_advance, r);
+                        // Q mm, SS, RoPE, S mm, Softmax, O mm, SS o8.
+                        assert_eq!(b2.len(), 7);
+                    }
+                    _ => panic!("op 0.8: expected the nested A2 loop"),
+                }
+            }
+            _ => panic!("op 0: expected the A1 loop"),
+        }
+        match &p.ops()[1] {
+            PrimOp::Loop {
+                count,
+                streams,
+                weight_off_step,
+                body,
+            } => {
+                assert_eq!(*count, heads);
+                assert_eq!(*weight_off_step, d / heads);
+                assert_eq!(streams.len(), 1);
+                assert_eq!(streams[0].row_advance, r);
+                // Pass B: the single resident-accumulator matmul.
+                assert_eq!(body.len(), 1);
+                match &body[0] {
+                    PrimOp::MatMul(mm) => {
+                        assert!(!mm.zero_acc, "Y accumulates across head iterations");
+                        assert_eq!((mm.m, mm.n, mm.k), (m, d, d / heads));
+                    }
+                    _ => panic!("op 1.0: expected the pass-B matmul"),
+                }
+            }
+            _ => panic!("op 1: expected the pass-B loop"),
+        }
+        // MHA: kv_heads = heads (g = 1) — the A2 level inlines (count = 1),
+        // the group loop IS the head loop. Same op count.
+        let p_mha = lower(&graph(vec![attn(heads, None, Some(8))]), &cfg16).expect("lowers");
+        let got_mha = run_seeded(&p_mha, &cfg16).expect("runs");
+        assert_eq!(
+            got_mha,
+            attention_naive_expected(&p_mha, m, d, heads, heads, Some(8)),
+            "MHA+RoPE mismatch"
+        );
+        assert_eq!(p_mha.ops().len(), 3);
+        match &p_mha.ops()[0] {
+            PrimOp::Loop { count, body, .. } => {
+                assert_eq!(*count, heads, "the group loop is the head loop (MHA)");
+                // The A2 `PrimOp::Loop` node stays in the program at
+                // count = 1 (the scheduler inlines it — the node's
+                // row_advance contributes nothing since only t = 0
+                // runs); the body is the 8-op K/V chain + the A2 Loop
+                // node.
+                assert_eq!(body.len(), 8 + 1);
+                match &body[8] {
+                    PrimOp::Loop { count: c2, .. } => {
+                        assert_eq!(*c2, 1, "the head-in-group level inlines at MHA");
+                    }
+                    _ => panic!("op 0.8: expected the inlined A2 loop"),
+                }
+            }
+            _ => panic!("op 0: expected the A1 loop"),
+        }
+    }
+
+    /// The naive per-head attention reference for the looped program
+    /// (plan Phase 6a): the unrolled fast path's math, head by head —
+    /// the per-group K/V projections (shared by the group's query heads),
+    /// the per-head Q/S/Softmax/O chains with the RoPE on the quantized
+    /// values (position = the row index, the fast path's pos = 0), and
+    /// the accumulating pass B. The weight blocks come from the looped
+    /// program's own draws (chunk h of each loop consumer's stream —
+    /// [`weight_draw_blocks`]).
+    fn attention_naive_expected(
+        p: &Program,
+        m: u32,
+        d: u32,
+        heads: u32,
+        kv_heads: u32,
+        rope_dim: Option<u32>,
+    ) -> Vec<i32> {
+        let d_h = d / heads;
+        let g = heads / kv_heads;
+        let x = input_draws(p, m, d);
+        let qkv_shift = fp::shift_to_bits(d, 8);
+        let smx_shift = fp::shift_to_bits(d_h, 8);
+        let o_shift = fp::shift_to_bits(m, 8);
+        let flat = flatten_ops(p.ops());
+        // The looped program's one consumer per weight tensor (b_off = 0 —
+        // the frames carry the block).
+        let first_idx = |bname: &str| -> usize {
+            flat.iter()
+                .enumerate()
+                .find_map(|(i, op)| match op {
+                    PrimOp::MatMul(mm)
+                        if p.tensor(mm.b).expect("tensor").name.as_str() == bname
+                            && mm.b_off == 0 =>
+                    {
+                        Some(i)
+                    }
+                    _ => None,
+                })
+                .expect("weight block consumer")
+        };
+        let wblocks = |bname: &str, k: u32, n: u32, count: u32| -> Vec<Vec<i32>> {
+            weight_draw_blocks(p, first_idx(bname), k, n, count, Precision::Int8)
+        };
+        let wq = wblocks("wq0", d, d_h, heads);
+        let wk = wblocks("wk0", d, d_h, kv_heads);
+        let wv = wblocks("wv0", d, d_h, kv_heads);
+        let wo = wblocks("wo0", d_h, d, heads);
+        let ss = |vals: Vec<i32>, shift: u32| -> Vec<i32> {
+            vals.iter()
+                .map(|v| fp::scale_shift(*v, shift, 0, 8))
+                .collect()
+        };
+        // The RoPE on the quantized values: row r at position r (the
+        // fast path's pos = 0, the runtime pos_offset = 0).
+        let rope = |vals: &[i32], rd: u32| -> Vec<i32> {
+            (0..m)
+                .flat_map(|r| {
+                    fp::rope_row(
+                        &vals[r as usize * d_h as usize..(r + 1) as usize * d_h as usize],
+                        r,
+                        d_h,
+                        rd,
+                    )
+                })
+                .collect()
+        };
+        // The per-group K/V (the group's first head projects them; the
+        // group's g query heads share them).
+        let mut kv: Vec<(Vec<i32>, Vec<i32>)> = Vec::new();
+        for kv_h in 0..kv_heads {
+            let mut k8 = ss(naive_mm(&x, d, &wk[kv_h as usize], m, d_h, d), qkv_shift);
+            if let Some(rd) = rope_dim {
+                k8 = rope(&k8, rd);
+            }
+            let v8 = ss(naive_mm(&x, d, &wv[kv_h as usize], m, d_h, d), qkv_shift);
+            kv.push((k8, v8));
+        }
+        let mut y32 = vec![0i32; (m * d) as usize];
+        for h in 0..heads {
+            let kv_h = h / g;
+            let mut q8 = ss(naive_mm(&x, d, &wq[h as usize], m, d_h, d), qkv_shift);
+            if let Some(rd) = rope_dim {
+                q8 = rope(&q8, rd);
+            }
+            let (k8, v8) = &kv[kv_h as usize];
+            // The K^T re-pack: ktr8 (d_h, m) = k8 transposed (the Int8
+            // values — the unrolled chain's Extend/Transpose/SS(0)).
+            let mut ktr8 = vec![0i32; (d_h * m) as usize];
+            for r in 0..m {
+                for c in 0..d_h {
+                    ktr8[c as usize * m as usize + r as usize] =
+                        k8[r as usize * d_h as usize + c as usize];
+                }
+            }
+            // S = q8·ktr8 (m, m, k = d_h); the row softmax; O = p8·v8.
+            let s = naive_mm(&q8, d_h, &ktr8, m, m, d_h);
+            let mut p8 = vec![0i32; (m * m) as usize];
+            for r in 0..m {
+                let row = &s[r as usize * m as usize..(r + 1) as usize * m as usize];
+                let y = fp::softmax_row(row, smx_shift);
+                p8[r as usize * m as usize..(r + 1) as usize * m as usize].copy_from_slice(&y);
+            }
+            let o32 = naive_mm(&p8, m, v8, m, d_h, m);
+            let o8 = ss(o32, o_shift);
+            // Y += o8·Wo[:,h] (the i32 wrap — the accumulator's carry).
+            for r in 0..m {
+                for c in 0..d {
+                    let mut acc: i64 = 0;
+                    for i in 0..d_h {
+                        acc += i64::from(o8[r as usize * d_h as usize + i as usize])
+                            * i64::from(wo[h as usize][i as usize * d as usize + c as usize]);
+                    }
+                    y32[r as usize * d as usize + c as usize] =
+                        (i64::from(y32[r as usize * d as usize + c as usize]) + acc) as i32;
+                }
+            }
+        }
+        ss(y32, qkv_shift)
     }
 
     /// Nested loops (plan Phase 2): an outer head-level loop

@@ -433,9 +433,11 @@ pub struct WeightConsumer {
     /// The weight precision the matmul reads at.
     pub weight: Precision,
     /// The stepping levels enclosing the matmul, outermost first. More
-    /// than one (weight stepping at two nested levels) is not staged yet
-    /// — the W-load's delta composition across two frames is open (GDN's
-    /// pass A/B sit one level under the head frame).
+    /// than one is supported (plan Phase 6a — the looped attention's Q
+    /// projection steps the head blocks across the group frame AND the
+    /// head-in-group frame): the W-load rides every `wos != 0` frame and
+    /// the plan's per-level delta composition check verifies the frames'
+    /// stream steps compose with the block pitch.
     pub stepping: Vec<WeightStep>,
 }
 
@@ -537,18 +539,17 @@ fn weight_layout(
     let all = weight_consumers(program);
     let consumers: Vec<&WeightConsumer> = all.iter().filter(|c| c.b == id).collect();
     // The distinct off-chip blocks + the block shape (one per tensor:
-    // every consumer reads the same (k, n) block) + the stepping frame's
-    // common per-iteration byte step (when any consumer steps).
+    // every consumer reads the same (k, n) block) + every stepping
+    // consumer's per-level stream steps (the frame deltas).
     let mut blocks: Vec<u32> = Vec::new();
     let mut shape: Option<(u32, u32)> = None;
-    let mut frame_step: Option<u32> = None;
+    // Per stepping consumer: the stream step of each enclosing stepping
+    // level (outermost first) and the levels' `weight_off_step`s — the
+    // multi-level delta composition (plan Phase 6a — the looped
+    // attention's Q projection steps the head blocks across the group
+    // frame AND the head-in-group frame).
+    let mut stepping_consumers: Vec<(Vec<Option<u32>>, Vec<u32>)> = Vec::new();
     for c in &consumers {
-        ensure!(
-            c.stepping.len() <= 1,
-            "weight tensor {id}: a matmul stepping weight_off_step at two \
-             nested levels is not staged yet — the W-load's delta \
-             composition across two frames is open"
-        );
         match shape {
             None => shape = Some((c.k, c.n)),
             Some((k, n)) => ensure!(
@@ -564,35 +565,36 @@ fn weight_layout(
                 blocks.push(b);
             }
         }
-        if let Some(s) = c.stepping.first() {
-            // The frame's common per-iteration byte step: every stream of
-            // the stepping level steps `row_advance·stride + col_advance`
-            // (the region stride is the beat-padded row pitch); mixed
-            // steps would leave the frame without one delta.
-            let mut step: Option<u32> = None;
-            for sp in &s.streams {
-                let st = program.tensor(sp.tensor)?;
-                let v = sp.row_advance * beat_pad(cfg, st.cols) + sp.col_advance;
-                if let Some(p) = step {
-                    ensure!(
-                        p == v,
-                        "weight tensor {id}: mixed stream steps under the \
-                         stepping frame ({p} vs {v}) — the frame cannot \
-                         carry one delta"
-                    );
+        if !c.stepping.is_empty() {
+            // One entry per stepping level (aligned with `woss`): the
+            // level's frame delta from its streams, `None` for a
+            // stream-less level (its frame delta comes from the W-load's
+            // own ride — the composition check below skips it).
+            let mut steps: Vec<Option<u32>> = Vec::new();
+            for s in &c.stepping {
+                // The frame's common per-iteration byte step: every stream
+                // of the stepping level steps `row_advance·stride +
+                // col_advance` (the region stride is the beat-padded row
+                // pitch); mixed steps would leave the frame without one
+                // delta.
+                let mut step: Option<u32> = None;
+                for sp in &s.streams {
+                    let st = program.tensor(sp.tensor)?;
+                    let v = sp.row_advance * beat_pad(cfg, st.cols) + sp.col_advance;
+                    if let Some(p) = step {
+                        ensure!(
+                            p == v,
+                            "weight tensor {id}: mixed stream steps under the \
+                             stepping frame ({p} vs {v}) — the frame cannot \
+                             carry one delta"
+                        );
+                    }
+                    step = Some(v);
                 }
-                step = Some(v);
+                steps.push(step);
             }
-            if let Some(p) = step {
-                if let Some(q) = frame_step {
-                    ensure!(
-                        p == q,
-                        "weight tensor {id}: two stepping frames disagree on \
-                         the block pitch ({q} vs {p})"
-                    );
-                }
-                frame_step = Some(p);
-            }
+            let woss: Vec<u32> = c.stepping.iter().map(|s| s.weight_off_step).collect();
+            stepping_consumers.push((steps, woss));
         }
     }
     blocks.sort_unstable();
@@ -605,21 +607,58 @@ fn weight_layout(
     // The block-index step: the gcd of the gaps between consecutive
     // distinct blocks (an arithmetic progression {b0 + t·wos} gives wos;
     // the FusedAttention per-head projections give d_h — bit-identical to
-    // the old "min positive b_off" for every regular set).
+    // the old "min positive b_off" for every regular set). The GQA group
+    // frame's consumers (K/V at `G·g·d_h`) give `g·d_h`; the head-level
+    // consumer (Q at `head_id·d_h`) gives `d_h`.
     let off_step = blocks.windows(2).map(|w| w[1] - w[0]).fold(0u32, gcd_u32);
     ensure!(
         off_step > 0,
         "weight tensor {id}: degenerate block set {blocks:?}"
     );
     let heads = (blocks[blocks.len() - 1] / off_step) + 1;
-    // The frame pitch: 0 (the natural packed block size) for a plain
-    // HeadSliced region — every pre-existing region keeps its addresses —
-    // else the frame's byte delta, beat-rounded and at least the natural
-    // block size (the blocks must not overlap). The lowering packs the
-    // stepping loop's streams at this pitch (`B % B_inner == 0`, M3); a
-    // stream step below the natural size leaves the frame's DMAs mixed,
-    // which the scheduler's `frame_delta` rejects at schedule time.
-    let pitch = match frame_step {
+    // The block pitch: the innermost stepping level's stream step — the
+    // byte delta the W-load takes per innermost (head) iteration — beat-
+    // rounded up to at least the natural packed block size (the blocks
+    // must not overlap). The multi-level delta composition must agree:
+    // every enclosing level's frame delta (its stream step) advances the
+    // block index by `wos/off_step` blocks per iteration, so
+    // `stream_step_f · off_step == wos_f · pitch_raw` for every level
+    // (the W-load rides every `wos != 0` frame — the scheduler's
+    // `classify_w_load`); a disagreement means the lowering's stream
+    // packing and the weight's block set do not compose.
+    let mut pitch_raw: Option<u32> = None;
+    for (steps, woss) in &stepping_consumers {
+        let inner = steps
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .copied()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "weight tensor {id}: a stepping consumer whose levels carry no \
+                 stream steps — the block pitch cannot be derived"
+                )
+            })?;
+        if let Some(p) = pitch_raw {
+            ensure!(
+                p == inner,
+                "weight tensor {id}: two stepping frames disagree on \
+                 the block pitch ({p} vs {inner})"
+            );
+        }
+        pitch_raw = Some(inner);
+        for (f, (step, &wos)) in steps.iter().zip(woss.iter()).enumerate() {
+            let Some(step) = step else { continue };
+            ensure!(
+                *step as u64 * u64::from(off_step) == u64::from(wos) * u64::from(inner),
+                "weight tensor {id}: the level-{f} frame delta {step} and the block \
+                 step {wos} do not compose with the head-level pitch {inner} \
+                 (off_step {off_step}) — the W-load would land on the wrong block"
+            );
+        }
+    }
+    let pitch = match pitch_raw {
         None => 0,
         Some(fs) => {
             let natural = k * packed_row_bytes(n, precision);
@@ -922,7 +961,7 @@ mod tests {
     fn two_level_weight_stepping_bails() {
         let c = cfg();
         let mut p = wstep_program();
-        // Wrap the head loop in an outer stepping loop.
+        // Wrap the head loop in an outer stepping loop (wos 4, no streams).
         let inner = p.ops_mut().remove(0);
         p.ops_mut().insert(
             0,
@@ -933,8 +972,59 @@ mod tests {
                 body: vec![inner],
             },
         );
+        // The outer level refines the block set {0, 8} to {0, 4, 8, 12}
+        // (off_step 4), so the inner level's wos 8 advances TWO blocks per
+        // iteration while its frame delta (32) steps only one block pitch —
+        // the golden's block walk and the W-load's frame stepping disagree
+        // (plan Phase 6a's delta-composition check).
         let err = build_plan(&p, &c).expect_err("must bail").to_string();
-        assert!(err.contains("two"), "{err}");
+        assert!(err.contains("do not compose"), "{err}");
+    }
+
+    /// Two-level weight stepping COMPOSES when the levels' frame deltas and
+    /// block steps agree (plan Phase 6a — the looped attention's Q
+    /// projection steps the head blocks across the group frame AND the
+    /// head-in-group frame): the outer level (wos 16, frame step 64 =
+    /// 2·pitch) refines the block set {0, 8, 16, 24} to off_step 8; the
+    /// inner level's step (32) IS the head-level pitch. The plan derives
+    /// pitch 32 (beat_pad(max(32, the natural 16))).
+    #[test]
+    fn two_level_weight_stepping_composes() {
+        let c = cfg();
+        let mut p = wstep_program();
+        // The outer stepping loop: streams an 8-wide tensor at row_advance
+        // 8 (frame step 8·8 = 64 = 2·the inner pitch) and steps the weight
+        // offset by 16 (2 blocks of the 8-step inner progression).
+        p.tensors.push(Tensor::new(3, "y", 16, 8, 8, Domain::A8));
+        let inner = p.ops_mut().remove(0);
+        p.ops_mut().insert(
+            0,
+            PrimOp::Loop {
+                count: 2,
+                streams: vec![StreamSpec {
+                    tensor: 3,
+                    row_advance: 8,
+                    col_advance: 0,
+                }],
+                weight_off_step: 16,
+                body: vec![inner],
+            },
+        );
+        let plan = build_plan(&p, &c).expect("plans");
+        match &plan.regions[1].layout {
+            RegionLayout::HeadSliced {
+                heads,
+                block_rows,
+                block_cols,
+                off_step,
+                pitch,
+            } => {
+                assert_eq!((*heads, *block_rows, *block_cols), (4, 8, 2));
+                assert_eq!(*off_step, 8);
+                assert_eq!(*pitch, 32);
+            }
+            other => panic!("expected a pitched HeadSliced layout, got {other:?}"),
+        }
     }
 
     /// The head-loop weight-stepping program the pitch tests share: a head

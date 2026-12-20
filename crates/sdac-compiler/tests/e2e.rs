@@ -325,6 +325,54 @@ fn e2e_gdn_head_loops_bit_exact() -> Result<()> {
     check_output(&h, &p, &cfg16(), &golden)
 }
 
+/// The looped attention fast path on 16x16 (plan Phase 6a — the geometry
+/// gate holds: d_h = 8 beat-aligned, d = 16 <= pe_cols): GQA (heads=2,
+/// kv_heads=1, g=2) with the partial RoPE — the group loop inlines at
+/// count = 1, the head-in-group frame (count = 2, delta = R·d_h) and the
+/// pass-B frame (resident accumulator) run bit-exact on the harness vs
+/// the golden: the packed o8/v8/ktr8 streams, the two-level weight
+/// stepping, the body Softmax/RoPE/Transpose arms, and the O(1)-in-heads
+/// schedule all agree with the value model.
+///
+/// The TRUE nesting (kv_heads >= 2 — every level pushes a frame) needs
+/// d_h >= 8 at >= 4 heads, i.e. d >= 32 > pe_cols = 16: a 32x32 geometry.
+/// The 32x32/1024-PE array is the size the Rust CycleSim covers only
+/// impractically (doc §9 — the cosim suite's home), so the nested
+/// geometry's hardware validation lands in the 6d co-sim (the emitted
+/// RTL through Verilator); the scheduler test
+/// (`attention_head_loops_schedule`) covers the 3-frame census and the
+/// golden test (`attention_head_loops_match_naive`) the nesting
+/// semantics.
+#[test]
+fn e2e_attention_head_loops_bit_exact() -> Result<()> {
+    let (h, p, s) = run_model_with(
+        vec![LayerSpec::FusedAttention {
+            m: 8,
+            d: 16,
+            heads: 2,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+            kv_heads: Some(1),
+            rope_dim: Some(8),
+        }],
+        cfg16(),
+    )?;
+    // Two frames in emission order: the head-in-group loop (count = g = 2,
+    // delta = R·d_h = 128) + pass B (count = heads = 2, delta = 128). The
+    // group loop inlines (kv_heads = 1 — no frame).
+    let lbs: Vec<usize> = (0..s.uops.len())
+        .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
+        .collect();
+    assert_eq!(lbs.len(), 2, "A2 + pass-B frames (A1 inlines)");
+    let frames: Vec<(u32, u32)> = lbs
+        .iter()
+        .map(|&i| (s.uops[i].len, s.uops[i].ext_addr))
+        .collect();
+    assert_eq!(frames, vec![(2, 128), (2, 128)]);
+    let golden = golden_run_seeded(&p, &cfg16())?;
+    check_output(&h, &p, &cfg16(), &golden)
+}
+
 /// Wide attention on 8x8 (doc §5.1 pass B): d=16 > pe_cols=8, so the Y
 /// output (8x16) stages its two (m,n) strips in a CSlot region. Each head
 /// runs its own (8, 16, k=4) Y matmul: head 0 computes the strips and

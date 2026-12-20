@@ -1374,6 +1374,45 @@ evictions). In-place ops use `out == in1`. Lowerings:
   per-tile vs one-shot). The flash path requires a **wide** Y
   (`d > pe_cols`): a narrow Y is bank-only and its m-tiles cannot be
   staged — narrow Y rides the fast path.
+  The single-block fast-path expansion above is the **unrolled fallback**:
+  its op (and uop ROM) count grows with `heads` + `kv_heads`. When the
+  geometry allows (plan Phase 6a), `lower_attention` instead emits the
+  **head-loop** form — O(1) ops per layer regardless of `heads`/`kv_heads`
+  (the uop-ROM invariant; §5.2's loop op) — mirroring the GDN two-loop
+  structure: **Loop A1** (count = `kv_heads`, the GROUP loop; streams =
+  the packed `o8`/`v8` at `row_advance = g·R` and `ktr8` at `row_advance =
+  K_rows`, `weight_off_step = g·d_h`) carries the per-group K/V chain
+  (K mm, SS, RoPE, the K^T re-pack Extend/Transpose/SS -> `ktr8`, V mm ->
+  `v8`) + the nested **Loop A2** (count = `g = heads/kv_heads`, the
+  head-in-group loop; stream `o8` at `row_advance = R`, `weight_off_step
+  = d_h`) carrying the per-head chain (Q mm, SS, RoPE, S mm, Softmax, O
+  mm, SS -> `o8` write-back). `g = 1` (MHA) collapses: count = 1 pushes no
+  frame, the group level IS the head level. **Loop B** (count = heads;
+  pass B ALONE — the GDN loop-2 pattern) carries the single
+  resident-accumulator matmul `Y += o8_h·Wo[:, h]` (`zero_acc = false`,
+  the pre-frame zero C-load; a nested resident accumulator is unsupported
+  — the zero C-load cannot run once per program at a nested level, so
+  pass B is its own top-level loop); the final `y8` SS stays top-level
+  after it. The packed streams use the GDN common pitch (`R = max(m, d)`,
+  head `h` owning rows `[h·R, h·R+m)`): `o8`/`v8` `(heads·R, d_h)` (A1
+  steps both by `g·R`; `v8` is A1-only — the group's `g` heads share its
+  V, read back through the inherited base), `ktr8` `(kv_heads·K_rows, m)`
+  with `K_rows = g·R·d_h/m` (the A1 frame's ONE delta is the streams'
+  common step `g·R·d_h`; the gate requires `m | g·R·d_h`). The per-head/
+  per-group intermediates (q32/q8/s/p8/o32/k32/k8/k8c/ktr/v32) are
+  **shared single tensors** (dead at the loop level — the 5d-4
+  dead-tenant discipline, store-free eviction); the body RoPE ops are the
+  DMA-free body-internal form (the SS-placed resident A tenant, rotated
+  in place at its row offset); the S/O mm B-loads read `ktr8`/`v8` as
+  whole region rows and ride A1 only (A2 is not their stream's level —
+  `classify_dma` excludes it). The Q projection's W-load is the
+  multi-level case: it rides BOTH stepping frames (A1 `g·d_h` + A2 `d_h` =
+  head_id·`d_h` — the head's Wq block). The gate: `CacheMode::Single` +
+  `d <= pe_cols` + `d_h % beat == 0` + `m % beat == 0` (the packed
+  streams' strides beat-aligned) + `m | g·R·d_h` + every body matmul
+  single-tile (the a/w/c slice depths) + the RoPE single-strip
+  (`rd <= d_h`, `d_h <= pe_rows`). A miss keeps the unrolled expansion
+  above — bit-identical to the pre-loop schedules.
 - `GatedDeltaNet{m,d,heads,weight,act}` (d_h = d/heads) -> a **two-pass,
   per-head** expansion around one hardware `Loop`. **Pass A** (per head
   `h`, single-shot, before the loop): `Q_h = X·Wq[:, h·d_h..]`,
@@ -1818,17 +1857,34 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    (plan Phase 5d-3 — the GDN pass B `o8` read-back) in-frame A-loads
    its `m` whole region rows (`k = cols`, beat-aligned region:
    `cols == stride`) at bank row 0 of the matmul's compute pair; a
-   stream B is W-loaded per iteration from its region row (the frame
-   steps it); a W-domain B is
+   stream B is W-loaded per iteration from its region (the frame steps
+   it) — the single-region-row reshape (`k·n == cols`) or, plan Phase
+   6a (the looped attention's ktr8/v8 read-backs), whole region rows
+   (`n == cols`, the view is `k` rows; the region is beat-aligned:
+   `cols == stride`); the B stream may belong to an ENCLOSING level (the
+   ktr8/v8 ride the group frame and are read by the head-in-group body —
+   the B-load rides every frame whose level streams it, `classify_dma`
+   runs on the full frame stack); a W-domain B is
    W-loaded per iteration from the block at `block_addr(b_off)` — a
    `weight_off_step ≠ 0` level's head blocks step at the region's block
-   pitch, riding the stepping frame (the W-load's step equals the
+   pitch, riding EVERY active `weight_off_step ≠ 0` frame (plan Phase
+   6a — the looped attention's Q projection sits two levels under the
+   group frame: the W-load's step is the sum over the ridden frames,
+   `Σ iter_f · delta_f` = the head's block) (the W-load's step equals the
    streams' step: one delta per frame; an A8 re-pack B would need an
    in-frame A-load and a column-stream B bails — the k-tiled body
    matmul lands with Phase 3c); a body `Vec` is
-   `ScaleShift`/`Add`/`Sub`/`Extend`/`Scale`/`RoPE`/`L2Norm` only (the
-   other strip-scheduled kinds are unrollable only outside a frame) and
-   `vec_fit`-bounded; the body `L2Norm` (plan Phase 5d-4 — the looped
+   `ScaleShift`/`Add`/`Sub`/`Extend`/`Scale`/`RoPE`/`L2Norm`/
+   `Softmax`/`Transpose` only (the other strip-scheduled kinds are
+   unrollable only outside a frame) and `vec_fit`-bounded; the body
+   `Softmax` (plan Phase 6a — the looped attention's per-head s -> p8)
+   is the single-strip C-read -> A-write form (in1 resident C, out A8;
+   the pipe's Softmax VEC_POST mode — the row max/sum/exp run
+   internally; the decode `kv_mask` lands with Phase 6c); the body
+   `Transpose` (the K^T re-pack) is the C -> C two-bank form (src ->
+   the opposite bank, writing `v.n` rows at row 0 — the forced dst
+   eviction is silent: every body C intermediate is dead at the loop
+   level, `last_use = 0`); the body `L2Norm` (plan Phase 5d-4 — the looped
    GDN's k̂ row norm) is in place on C (`out == in1`) and single-strip
    (`n <= pe_cols`): the pipe runs the row-scale divider internally, the
    same single-strip form as the top-level path. A body `RoPE` (the head loop) is in place
@@ -1836,8 +1892,15 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    block at the iteration-0 column 0 (`off1 = off_out = 0` — the
    column offset rides the frame stepping, `col_advance`), and bails
    inside an enclosing frame (its bank one-shots emit directly into
-   the uop stream and would step with the enclosing frame; nested
-   RoPE lands with the Phase 5/6 bank design). **Pre-loop one-shots**
+   the uop stream and would step with the enclosing frame). The
+   body-internal form (plan Phase 6a — the looped attention's per-head
+   q8 / per-group k8) is the frame-safe one: in1 is the SS-placed
+   resident A tenant (an earlier body op wrote it — the validation
+   scans the body for the producer), and the emission is ONE vec uop
+   at the tenant's row offset (no DMAs, no placement, no one-shots) —
+   the pipe rotates it in place; the region is never written (the
+   body-internal tensor is dead at the loop level, the bank tenant is
+   authoritative). **Pre-loop one-shots**
    (first-use order): each stream read is staged (an A-store of a resident
    tenant, if any) and its bank copy dropped — a bank-resident row cannot
    advance with the frame; the per-iteration stream DMAs read the
@@ -1878,7 +1941,13 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    placement, and a *stream* out is always a partial tenant A-stored per
    iteration (its bank rows packed into region row `t` — or, the
    whole-block write-back (plan Phase 5d-3), `m` whole rows packed
-   contiguously into `m·cols` bytes); `Add`/`Sub` are
+   contiguously into `m·cols` bytes); the body `Softmax` (plan Phase
+   6a) is the ScaleShift arm's shape (src C bank, dst A bank — a
+   body-internal out like the fast path's `p8` is a full tenant with no
+   DMA; a stream out the partial A-stored write-back); a body
+   `Transpose` rotates src C bank -> the opposite bank (writing `v.n`
+   rows at row 0, the forced dst eviction dropping only dead body
+   intermediates); `Add`/`Sub` are
    in place (`out == in2`, the resident state) with `in1` either a stream
    (A-loaded per iteration into the src A bank, co-located *above* the
    dst tenant — the two A banks must differ) or a body-produced bank
@@ -1887,7 +1956,10 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    stream's (m, n) head block into a partial tenant, rotates it in the
    pipe (dst = src at the tenant's row offset), and A-stores it back —
    both DMAs ride the frame (delta `col_advance`), and after the frame
-   the region is canonical (the tenant is dropped). **Framing:** with `count ≥ 2` the body
+   the region is canonical (the tenant is dropped). The body-internal
+   form (plan Phase 6a) skips all of it: the SS-placed resident tenant
+   is already in the bank — ONE vec uop at the tenant's row offset, no
+   DMAs, no placement (frame-safe at any nesting depth). **Framing:** with `count ≥ 2` the body
    rolls into one `LOOP_BEGIN(count, delta)` / `LOOP_END` frame. Every
    body DMA's address stepping is classified against the frame stack
    (`classify_dma`): a DMA rides frame `f` iff its tensor is a stream of
@@ -1900,6 +1972,12 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    is the common step of its riders (`frame_delta`; mixed steps bail —
    the riders must share one region pitch). `count == 1` emits the body
    unframed (no frame; the enclosing frames still step its DMAs). The
+   golden's `run_loop` mirrors the classification for its stream bases:
+   a nested level chains the enclosing levels' inherited addresses for
+   tensors the level does not re-stream (the ktr8/v8 read-backs ride the
+   group frame only — the MHA inlining exposed the fall-through where an
+   enclosing-level stream read at a nested level pinned to block 0; the
+   GDN re-streams every tensor at every level and never needed it). The
    single-level GDN body's DMAs are all stream DMAs riding the one frame
    (masks 0, delta `beat_pad(d_h)`), so its encoding stays bit-identical
    to the pre-mask schedules. **Nesting:** a nested level's one-shots

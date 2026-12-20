@@ -119,18 +119,23 @@ fn qwen38_hybrid_block_schedules() {
     schedule_both("model_qwen38_hybrid_block.toml", Precision::Int8);
 }
 
-/// The GDN head-loop geometry gate (plan Phase 5d-4) on the reference model:
-/// the hybrid's `GatedDeltaNet{m=32, d=64, heads=4}` takes the **unrolled
-/// per-head fallback** at the test-scale 32x32 (d = 64 > pe_cols = 32 — the
-/// pass-B Y width is not single-column-tile) and the **looped head-loop
-/// form** at the DSE-scale 64x64 (every gate condition holds). GDN is this
-/// model's only `PrimOp::Loop` source (attention's head loop is Phase 6),
-/// so the top-level loop census discriminates the two paths:
-/// - 32x32: 4 time loops (count = m = 32, one per head), no head loop;
-/// - 64x64: TWO head loops (count = heads = 4) — loop 1's body carries the
-///   nested time loop (count = m = 32, the 11-op recurrence body), loop 2's
-///   body is the single resident-accumulator matmul. The layer is O(1) ops
-///   regardless of `heads` (the uop-ROM invariant).
+/// The head-loop geometry gates (plan Phases 5d-4 + 6a) on the reference
+/// model: the hybrid's `GatedDeltaNet{m=32, d=64, heads=4}` and
+/// `FusedAttention{m=32, d=64, heads=4, kv_heads=2, rope_dim=8}` BOTH take
+/// the **unrolled per-head fallback** at the test-scale 32x32 (d = 64 >
+/// pe_cols = 32 — the pass-B Y width is not single-column-tile) and the
+/// **looped forms** at the DSE-scale 64x64 (every gate condition holds).
+/// The top-level loop census discriminates the two paths:
+/// - 32x32: 4 time loops (count = m = 32, one per GDN head; the attention
+///   is unrolled — no loops), no head loop;
+/// - 64x64: FOUR top-level loops — the attention's A1 group loop
+///   (count = kv_heads = 2; its body carries the nested A2 head-in-group
+///   loop, count = g = 2) + the attention's pass-B loop (count = heads =
+///   4, the single resident-accumulator matmul) + the GDN's loop 1 (count
+///   = heads = 4; its body carries the nested time loop, count = m = 32,
+///   the 11-op recurrence body) + the GDN's loop 2 (count = heads = 4,
+///   the resident accumulator). Both layers are O(1) ops regardless of
+///   `heads` (the uop-ROM invariant).
 #[test]
 fn qwen38_gdn_head_loops_gate() {
     use sdac_compiler::PrimOp;
@@ -144,8 +149,9 @@ fn qwen38_gdn_head_loops_gate() {
             })
             .collect()
     }
-    // 32x32: the gate fails (d = 64 > pe_cols = 32) — the unrolled per-head
-    // fallback: one time loop per head, no head-level loop.
+    // 32x32: the gates fail (d = 64 > pe_cols = 32) — both layers' unrolled
+    // per-head fallbacks: the GDN's 4 time loops (count = m = 32), the
+    // attention's head list is loop-free.
     let p32 = lower(&graph, &test_scale(Precision::Int8, &graph.name)).expect("lowers");
     let loops32 = top_loops(&p32);
     assert_eq!(
@@ -157,22 +163,42 @@ fn qwen38_gdn_head_loops_gate() {
         loops32.iter().all(|(c, _)| *c == 32),
         "every loop is a time loop (count = m = 32): {loops32:?}"
     );
-    // 64x64: the gate holds — the looped head-loop form.
+    // 64x64: the gates hold — both layers' looped forms.
     let p64 = lower(&graph, &dse_scale(Precision::Int8, &graph.name)).expect("lowers");
     let loops64 = top_loops(&p64);
     assert_eq!(
         loops64.len(),
-        2,
-        "TWO head loops (pass A + pass B), no top-level time loop: {loops64:?}"
+        4,
+        "attention A1 + attention B + GDN loop 1 + GDN loop 2: {loops64:?}"
     );
-    assert!(
-        loops64.iter().all(|(c, _)| *c == 4),
-        "both head loops count = heads = 4: {loops64:?}"
+    let counts: Vec<u32> = loops64.iter().map(|(c, _)| *c).collect();
+    assert_eq!(
+        counts,
+        vec![2, 4, 4, 4],
+        "A1 count = kv_heads = 2; the rest count = heads = 4: {loops64:?}"
     );
-    // Loop 1: pass A — the body carries the nested time loop (count = m =
+    // The attention's A1 loop: the body carries the nested A2 head-in-group
+    // loop (count = g = 2, the 7-op per-head chain) among the K/V chain.
+    let a2: Vec<&Vec<PrimOp>> = loops64[0]
+        .1
+        .iter()
+        .filter_map(|op| match op {
+            PrimOp::Loop { count, body, .. } if *count == 2 => Some(body),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(a2.len(), 1, "A1 carries the nested A2 loop");
+    assert_eq!(a2[0].len(), 7, "the 7-op per-head chain (Q..O8)");
+    // The attention's pass-B loop: the single resident-accumulator matmul.
+    assert_eq!(loops64[1].1.len(), 1, "attention B's body is one matmul");
+    match &loops64[1].1[0] {
+        PrimOp::MatMul(mm) => assert!(!mm.zero_acc, "Y accumulates across head iterations"),
+        _ => panic!("attention B's body must be the pass-B matmul"),
+    }
+    // The GDN's loop 1: the body carries the nested time loop (count = m =
     // 32, the 11-op recurrence body) among the projections + the k-hat
     // chain + the write-backs.
-    let nested: Vec<&Vec<PrimOp>> = loops64[0]
+    let nested: Vec<&Vec<PrimOp>> = loops64[2]
         .1
         .iter()
         .filter_map(|op| match op {
@@ -180,12 +206,12 @@ fn qwen38_gdn_head_loops_gate() {
             _ => None,
         })
         .collect();
-    assert_eq!(nested.len(), 1, "loop 1 carries the nested time loop");
+    assert_eq!(nested.len(), 1, "GDN loop 1 carries the nested time loop");
     assert_eq!(nested[0].len(), 11, "the 11-op recurrence body");
-    // Loop 2: pass B alone — the single resident-accumulator matmul.
-    assert_eq!(loops64[1].1.len(), 1, "loop 2's body is one matmul");
-    match &loops64[1].1[0] {
+    // The GDN's loop 2: pass B alone — the single resident-accumulator matmul.
+    assert_eq!(loops64[3].1.len(), 1, "GDN loop 2's body is one matmul");
+    match &loops64[3].1[0] {
         PrimOp::MatMul(mm) => assert!(!mm.zero_acc, "Y accumulates across head iterations"),
-        _ => panic!("loop 2's body must be the pass-B matmul"),
+        _ => panic!("GDN loop 2's body must be the pass-B matmul"),
     }
 }

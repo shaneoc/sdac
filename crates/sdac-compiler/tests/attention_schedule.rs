@@ -1,6 +1,8 @@
 //! Scheduler regression: the transformer-block program (RmsNorm +
 //! FusedAttention{32,64,4h} + SwiGLU + output projection + RmsNorm) on a
 //! SINGLE-tile config (pe_rows = 64 >= m = 32, so every matmul is one tile).
+//! The attention takes the looped fast path (plan Phase 6a) — the uop count
+//! is O(1) in heads.
 //!
 //! The multi-tile 8x8 e2e config never hit this: with m_t < m the A operand
 //! is always A-loaded per tile, and the B re-pack source had been A-stored
@@ -81,14 +83,18 @@ fn block_model_schedules_single_tile() {
     let plan = build_plan(&p, &cfg).expect("plans");
     let s = schedule(&p, &plan, &cfg).expect("schedules (single-tile, evict_a regression)");
 
-    // 27 matmuls: 4 heads x (Q,K,V,S,PV) + 4 output projections + SwiGLU
-    // gate/up + down projection — all single-tile.
+    // The attention (m=32, d=64, heads=4, MHA) takes the LOOPED fast path
+    // (plan Phase 6a — the gate holds: d_h = 16 beat-aligned, m | g·R·d_h,
+    // every matmul single-tile): 9 ComputeTile uops, O(1) in heads —
+    // A1 body's K/V projections (2) + the inlined A2's Q/S/O (3) + the
+    // pass-B resident-accumulator Y (1) + the SwiGLU gate/up/down (3).
+    // (The unrolled form was 27: 4 heads x 5 + 4 output projections + 3.)
     let comps = s
         .uops
         .iter()
         .filter(|u| u.kind == UopKind::ComputeTile)
         .count();
-    assert_eq!(comps, 27, "one ComputeTile per matmul");
+    assert_eq!(comps, 9, "the looped attention + SwiGLU computes");
     // Every compute is a full m = 32 rows (no tiling on 64 rows).
     assert!(
         s.uops
