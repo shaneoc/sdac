@@ -290,6 +290,41 @@ fn e2e_gdn_bit_exact() -> Result<()> {
     check_output(&h, &p, &cfg(), &golden)
 }
 
+/// The GDN head-loop lowering on 16x16 (plan Phase 5d-4 — the geometry
+/// gate holds: d_h = 8 beat-aligned, d = 16 <= pe_cols): the TWO-loop
+/// structure (head frame over pass A + the nested time frame, pass-B head
+/// frame with the resident accumulator) runs bit-exact on the harness vs
+/// the golden — the packed streams, the stepping weight blocks, the
+/// iteration-invariant `x` / state zero A-loads, and the O(1)-in-heads
+/// schedule all agree with the value model.
+#[test]
+fn e2e_gdn_head_loops_bit_exact() -> Result<()> {
+    let (h, p, s) = run_model_with(
+        vec![LayerSpec::GatedDeltaNet {
+            m: 8,
+            d: 16,
+            heads: 2,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        }],
+        cfg16(),
+    )?;
+    // Three frames in emission order: head (count = heads, delta = the
+    // packed-stream step B = R·d_h = 128), time (count = m, delta =
+    // beat_pad(d_h) = 8), pass-B head (count = heads, delta = B).
+    let lbs: Vec<usize> = (0..s.uops.len())
+        .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
+        .collect();
+    assert_eq!(lbs.len(), 3, "head + time + pass-B head frames");
+    let frames: Vec<(u32, u32)> = lbs
+        .iter()
+        .map(|&i| (s.uops[i].len, s.uops[i].ext_addr))
+        .collect();
+    assert_eq!(frames, vec![(2, 128), (8, 8), (2, 128)]);
+    let golden = golden_run_seeded(&p, &cfg16())?;
+    check_output(&h, &p, &cfg16(), &golden)
+}
+
 /// Wide attention on 8x8 (doc §5.1 pass B): d=16 > pe_cols=8, so the Y
 /// output (8x16) stages its two (m,n) strips in a CSlot region. Each head
 /// runs its own (8, 16, k=4) Y matmul: head 0 computes the strips and

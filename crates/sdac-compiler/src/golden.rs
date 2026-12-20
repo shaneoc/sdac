@@ -1501,6 +1501,17 @@ mod tests {
         }
     }
 
+    /// 16x16 Int8, 1 KiB scratchpads, 64-bit bus — the geometry the GDN
+    /// head-loop gate passes (d_h = 8 beat-aligned, d = 16 <= pe_cols).
+    fn cfg16() -> HwConfig {
+        HwConfig {
+            pe_rows: 16,
+            pe_cols: 16,
+            vector_lanes: 16,
+            ..cfg()
+        }
+    }
+
     fn mm(m: u32, n: u32, k: u32) -> LayerSpec {
         LayerSpec::MatMul {
             m,
@@ -1933,23 +1944,15 @@ mod tests {
     /// `o8[t] = SS(S·q_t)`, and the pass-B accumulation
     /// `Y = Σ_h o8_h·Wo[:,h]` with the final quantization. The loop's
     /// golden must match this naive recurrence bit-for-bit.
-    #[test]
-    fn gdn_matches_naive() {
-        let (m, d, heads) = (8u32, 8u32, 2u32);
-        let p = lower(
-            &graph(vec![LayerSpec::GatedDeltaNet {
-                m,
-                d,
-                heads,
-                weight: Precision::Int8,
-                act: Precision::Int8,
-            }]),
-            &cfg(),
-        )
-        .expect("lowers");
-        let got = run_seeded(&p, &cfg()).expect("runs");
+    ///
+    /// `looped`: the program is the head-loop lowering (plan Phase 5d-4) —
+    /// each projection is ONE loop-body matmul (`b_off = 0`) whose weight
+    /// draw stream holds all `heads` consecutive chunks (chunk `h` = head
+    /// `h`'s block), rather than `heads` unrolled matmuls each drawing its
+    /// own block.
+    fn gdn_naive_expected(p: &Program, m: u32, d: u32, heads: u32, looped: bool) -> Vec<i32> {
         let d_h = d / heads;
-        let x = input_draws(&p, m, d);
+        let x = input_draws(p, m, d);
         let proj_shift = fp::shift_to_bits(d, 8);
         let body_shift = fp::shift_to_bits(d_h, 8);
         // The decay gate: the layer's one seeded draw (li = 0, salt 2^32).
@@ -1972,6 +1975,18 @@ mod tests {
                 })
                 .expect("weight block consumer")
         };
+        // Head `h`'s block of weight tensor `bname` (k x n): the unrolled
+        // program draws it at the head's own consumer (`b_off = h·d_h`);
+        // the looped program draws all heads from the ONE loop-body
+        // consumer's stream (chunk `h`).
+        let wblock = |bname: &str, h: u32, k: u32, n: u32| -> Vec<i32> {
+            if looped {
+                weight_draw_blocks(p, first_idx(bname, 0), k, n, heads, Precision::Int8)[h as usize]
+                    .clone()
+            } else {
+                weight_draw(p, first_idx(bname, h * d_h), k, n, Precision::Int8)
+            }
+        };
         let ss = |vals: Vec<i32>, shift: u32| -> Vec<i32> {
             vals.iter()
                 .map(|v| fp::scale_shift(*v, shift, 0, 8))
@@ -1979,11 +1994,10 @@ mod tests {
         };
         let mut y32 = vec![0i32; (m * d) as usize];
         for h in 0..heads {
-            let b_off = h * d_h;
-            let wq = weight_draw(&p, first_idx("wq0", b_off), d, d_h, Precision::Int8);
-            let wk = weight_draw(&p, first_idx("wk0", b_off), d, d_h, Precision::Int8);
-            let wv = weight_draw(&p, first_idx("wv0", b_off), d, d_h, Precision::Int8);
-            let wo = weight_draw(&p, first_idx("wo0", b_off), d_h, d, Precision::Int8);
+            let wq = wblock("wq0", h, d, d_h);
+            let wk = wblock("wk0", h, d, d_h);
+            let wv = wblock("wv0", h, d, d_h);
+            let wo = wblock("wo0", h, d_h, d);
             let q8 = ss(naive_mm(&x, d, &wq, m, d_h, d), proj_shift);
             let k8 = ss(naive_mm(&x, d, &wk, m, d_h, d), proj_shift);
             // k̂ on the quantized Int8 values (per step).
@@ -2040,8 +2054,110 @@ mod tests {
                 }
             }
         }
-        let want = ss(y32, proj_shift);
-        assert_eq!(got, want);
+        ss(y32, proj_shift)
+    }
+
+    /// The unrolled GDN lowering (the 8x8 geometry — d_h = 4 is not
+    /// beat-aligned, so the head-loop gate keeps the unrolled path): its
+    /// golden matches the naive recurrence bit-for-bit.
+    #[test]
+    fn gdn_matches_naive() {
+        let (m, d, heads) = (8u32, 8u32, 2u32);
+        let p = lower(
+            &graph(vec![LayerSpec::GatedDeltaNet {
+                m,
+                d,
+                heads,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            }]),
+            &cfg(),
+        )
+        .expect("lowers");
+        let got = run_seeded(&p, &cfg()).expect("runs");
+        assert_eq!(got, gdn_naive_expected(&p, m, d, heads, false));
+    }
+
+    /// The GDN head-loop lowering (plan Phase 5d-4): the looped program's
+    /// golden matches the naive recurrence bit-for-bit — the two-loop
+    /// structure (the head loop wrapping pass A + the nested time loop, the
+    /// pass-B loop with the resident accumulator), the packed streams, the
+    /// shared re-zeroed state, and the pitched weight blocks all compute the
+    /// same layer. Plus the O(1)-in-heads op-count invariant: the layer is
+    /// 3 top-level ops (head loop, pass-B loop, output quantization) for
+    /// any `heads`.
+    #[test]
+    fn gdn_head_loops_match_naive() {
+        let (m, d, heads) = (8u32, 16u32, 2u32);
+        let cfg16 = cfg16();
+        let gdn = |heads: u32| LayerSpec::GatedDeltaNet {
+            m,
+            d,
+            heads,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        };
+        // The looped path: d_h = 8 is beat-aligned (the gate holds).
+        let p = lower(&graph(vec![gdn(heads)]), &cfg16).expect("lowers");
+        let got = run_seeded(&p, &cfg16).expect("runs");
+        assert_eq!(got, gdn_naive_expected(&p, m, d, heads, true));
+        // The O(1)-in-heads structure.
+        assert_eq!(
+            p.ops().len(),
+            3,
+            "head loop + pass-B loop + output quantization, regardless of heads"
+        );
+        let d_h = d / heads;
+        match &p.ops()[0] {
+            PrimOp::Loop {
+                count,
+                streams,
+                weight_off_step,
+                body,
+            } => {
+                assert_eq!(*count, heads);
+                assert_eq!(*weight_off_step, d_h);
+                // The packed streams step one head block per iteration.
+                assert_eq!(streams.len(), 4);
+                assert!(
+                    streams
+                        .iter()
+                        .all(|s| s.row_advance == m.max(d) && s.col_advance == 0),
+                    "the head frame steps the packed streams by R = max(m, d)"
+                );
+                // Pass A: 3 projections + the k̂ chain + 3 write-backs +
+                // the nested time loop.
+                assert_eq!(body.len(), 10);
+                assert!(matches!(body[9], PrimOp::Loop { count: m2, .. } if m2 == m));
+            }
+            _ => panic!("op 0: expected the head loop"),
+        }
+        match &p.ops()[1] {
+            PrimOp::Loop {
+                count,
+                streams,
+                weight_off_step,
+                body,
+            } => {
+                assert_eq!(*count, heads);
+                assert_eq!(*weight_off_step, d_h);
+                assert_eq!(streams.len(), 1);
+                assert_eq!(streams[0].row_advance, m.max(d));
+                // Pass B: the single resident-accumulator matmul.
+                assert_eq!(body.len(), 1);
+                match &body[0] {
+                    PrimOp::MatMul(mm) => {
+                        assert!(!mm.zero_acc, "Y accumulates across head iterations");
+                        assert_eq!((mm.m, mm.n, mm.k), (m, d, d_h));
+                    }
+                    _ => panic!("op 1.0: expected the pass-B matmul"),
+                }
+            }
+            _ => panic!("op 1: expected the pass-B loop"),
+        }
+        // heads = 1 (the degenerate no-frame case) keeps the same op count.
+        let p1 = lower(&graph(vec![gdn(1)]), &cfg16).expect("lowers (heads = 1)");
+        assert_eq!(p1.ops().len(), 3);
     }
 
     /// Nested loops (plan Phase 2): an outer head-level loop

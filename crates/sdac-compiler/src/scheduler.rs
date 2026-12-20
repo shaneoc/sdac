@@ -532,6 +532,12 @@ impl Tenant {
             }
         }
     }
+    /// The tenant's tensor id.
+    fn tensor(&self) -> u32 {
+        match self {
+            Tenant::A { t, .. } | Tenant::C { t, .. } | Tenant::W { t, .. } => *t,
+        }
+    }
 }
 
 /// A rectangular sub-tile of an off-chip region: rows `row..row+rows` ×
@@ -743,6 +749,66 @@ fn frame_delta(rides: &[(u32, u32)], frame: u32) -> Result<u32> {
          into a hardware loop frame"
     );
     Ok(steps.first().copied().unwrap_or(0))
+}
+
+/// Whether tensor `t` is referenced by any op at or after top-level index
+/// `i`, recursing into loop bodies (plan Phase 5d-4's dead-tenant
+/// cleanup): `last_use` counts top-level references only, so a tensor
+/// consumed by a loop body reads dead to it — the cleanup keys off this
+/// stricter metric instead.
+fn referenced_from(ops: &[PrimOp], i: usize, t: u32) -> bool {
+    ops.iter().enumerate().any(|(j, op)| {
+        if j < i {
+            return false;
+        }
+        match op {
+            PrimOp::MatMul(mm) => mm.a == t || mm.b == t || mm.c == t,
+            PrimOp::Vec(v) => v.in1 == t || v.in2 == t || v.out == t,
+            PrimOp::CacheWrite(cw) => cw.src == t || cw.dst == t,
+            PrimOp::Loop { streams, body, .. } => {
+                streams.iter().any(|s| s.tensor == t) || referenced_from(body, 0, t)
+            }
+        }
+    })
+}
+
+/// The row-0 windows (in bank rows, `state.rows + state.cols`) that the
+/// nested levels' state tensors need (plan Phase 5d-4): the enclosing
+/// one-shots pre-clear them so the nested eviction A-stores — which emit
+/// inside the enclosing frame's body and would re-issue per enclosing
+/// iteration, storing bank data the frame has since clobbered — never fire
+/// inside the frame: the tenants are staged + dropped once, before it. A
+/// nested level is opaque to the state scan, so the walk recurses into
+/// every nested body (the same [`loop_state_tensors`] the inner
+/// [`Ctx::loop_body`] runs, so the windows match exactly).
+fn nested_state_window(
+    program: &Program,
+    body: &[PrimOp],
+    streams: &[StreamSpec],
+    top_produced: &std::collections::HashSet<u32>,
+) -> Result<u32> {
+    let mut window = 0u32;
+    let state = loop_state_tensors(program, body, streams, top_produced)?;
+    for &s in &state {
+        let t = program.tensor(s)?;
+        window = window.max(t.rows + t.cols);
+    }
+    for b in body {
+        if let PrimOp::Loop {
+            streams: nested_streams,
+            body: nested_body,
+            ..
+        } = b
+        {
+            window = window.max(nested_state_window(
+                program,
+                nested_body,
+                nested_streams,
+                top_produced,
+            )?);
+        }
+    }
+    Ok(window)
 }
 
 /// The loop's state tensors (doc §5.2): the A8, non-stream body reads that
@@ -1019,6 +1085,33 @@ impl<'a> Ctx<'a> {
             .map(|(off, _)| off)
     }
 
+    /// The A bank of a stream-A body matmul (plan Phase 5d-3): the first A
+    /// bank whose row-0 window `[0, rows)` is free — the in-frame A-load
+    /// places the operand at row 0 with no eviction (a tenant evicted from
+    /// inside the frame would re-issue its A-store every iteration). Shared
+    /// by the body emission ([`Ctx::body_matmul`]) and the resident
+    /// accumulator's pre-frame C-load (plan Phase 5d-4): the C-load emits
+    /// LAST in the one-shot phase — after every A-bank mutation — so its
+    /// prediction of the bank the body matmul will use is exact.
+    fn stream_a_bank(&self, t: u32, rows: u32) -> Result<u8> {
+        [BANK_A0, BANK_A1]
+            .into_iter()
+            .find(|&b| self.a_first_fit(b, rows) == Some(0))
+            .ok_or_else(|| {
+                let name = self
+                    .program
+                    .tensor(t)
+                    .map(|x| x.name.clone())
+                    .unwrap_or_else(|_| format!("tensor {t}"));
+                anyhow!(
+                    "no A bank can hold the stream A-load of `{}` at row 0 ({} rows) — \
+                     the row-0 A-operand window is occupied",
+                    name,
+                    rows
+                )
+            })
+    }
+
     /// Whether tensor `t` is referenced by a Program op after index `i`.
     fn alive(&self, t: u32, i: usize) -> bool {
         self.last_use[t as usize] > i
@@ -1029,8 +1122,29 @@ impl<'a> Ctx<'a> {
     /// evicted tenant (e.g. the B re-pack A-stores and W-loads an A8 tensor
     /// that the matmul reads only after the A-operand is settled), so the
     /// current op's own use counts — unlike [`alive`], which is strictly after.
+    ///
+    /// The `last_use == i` case is "op `i` references `t`" for a non-loop op
+    /// (`last_use` counts top-level references only, so `last_use[t] == i`
+    /// means op `i`'s top-level operands include `t`). For a `Loop` op the
+    /// top-level references are its STREAMS only — body-internal tensors
+    /// (no top-level reference at all, `last_use` 0 by init) must not read
+    /// as needed at a loop at index 0, or every nested eviction would
+    /// A-store dead body data inside the frame instead of dropping it.
     fn needed_from(&self, t: u32, i: usize) -> bool {
-        self.last_use[t as usize] >= i || self.loop_live.contains(&t)
+        if self.loop_live.contains(&t) {
+            return true;
+        }
+        let lu = self.last_use[t as usize];
+        if lu > i {
+            return true;
+        }
+        if lu < i {
+            return false;
+        }
+        match &self.sub.ops[i] {
+            PrimOp::Loop { streams, .. } => streams.iter().any(|s| s.tensor == t),
+            _ => true,
+        }
     }
 
     /// [`alive`] plus the loop-live state: a loop-live tenant must not be
@@ -2151,9 +2265,10 @@ impl<'a> Ctx<'a> {
                                 | VecKind::Extend
                                 | VecKind::Scale
                                 | VecKind::RoPE
+                                | VecKind::L2Norm
                         ),
                         "op {i}.{j}: the v1 loop body supports ScaleShift/Add/Sub/\
-                         Extend/Scale/RoPE only (the strip-scheduled kinds are \
+                         Extend/Scale/RoPE/L2Norm only (the strip-scheduled kinds are \
                          unrollable only outside a frame)"
                     );
                     vec_fit(v.kind, v.m, v.n, self.cfg)?;
@@ -2296,6 +2411,16 @@ impl<'a> Ctx<'a> {
                             ensure!(
                                 self.program.tensor(v.in1)?.domain == Domain::C,
                                 "op {i}.{j}: body Scale must operate on C-domain"
+                            );
+                        }
+                        VecKind::L2Norm => {
+                            ensure!(
+                                self.program.tensor(v.in1)?.domain == Domain::C,
+                                "op {i}.{j}: body L2Norm in1 must be C-domain"
+                            );
+                            ensure!(
+                                v.out == v.in1,
+                                "op {i}.{j}: body L2Norm must be in place (out == in1)"
                             );
                         }
                         VecKind::RoPE => {
@@ -2512,6 +2637,86 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        // Non-stream body reads (plan Phase 5d-4 — the looped GDN's `x`):
+        // an A8 read that is neither a stream, a state (zero A-loaded
+        // below), nor body-written. The body matmul A-loads it in-frame
+        // per iteration (iteration-invariant), so its REGION must be staged
+        // before the frame — A-store the resident tenant once — and the
+        // row-0 windows pre-cleared (below) so the in-body A-load finds a
+        // free row 0 without an eviction inside the frame.
+        let body_written: Vec<u32> = body
+            .iter()
+            .filter_map(|b| match b {
+                PrimOp::Vec(v) if !is_stream(v.out) => Some(v.out),
+                _ => None,
+            })
+            .collect();
+        let mut plain_reads: Vec<u32> = Vec::new();
+        for b in body {
+            let operands = match b {
+                PrimOp::MatMul(mm) => [mm.a, mm.b],
+                PrimOp::Vec(v) => [v.in1, v.in2],
+                PrimOp::Loop { .. } => [NO_TENSOR; 2],
+                PrimOp::CacheWrite(_) => unreachable!("validated above"),
+            };
+            for &t in operands.iter().filter(|&&t| t != NO_TENSOR) {
+                let a8 = self.program.tensor(t).is_ok_and(|x| x.domain == Domain::A8);
+                if a8
+                    && !is_stream(t)
+                    && !state.contains(&t)
+                    && !body_written.contains(&t)
+                    && !plain_reads.contains(&t)
+                {
+                    plain_reads.push(t);
+                }
+            }
+        }
+        for &t in &plain_reads {
+            self.ensure_a_staged(t, i)?;
+        }
+        // The row-0 window to pre-clear: the widest of the plain reads' row
+        // counts and every nested level's state window — the nested
+        // eviction A-stores (which emit inside this frame's body and would
+        // re-issue per iteration, storing clobbered bank data) must never
+        // fire inside the frame, so their tenants are staged + dropped
+        // here, once, before it.
+        let mut window = 0u32;
+        for &t in &plain_reads {
+            window = window.max(self.program.tensor(t)?.rows);
+        }
+        window = window.max(nested_state_window(
+            self.program,
+            body,
+            streams,
+            &top_produced,
+        )?);
+        if window > 0 {
+            for b in [BANK_A0, BANK_A1] {
+                self.evict_a_range(b, i, 0, window)?;
+            }
+        }
+        // Dead-tenant cleanup (plan Phase 5d-4), LEVEL 0 only: a tenant no
+        // op at or after this loop references (recursing into bodies —
+        // [`referenced_from`], stricter than `last_use`) has no consumer
+        // inside or after the loop — drop it so its bank rows are free for
+        // the loop's placements (the looped GDN's pass B predicts the
+        // stream-A bank from the row-0 windows the previous loop's body
+        // tenants still occupy). Dead means dead: the data is never read
+        // again, so no lazy A-store. A nested level keeps its tenants: an
+        // enclosing body is mid-emission, and its body-local tensors are
+        // the inner body's operands, not dead.
+        if level == 0 {
+            for b in 0..self.banks.len() {
+                let dead: Vec<u32> = self.banks[b]
+                    .iter()
+                    .filter(|ten| !referenced_from(&self.sub.ops, i, ten.tensor()))
+                    .map(|ten| ten.tensor())
+                    .collect();
+                for &t in &dead {
+                    self.drop_tenant(b as u8, t);
+                }
+            }
+        }
         // The loop's row-0 windows: the state sits at bank row 0 of one A-bank
         // (its stream co-located above it, `[rows, rows+cols)`) and the body
         // intermediates sit at row 0 of the *other* bank. Free that window in
@@ -2540,29 +2745,37 @@ impl<'a> Ctx<'a> {
             self.upsert_a_tenant(b, s, true, off, t.rows);
             self.loop_live.push(s);
         }
-        // The resident accumulator (plan Phase 5d-2): zero-initialize its C
-        // tenant with a one-shot C-load from the zero-staged CSlot region —
-        // BEFORE the frame, so the body matmul (`zero_acc = false`)
-        // accumulates into it across iterations (the RTL's SRAM RMW-add
-        // branch; the golden's carrying contract, doc §5.1). Level 0 only
-        // (validated above): no frame is active yet, the mask stays 0. The
-        // compute pair (and so the C-load's bank) follows the accumulator's
-        // A operand — a full tenant at row 0 placed before the loop (the
-        // state, or a top-level resident).
+        // The resident accumulator (plan Phase 5d-2/5d-4): zero-initialize
+        // its C tenant with a one-shot C-load from the zero-staged CSlot
+        // region — BEFORE the frame, so the body matmul (`zero_acc =
+        // false`) accumulates into it across iterations (the RTL's SRAM
+        // RMW-add branch; the golden's carrying contract, doc §5.1). Level
+        // 0 only (validated above): no frame is active yet, the mask stays
+        // 0. The compute pair (and so the C-load's bank) follows the
+        // accumulator's A operand — a full tenant at row 0 placed before
+        // the loop (the state, or a top-level resident), or a **stream**
+        // (plan Phase 5d-4 — the looped GDN's pass B `o8`): the bank the
+        // body matmul's in-frame A-load will use, predicted with the exact
+        // [`Ctx::stream_a_bank`] predicate. This C-load emits LAST in the
+        // one-shot phase — after every A-bank mutation — so the prediction
+        // is exact.
         for &j in &resident {
             let mm = match &body[j] {
                 PrimOp::MatMul(mm) => mm,
                 _ => unreachable!("validated above"),
             };
-            let a_bank = match self.bank_of_a(mm.a) {
-                Some((b, true, 0)) => b,
-                _ => bail!(
-                    "op {i}.{j}: the resident accumulator's A operand `{}` is not \
-                     a full bank tenant at row 0 before the loop — a stream-A or \
-                     body-produced A for a resident accumulator (the C-load bank \
-                     pairing) lands with the GDN lowering (Phase 5d-4)",
-                    self.program.tensor(mm.a)?.name
-                ),
+            let a_bank = if streams.iter().any(|s| s.tensor == mm.a) {
+                self.stream_a_bank(mm.a, mm.m)?
+            } else {
+                match self.bank_of_a(mm.a) {
+                    Some((b, true, 0)) => b,
+                    _ => bail!(
+                        "op {i}.{j}: the resident accumulator's A operand `{}` is not \
+                         a full bank tenant at row 0 before the loop — a body-produced \
+                         A for a resident accumulator is not supported",
+                        self.program.tensor(mm.a)?.name
+                    ),
+                }
             };
             let c_bank = if a_bank == BANK_A1 { BANK_C1 } else { BANK_C0 };
             self.evict_c(c_bank, i)?;
@@ -2721,17 +2934,7 @@ impl<'a> Ctx<'a> {
             let a_region = self.plan.region(mm.a).ok_or_else(|| {
                 anyhow!("op {i}.{j}: the stream A tensor `{}` has no region", a_name)
             })?;
-            let bank = [BANK_A0, BANK_A1]
-                .into_iter()
-                .find(|&b| self.a_first_fit(b, mm.m) == Some(0))
-                .ok_or_else(|| {
-                    anyhow!(
-                        "op {i}.{j}: no A bank can hold the stream A-load of `{}` at row 0 \
-                         ({} rows) — the row-0 A-operand window is occupied",
-                        a_name,
-                        mm.m
-                    )
-                })?;
+            let bank = self.stream_a_bank(mm.a, mm.m)?;
             let (mask, rides) = classify_dma(frames, mm.a, a_region.stride);
             body.dma(
                 MicroOp::dma_load_shape(
@@ -2750,11 +2953,82 @@ impl<'a> Ctx<'a> {
         } else {
             match self.bank_of_a(mm.a) {
                 Some((b, true, off)) => (b, off),
-                _ => bail!(
-                    "op {i}.{j}: the body matmul A tensor `{}` is not a full bank tenant at \
-                     row 0 — a body A-load of a non-stream region cannot ride the loop frame",
-                    a_name
-                ),
+                other => {
+                    // The in-body A-load (plan Phase 5d-4 — the looped
+                    // GDN's `x`): a non-stream, non-resident body read. The
+                    // one-shot staged its region and pre-cleared the row-0
+                    // windows; A-load it at row 0, iteration-invariant (the
+                    // region address must not step with any frame — the
+                    // nested one-shots' mask convention), re-executed per
+                    // iteration (the body clobbers it — the time loop's state /
+                    // intermediates sit at row 0). No eviction: the A-load
+                    // overwrites the row-0 window, so no LIVE tenant may
+                    // sit there (its data would be lost — the one-shot's
+                    // pre-clear moved it off-chip).
+                    ensure!(
+                        other.is_none(),
+                        "op {i}.{j}: the body matmul A tensor `{}` has a partial bank \
+                         tenant — a body A-load of a non-stream region cannot ride the \
+                         loop frame",
+                        a_name
+                    );
+                    let region = self.plan.region(mm.a).ok_or_else(|| {
+                        anyhow!("op {i}.{j}: the body A tensor `{}` has no region", a_name)
+                    })?;
+                    ensure!(
+                        self.ext_written[mm.a as usize],
+                        "op {i}.{j}: the body A tensor `{}` is not staged off-chip — the \
+                         loop one-shot stages its region before the frame",
+                        a_name
+                    );
+                    // A bank qualifies when every tenant overlapping the
+                    // row-0 window `[0, m)` is dead (its data is never read
+                    // again — the A-load overwrites it, no A-store). Drop
+                    // the dead overlaps from the record so the tenant list
+                    // stays consistent (the load's tenant replaces them).
+                    let bank = [BANK_A0, BANK_A1]
+                        .into_iter()
+                        .find(|&b| {
+                            self.banks[b as usize].iter().all(|ten| {
+                                ten.row_off() >= mm.m || !self.needed_from(ten.tensor(), i)
+                            })
+                        })
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "op {i}.{j}: no A bank can hold the in-body A-load of \
+                                 `{}` at row 0 ({} rows) — a live tenant occupies the \
+                                 row-0 window",
+                                a_name,
+                                mm.m
+                            )
+                        })?;
+                    let dead_overlaps: Vec<u32> = self.banks[bank as usize]
+                        .iter()
+                        .filter(|ten| ten.row_off() < mm.m)
+                        .map(|ten| ten.tensor())
+                        .collect();
+                    for &t in &dead_overlaps {
+                        self.drop_tenant(bank, t);
+                    }
+                    body.dma(
+                        MicroOp::dma_load_shape(
+                            bank,
+                            region.ext_addr,
+                            mm.m as u16,
+                            mm.k as u16,
+                            region.stride as u16,
+                        )
+                        .with_row_off_a(0),
+                        // Mask 0xf (the unshifted form the nested one-shots
+                        // carry — the masked value is DMA_FRAME_STEP_NONE):
+                        // the region address must not step with any frame.
+                        0xf,
+                        Vec::new(),
+                    );
+                    let full = mm.m == region.rows && mm.k == region.cols;
+                    self.upsert_a_tenant(bank, mm.a, full, 0, mm.m);
+                    (bank, 0)
+                }
             }
         };
         ensure!(
@@ -2946,6 +3220,13 @@ impl<'a> Ctx<'a> {
                         rides,
                     );
                     self.ext_written[v.out as usize] = true;
+                    // The A-store made the region canonical — drop the
+                    // (partial) bank tenant: a later re-scan (an enclosing
+                    // loop's one-shot staging, plan Phase 5d-4's looped GDN
+                    // pass B reading the packed `o8` back) must see the
+                    // stream as region-staged, not as a partial tenant the
+                    // staging scan would reject.
+                    self.drop_tenant(dst, v.out);
                 } else {
                     self.ext_written[v.out as usize] = false;
                 }
@@ -3061,6 +3342,32 @@ impl<'a> Ctx<'a> {
                     MicroOp::vec_post(src, src, v.kind, 0, v.m as u16, v.n as u16)
                         .with_scale_u(v.shift),
                 );
+            }
+            // C read -> C write, in place (the looped GDN's k̂ row norm —
+            // the pipe runs the row-scale divider internally, the same
+            // single-strip form as the top-level path). In place
+            // (out == in1) and single-strip (n <= pe_cols — a wide staged
+            // C would need the multi-strip protocol, unrollable only
+            // outside a frame).
+            VecKind::L2Norm => {
+                let in1_name = self.program.tensor(v.in1)?.name.clone();
+                ensure!(
+                    v.out == v.in1,
+                    "op {i}.{j}: body L2Norm must be in place (out == in1)"
+                );
+                ensure!(
+                    v.n <= self.cfg.pe_cols,
+                    "op {i}.{j}: body L2Norm width {} exceeds pe_cols={} — a wide \
+                     staged C is unrollable only outside a frame",
+                    v.n,
+                    self.cfg.pe_cols
+                );
+                let src = self.bank_of_c(v.in1).ok_or_else(|| {
+                    anyhow!("op {i}.{j}: body L2Norm in1 tensor `{in1_name}` is not in a C bank")
+                })?;
+                body.vec(MicroOp::vec_post(
+                    src, src, v.kind, v.shift, v.m as u16, v.n as u16,
+                ));
             }
             // RoPE head loop (column stream): the (m, n) head block rides
             // the frame stepping — the body runs at the iteration-0 column
@@ -5614,6 +5921,95 @@ mod tests {
                 .filter(|u| u.kind == UopKind::DmaLoad || u.kind == UopKind::DmaStore)
                 .all(|u| u.frame_mask() == 0),
             "the single-level GDN body DMAs carry no frame exclusions: {body:?}"
+        );
+    }
+
+    /// The GDN head-loop lowering (plan Phase 5d-4, 16x16 geometry — the
+    /// gate holds): the TWO-loop structure. The head frame (count = heads,
+    /// delta = the packed-stream step B = R·d_h) wraps pass A + the nested
+    /// time frame (count = m, delta = beat_pad(d_h)); the pass-B head frame
+    /// (count = heads, delta = B) wraps the single resident-accumulator
+    /// matmul. The pass-A / pass-B W-loads and the write-backs all step at
+    /// B (frame uniformity); the `x` in-body A-load and the nested state's
+    /// zero A-load are iteration-invariant (mask `DMA_FRAME_STEP_NONE`).
+    /// O(1) in heads: heads = 2 adds exactly the head frames' uops over
+    /// heads = 1 (which pushes none).
+    #[test]
+    fn gdn_head_loops_schedule() {
+        let cfg16 = HwConfig {
+            pe_rows: 16,
+            pe_cols: 16,
+            vector_lanes: 16,
+            ..e2e_cfg()
+        };
+        let gdn = |heads: u32| LayerSpec::GatedDeltaNet {
+            m: 8,
+            d: 16,
+            heads,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        };
+        let sched = |heads: u32| {
+            let p = lower(&graph(vec![gdn(heads)]), &cfg16).expect("lowers");
+            let plan = build_plan(&p, &cfg16).expect("plans");
+            schedule(&p, &plan, &cfg16).expect("schedules")
+        };
+        let s = sched(2);
+        let d_h = 8u32;
+        let row_block = 16u32; // R = max(m, d): the packed streams' row pitch
+        let b = row_block * d_h; // the head frame's delta = the W block pitch
+        // Three frames, in emission order: head, time, pass-B head.
+        let lbs: Vec<usize> = (0..s.uops.len())
+            .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
+            .collect();
+        assert_eq!(lbs.len(), 3, "head + time + pass-B head frames");
+        let frames: Vec<(u32, u32)> = lbs
+            .iter()
+            .map(|&i| (s.uops[i].len, s.uops[i].ext_addr))
+            .collect();
+        assert_eq!(frames, vec![(2, b), (8, d_h), (2, b)]);
+        assert_eq!(
+            count(&s.uops, |u| u.kind == UopKind::LoopEnd),
+            3,
+            "every frame closes"
+        );
+        // The iteration-invariant DMAs: the `x` in-body A-load(s) and the
+        // nested state's zero A-load carry the all-frames mask (unshifted
+        // 0xf — the masked form is DMA_FRAME_STEP_NONE).
+        let invariant_loads: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::DmaLoad && u.frame_mask() == 0xf)
+            .collect();
+        assert!(
+            invariant_loads.len() >= 3,
+            "the x A-loads (q-proj + v-proj) + the state zero A-load are \
+             iteration-invariant: {}",
+            invariant_loads.len()
+        );
+        // No spurious eviction A-stores of the body-internal tensors
+        // (k8 / p8 / corr8 — dead at the head loop, dropped store-free):
+        // exactly the four stream write-backs (q8, k8n, v8, o8) + the
+        // output A-store (y8), regardless of heads.
+        let stores: Vec<u32> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::DmaStore)
+            .map(|u| u.ext_addr)
+            .collect();
+        assert_eq!(
+            stores.len(),
+            5,
+            "4 stream write-backs + the output A-store, no eviction stores: {stores:?}"
+        );
+        // O(1) in heads: heads = 2 pushes two head frames (LOOP_BEGIN +
+        // LOOP_END each) over heads = 1 (count = 1 pushes none) — and
+        // nothing else.
+        let s1 = sched(1);
+        assert_eq!(
+            s.uops.len() as i64 - s1.uops.len() as i64,
+            4,
+            "the head frames are the only heads-dependent uops"
         );
     }
 

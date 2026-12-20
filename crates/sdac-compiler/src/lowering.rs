@@ -394,6 +394,7 @@ fn lower_layer_sequence(
                 cur_k,
                 graph.seed,
                 cache_mode,
+                cfg,
                 GdnLayer {
                     m: m_override.unwrap_or(*m),
                     d: *d,
@@ -1662,6 +1663,13 @@ fn lower_attention(
 ///   tensor (3D-tiled; the scheduler C-load/C-store-strips the running sum
 ///   between heads when d > pe_cols). The final `ScaleShift` quantizes Y
 ///   to the A8 output.
+///
+/// The per-head form above is the **unrolled fallback**. Behind the
+/// geometry gate in [`lower_gdn`] (plan Phase 5d-4 — `Single` cache mode,
+/// `d_h % beat == 0`, every projection / recurrence matmul single-tile),
+/// [`lower_gdn_head_loops`] emits the **head-loop** form instead: TWO head
+/// loops (pass A + the nested time loop; pass B alone with the resident
+/// accumulator) — O(1) ops per layer regardless of `heads` (doc §5.1).
 struct GdnLayer {
     m: u32,
     d: u32,
@@ -1678,6 +1686,7 @@ fn lower_gdn(
     cur_k: Option<u32>,
     seed: u64,
     cache_mode: CacheMode,
+    cfg: &HwConfig,
     gdn: GdnLayer,
 ) -> Result<(u32, Option<u32>)> {
     let GdnLayer {
@@ -1689,8 +1698,37 @@ fn lower_gdn(
     if d % heads != 0 {
         bail!("GatedDeltaNet: d={d} must be divisible by heads={heads}");
     }
-    let x = ensure_a8(tensors, ops, x, cur_k, &format!("ax{li}"))?;
     let d_h = d / heads;
+    // The head-loop lowering (plan Phase 5d-4) vs the unrolled per-head op
+    // list: the looped path emits O(1) ops per layer regardless of `heads`
+    // (the uop-ROM invariant) but needs every projection / recurrence matmul
+    // to be a single body tile and the packed streams beat-aligned:
+    // - `Single` cache mode only — a cached GDN's per-head persistent states
+    //   don't fit one shared loop state (the unrolled fallback keeps them);
+    // - `d_h % beat == 0` — the packed stream's stride == cols, so the frame
+    //   step (`row_advance * stride`) and the golden's row base
+    //   (`row_advance * cols`) agree (the stream-A / whole-block rules);
+    // - `d <= pe_cols` — the pass-B matmul's C output (Y, d wide) and the
+    //   stream width are single-column-tile;
+    // - `d <= min(pe_rows, a_depth, w_depth)` — the pass-A matmul's
+    //   reduction depth k = d is a single k-tile;
+    // - `m <= min(pe_rows, a_depth, c_depth)` — the pass-A matmul's M depth.
+    let beat = cfg.dma_bus_bits / 8;
+    let looped = matches!(cache_mode, CacheMode::Single)
+        && d_h % beat == 0
+        && d <= cfg.pe_cols
+        && d <= cfg
+            .pe_rows
+            .min(cfg.a_slice_depth())
+            .min(cfg.w_slice_depth())
+        && m <= cfg
+            .pe_rows
+            .min(cfg.a_slice_depth())
+            .min(cfg.c_slice_depth());
+    if looped {
+        return lower_gdn_head_loops(tensors, ops, li, x, cur_k, seed, weight, m, d, heads, d_h);
+    }
+    let x = ensure_a8(tensors, ops, x, cur_k, &format!("ax{li}"))?;
     let wq = intern_weight(tensors, &format!("wq{li}"), d, d);
     let wk = intern_weight(tensors, &format!("wk{li}"), d, d);
     let wv = intern_weight(tensors, &format!("wv{li}"), d, d);
@@ -1930,6 +1968,296 @@ fn lower_gdn(
             zero_acc: true,
         }));
     }
+    let y8 = Tensor::intern(tensors, &format!("y8{li}"), m, d, 8, Domain::A8);
+    ops.push(PrimOp::Vec(scale_shift_op(y, y8, m, d, proj_shift)));
+    Ok((y8, None))
+}
+
+/// The GDN head-loop lowering (plan Phase 5d-4) — the geometry-gated fast
+/// path of [`lower_gdn`]: TWO head loops wrap the whole layer, so the op
+/// count is O(1) in `heads` (the uop-ROM invariant):
+///
+/// - **loop 1** (count = heads; streams = the packed `q8`/`k8n`/`v8`/`o8`
+///   at `row_advance = R`, `weight_off_step = d_h`) carries pass A — the
+///   per-head q/k/v projections with their stepping W-loads (`b_off = 0`:
+///   the frame steps the head block, the golden accumulates `h·d_h` into
+///   `b_off_extra`) — the whole-block stream write-backs, and the nested
+///   time Loop (the existing 11-op recurrence body over the `m` steps, the
+///   packed streams at `row_advance = 1` riding both frames: row base
+///   `h·R + t`). The per-head state `S` is ONE shared tensor: the nested
+///   level's one-shot zero A-load re-zeros it per head iteration (plan
+///   Phase 5d-1), mirroring the unrolled per-head states' zero start.
+/// - **loop 2** (count = heads; stream = the packed `o8` at `row_advance
+///   = R`, `weight_off_step = d_h`) carries pass B alone — the single
+///   matmul `Y += o8_h · Wo[:, h]` with the resident accumulator `Y`
+///   (`zero_acc = false`, the pre-frame zero C-load one-shot): the
+///   single-matmul body keeps the resident accumulator's C tenant from
+///   being clobbered (the 5d-2 constraint), which is why pass A lives in
+///   loop 1 instead.
+///
+/// The packed streams are `(heads·R, d_h)` with `R = max(m, d)`: head `h`
+/// owns region rows `[h·R, h·R + m)`. `R ≥ d` pitches the stepping weight
+/// regions to the frame delta `B = R·d_h` (the plan's HeadSliced pitch =
+/// `beat_pad(max(B, natural))` = `B` under the gate `d_h % beat == 0`), so
+/// the W-load step and the stream step agree (frame uniformity); `R ≥ m`
+/// keeps the head blocks disjoint. The pass-A A operand `x` rides the
+/// one-shot staging + in-body iteration-invariant A-load (the scheduler's
+/// plain-read path): the time loop clobbers its row-0 window every head
+/// iteration, so it re-loads per head.
+#[allow(clippy::too_many_arguments)] // tensors/ops/li/x/cur_k/seed/weight + the layer dims
+fn lower_gdn_head_loops(
+    tensors: &mut Vec<Tensor>,
+    ops: &mut Vec<PrimOp>,
+    li: usize,
+    x: u32,
+    cur_k: Option<u32>,
+    seed: u64,
+    weight: Precision,
+    m: u32,
+    d: u32,
+    heads: u32,
+    d_h: u32,
+) -> Result<(u32, Option<u32>)> {
+    let x = ensure_a8(tensors, ops, x, cur_k, &format!("ax{li}"))?;
+    let wq = intern_weight(tensors, &format!("wq{li}"), d, d);
+    let wk = intern_weight(tensors, &format!("wk{li}"), d, d);
+    let wv = intern_weight(tensors, &format!("wv{li}"), d, d);
+    let wo = intern_weight(tensors, &format!("wo{li}"), d, d);
+    let y = Tensor::intern(tensors, &format!("y{li}"), m, d, 32, Domain::C);
+    let proj_shift = fp::shift_to_bits(d, 8);
+    let body_shift = fp::shift_to_bits(d_h, 8);
+    // One seeded Int8 draw per layer (doc §5.1) — identical to the unrolled
+    // path (same seed salt), so the decay gate `u` matches bit-for-bit.
+    let g8 = XorShift64::new(XorShift64::weight_seed(
+        seed,
+        (1u64 << 32).wrapping_add(li as u64),
+    ))
+    .int8();
+    let u = ((g8 + 128) & 0x7F) as u8;
+
+    // The packed head streams: (heads·R, d_h), head h at rows [h·R, h·R+m).
+    let row_advance = m.max(d);
+    let stream_rows = heads * row_advance;
+    let q8 = Tensor::intern(tensors, &format!("q8{li}"), stream_rows, d_h, 8, Domain::A8);
+    let k8n = Tensor::intern(
+        tensors,
+        &format!("k8n{li}"),
+        stream_rows,
+        d_h,
+        8,
+        Domain::A8,
+    );
+    let v8 = Tensor::intern(tensors, &format!("v8{li}"), stream_rows, d_h, 8, Domain::A8);
+    let o8 = Tensor::intern(tensors, &format!("o8{li}"), stream_rows, d_h, 8, Domain::A8);
+
+    // The shared per-head intermediates (O(1) tensors, not O(heads)): the
+    // pass-A C outputs (fresh every head iteration — zero-accumulated) and
+    // the time loop's state + body tensors.
+    let q32 = Tensor::intern(tensors, &format!("q32{li}"), m, d_h, 32, Domain::C);
+    let k32 = Tensor::intern(tensors, &format!("k32{li}"), m, d_h, 32, Domain::C);
+    let k8 = Tensor::intern(tensors, &format!("k8{li}"), m, d_h, 8, Domain::A8);
+    let k8c = Tensor::intern(tensors, &format!("k8c{li}"), m, d_h, 8, Domain::C);
+    let v32 = Tensor::intern(tensors, &format!("v32{li}"), m, d_h, 32, Domain::C);
+    let s = Tensor::intern(tensors, &format!("s{li}"), d_h, d_h, 8, Domain::A8);
+    let p32 = Tensor::intern(tensors, &format!("p32{li}"), d_h, 1, 32, Domain::C);
+    let p8 = Tensor::intern(tensors, &format!("p8{li}"), d_h, 1, 8, Domain::A8);
+    let corr32 = Tensor::intern(tensors, &format!("corr32{li}"), d_h, d_h, 32, Domain::C);
+    let corr8 = Tensor::intern(tensors, &format!("corr8{li}"), d_h, d_h, 8, Domain::A8);
+    let sc = Tensor::intern(tensors, &format!("sc{li}"), d_h, d_h, 32, Domain::C);
+    let o32 = Tensor::intern(tensors, &format!("o32{li}"), d_h, 1, 32, Domain::C);
+
+    // ---- loop 1: pass A + the nested time loop ----------------------------
+    // The per-head projections (b_off = 0: the stepping frame carries the
+    // head's weight block — the golden adds h·d_h via b_off_extra).
+    let proj = |b: u32, c: u32| {
+        PrimOp::MatMul(MatMul {
+            a: x,
+            b,
+            c,
+            m,
+            n: d_h,
+            k: d,
+            a_off: 0,
+            b_off: 0,
+            c_off: 0,
+            weight,
+            zero_acc: true,
+        })
+    };
+    // The time recurrence body — the unrolled path's 11 ops verbatim, over
+    // the packed streams (row base h·R + t rides both frames).
+    let bmm = |a: u32, b: u32, c: u32, n: u32, k: u32| {
+        PrimOp::MatMul(MatMul {
+            a,
+            b,
+            c,
+            m: d_h,
+            n,
+            k,
+            a_off: 0,
+            b_off: 0,
+            c_off: 0,
+            weight,
+            zero_acc: true,
+        })
+    };
+    let time_body = vec![
+        bmm(s, k8n, p32, 1, d_h), // p = S·k̂
+        PrimOp::Vec(scale_shift_op(p32, p8, d_h, 1, body_shift)),
+        PrimOp::Vec(VecOp {
+            kind: VecKind::Sub,
+            in1: v8,
+            in2: p8,
+            out: p8,
+            m: d_h,
+            n: 1,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: 0,
+            in1_bits: 8,
+            in2_bits: 8,
+            out_bits: 8,
+            pos: 0,
+            kv_mask: false,
+        }), // p8 ← v − p = −e, in place
+        bmm(p8, k8n, corr32, d_h, 1), // e′·k̂ᵀ (rank 1)
+        PrimOp::Vec(scale_shift_op(
+            corr32,
+            corr8,
+            d_h,
+            d_h,
+            fp::shift_to_bits(1, 8),
+        )),
+        PrimOp::Vec(VecOp {
+            kind: VecKind::Add,
+            in1: corr8,
+            in2: s,
+            out: s,
+            m: d_h,
+            n: d_h,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: 0,
+            in1_bits: 8,
+            in2_bits: 8,
+            out_bits: 8,
+            pos: 0,
+            kv_mask: false,
+        }), // S ← S − e·k̂ᵀ (the delta update), in place
+        PrimOp::Vec(vec_op(VecOpSpec {
+            kind: VecKind::Extend,
+            in1: s,
+            out: sc,
+            m: d_h,
+            n: d_h,
+            shift: 0,
+            in1_bits: 8,
+            out_bits: 8,
+        })),
+        PrimOp::Vec(vec_op(VecOpSpec {
+            kind: VecKind::Scale,
+            in1: sc,
+            out: sc,
+            m: d_h,
+            n: d_h,
+            shift: u as u32,
+            in1_bits: 32,
+            out_bits: 32,
+        })), // S ← S ⊙ (u/128), the gated decay, in place
+        PrimOp::Vec(scale_shift_op(sc, s, d_h, d_h, 0)),
+        bmm(s, q8, o32, 1, d_h),                                  // o = S·q
+        PrimOp::Vec(scale_shift_op(o32, o8, d_h, 1, body_shift)), // o8[t] = o (stream)
+    ];
+    let body = vec![
+        proj(wq, q32),
+        PrimOp::Vec(scale_shift_op(q32, q8, m, d_h, proj_shift)),
+        proj(wk, k32),
+        PrimOp::Vec(scale_shift_op(k32, k8, m, d_h, proj_shift)),
+        // k̂ on the quantized Int8 values (doc §5.1): Int8-in-C, in place.
+        PrimOp::Vec(vec_op(VecOpSpec {
+            kind: VecKind::Extend,
+            in1: k8,
+            out: k8c,
+            m,
+            n: d_h,
+            shift: 0,
+            in1_bits: 8,
+            out_bits: 8,
+        })),
+        PrimOp::Vec(vec_op(VecOpSpec {
+            kind: VecKind::L2Norm,
+            in1: k8c,
+            out: k8c,
+            m,
+            n: d_h,
+            shift: 0,
+            in1_bits: 8,
+            out_bits: 8,
+        })),
+        PrimOp::Vec(scale_shift_op(k8c, k8n, m, d_h, 0)),
+        proj(wv, v32),
+        PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, proj_shift)),
+        // The per-step recurrence (the nested time loop).
+        PrimOp::Loop {
+            count: m,
+            streams: [q8, k8n, v8, o8]
+                .into_iter()
+                .map(|tensor| StreamSpec {
+                    tensor,
+                    row_advance: 1,
+                    col_advance: 0,
+                })
+                .collect(),
+            weight_off_step: 0,
+            body: time_body,
+        },
+    ];
+    ops.push(PrimOp::Loop {
+        count: heads,
+        streams: [q8, k8n, v8, o8]
+            .into_iter()
+            .map(|tensor| StreamSpec {
+                tensor,
+                row_advance,
+                col_advance: 0,
+            })
+            .collect(),
+        weight_off_step: d_h,
+        body,
+    });
+
+    // ---- loop 2: pass B — Y += o8_h · Wo[:, h] -----------------------------
+    // The resident accumulator Y (zero_acc = false): the pre-frame zero
+    // C-load one-shot zero-initializes its C tenant, the body matmul's SRAM
+    // RMW-add accumulates across the head iterations (the golden's carrying
+    // contract, doc §5.1). Single-matmul body (the 5d-2 constraint — pass A
+    // lives in loop 1 so it cannot clobber Y's C tenant). b_off = 0: the
+    // stepping frame carries the head's Wo block.
+    ops.push(PrimOp::Loop {
+        count: heads,
+        streams: vec![StreamSpec {
+            tensor: o8,
+            row_advance,
+            col_advance: 0,
+        }],
+        weight_off_step: d_h,
+        body: vec![PrimOp::MatMul(MatMul {
+            a: o8,
+            b: wo,
+            c: y,
+            m,
+            n: d,
+            k: d_h,
+            a_off: 0,
+            b_off: 0,
+            c_off: 0,
+            weight,
+            zero_acc: false,
+        })],
+    });
+
     let y8 = Tensor::intern(tensors, &format!("y8{li}"), m, d, 8, Domain::A8);
     ops.push(PrimOp::Vec(scale_shift_op(y, y8, m, d, proj_shift)));
     Ok((y8, None))

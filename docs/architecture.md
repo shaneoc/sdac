@@ -1419,7 +1419,42 @@ evictions). In-place ops use `out == in1`. Lowerings:
   doc §5.2). `Program::flatten_ops` (DFS pre-order: a `Loop` op, then its
   body, recursively) is the op-index basis for `golden::weight_draw`,
   `golden::fill_ext`, and `plan::weight_layout`, so matmuls nested in
-  loop bodies get deterministic, reproducible seeds.
+  loop bodies get deterministic, reproducible seeds. The per-head
+   expansion above is the **unrolled fallback**: its op (and uop ROM)
+   count grows with `heads`. When the geometry allows (plan Phase 5d-4),
+   `lower_gdn` instead emits the **head-loop** form — O(1) ops per layer
+   regardless of `heads` (the uop-ROM invariant; §5.2's loop op). The
+   gate: `CacheMode::Single` (a cached GDN's per-head persistent states
+   don't fit one shared loop state), `d_h % beat == 0` (beat =
+   `dma_bus_bits/8` — the packed stream's stride equals `cols`, so the
+   frame step and the golden's row base agree), and every projection /
+   recurrence matmul a single tile (`d <= pe_cols`,
+   `d <= min(pe_rows, a/w slice depth)`, `m <= min(pe_rows, a/c slice
+   depth)`). **Loop 1** (count = heads; streams = the packed
+   `q8`/`k8n`/`v8`/`o8` — `(heads·R, d_h)` regions, `R = max(m, d)`,
+   head `h` owning rows `[h·R, h·R+m)` — at `row_advance = R`,
+   `weight_off_step = d_h`) carries pass A: the per-head projections
+   with their stepping W-loads (`b_off = 0` — the frame steps the head
+   block at the region's block pitch `B = R·d_h`, which the plan pads
+   the HeadSliced weight regions to; the golden accumulates `h·d_h` into
+   `b_off_extra`), the k̂ chain, the whole-block stream write-backs,
+   and the nested time `Loop` above (the packed streams at
+   `row_advance = 1` ride both frames: row base `h·R + t`). The per-head
+   state `S` is ONE shared tensor: the nested level's one-shot zero
+   A-load re-zeros it per head iteration, and its region is never
+   written (the zero A-load reads zeros every pass — the golden resets
+   the state to unproduced per enclosing iteration, the state scan
+   above). The pass-A `x` operand rides the in-body iteration-invariant
+   A-load (§5.2's plain-read path — re-loaded per head; the time loop
+   clobbers its row-0 window). **Loop 2** (count = heads; stream = the
+   packed `o8` at `row_advance = R`, `weight_off_step = d_h`) carries
+   pass B alone — the single matmul `Y += o8_h·Wo[:, h·d_h..]` with the
+   resident accumulator `Y` (`zero_acc = false`, the pre-frame zero
+   C-load one-shot). The two loops are forced by the hardware: the
+   compute pairs are pinned (A0↔C0, A1↔C1) and a resident
+   accumulator's C tenant cannot survive a second body matmul on its
+   bank (§5.2's single-matmul resident check) — pass B's pair must stay
+   clean, so pass A lives in its own loop.
 - `Relu2FFN{m,n,k}` (BitNet-style; in: m×k, out: m×k) -> 5 ops:
   `H32 = X·W_up` (m×n×k), `ScaleShift(shift_to_bits(k,8))` -> Int8 `h8`
   (in place on C), `Vec Relu2` in place on the same C region (the
@@ -1774,7 +1809,12 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    compute's zero-acc flag clears so the C bank's RMW-add branch carries
    (plan Phase 5d-2); a nested level or a multi-matmul body bails),
    with an A8 `a` and a **stream** or **weight** `b`: a non-stream A is
-   a resident full bank tenant at row 0 (direct use); a **stream** A
+   a resident full bank tenant at row 0 (direct use) — or, plan Phase
+   5d-4 (the looped GDN's `x`), a **plain-read** body tensor whose
+   region the one-shot staged: the in-body iteration-invariant A-load
+   (mask `DMA_FRAME_STEP_NONE` — the region address steps with no
+   frame) re-loads it at row 0 every iteration, the body clobbering its
+   row-0 window (the nested time loop's state sits there); a **stream** A
    (plan Phase 5d-3 — the GDN pass B `o8` read-back) in-frame A-loads
    its `m` whole region rows (`k = cols`, beat-aligned region:
    `cols == stride`) at bank row 0 of the matmul's compute pair; a
@@ -1786,9 +1826,12 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    streams' step: one delta per frame; an A8 re-pack B would need an
    in-frame A-load and a column-stream B bails — the k-tiled body
    matmul lands with Phase 3c); a body `Vec` is
-   `ScaleShift`/`Add`/`Sub`/`Extend`/`Scale`/`RoPE` only (the
-   strip-scheduled kinds are unrollable only outside a frame) and
-   `vec_fit`-bounded. A body `RoPE` (the head loop) is in place
+   `ScaleShift`/`Add`/`Sub`/`Extend`/`Scale`/`RoPE`/`L2Norm` only (the
+   other strip-scheduled kinds are unrollable only outside a frame) and
+   `vec_fit`-bounded; the body `L2Norm` (plan Phase 5d-4 — the looped
+   GDN's k̂ row norm) is in place on C (`out == in1`) and single-strip
+   (`n <= pe_cols`): the pipe runs the row-scale divider internally, the
+   same single-strip form as the top-level path. A body `RoPE` (the head loop) is in place
    (`in1 == in2 == out`), rotates its column stream's (m, n) head
    block at the iteration-0 column 0 (`off1 = off_out = 0` — the
    column offset rides the frame stepping, `col_advance`), and bails
@@ -1797,8 +1840,15 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    RoPE lands with the Phase 5/6 bank design). **Pre-loop one-shots**
    (first-use order): each stream read is staged (an A-store of a resident
    tenant, if any) and its bank copy dropped — a bank-resident row cannot
-   advance with the frame; the per-iteration stream DMAs read the region.
-   **State detection:** a body `A8` READ that is produced nowhere — not a
+   advance with the frame; the per-iteration stream DMAs read the
+   region. A level-0 loop then drops its **dead tenants** — a tenant no
+   op at or after the loop references, recursing into the body
+   (`referenced_from`, stricter than the top-level `last_use`): its rows
+   are free for the loop's placements, and dead means dead — no lazy
+   A-store. The dead check is stream-aware for loops: a body-internal
+   tensor (no top-level reference) is dead at its enclosing loop, so a
+   nested eviction drops it store-free instead of A-storing dead body
+   data inside the frame. **State detection:** a body `A8` READ that is produced nowhere — not a
    top-level input/output, not a stream, and not written by an *earlier*
    body op (body order — a tensor the body re-writes in place, like the
    decayed state, still counts, its first use being the read) — is the
@@ -1810,10 +1860,12 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    intermediates (row 0 of the other) need row 0, the scheduler first
    frees the state's row-0 window `[0, rows+cols)` in **both** A-banks
    (an `evict_a_range`): a live, full, *unstaged* tenant blocking it (a
-   pinned residual, or the loop's own input — full at wide geometries,
-   partial and non-blocking at narrow ones) is A-stored off-chip and
-   re-loaded by its later consumers; staged/partial/dead tenants clear
-   store-free. **Body
+   pinned residual — full at wide geometries, partial and non-blocking
+   at narrow ones) is A-stored off-chip and re-loaded by its later
+   consumers; staged/partial/dead tenants clear store-free — the loop's
+   own body-read input (`x`: no top-level reference, dead at the loop)
+   is one of the latter — its staged region is canonical and the
+   in-body A-load re-reads it every iteration. **Body
    emission** (iteration-0 addresses): a body `MatMul` uses its A tenant
    directly at row 0 in the A bank's own compute pair (a **stream** A —
    plan Phase 5d-3 — in-frame A-loads its `m` whole region rows at row
@@ -2133,7 +2185,12 @@ quantization/normalization chain uops, the loop prelude: three stream
 A-stores + the state zero A-load = `4`, the rolled body `16·m` (5 DMAs +
 3 computes + 8 vec per step), the `LOOP_BEGIN`/`END` frame = `2`, the
 pass-B matmul `3·wsub`, the wide-Y C-strip `y_c_nops = (2·heads−1)·m_tiles·n_tiles`
-when `d > pe_cols`, and the final `y8` SS = `1`);
+when `d > pe_cols`, and the final `y8` SS = `1`). The GDN formula counts
+uop EXECUTIONS of the standard (unrolled) lowering — a frame's body runs
+`count` times, so the gated head-loop form (doc §5.1, plan Phase 5d-4)
+has the same execution count; its uop ROM, however, is O(1) per layer
+(one body per loop, not one per head), which is what `uop_rom_report`
+sizes (the O(layers) invariant);
 standalone RoPE: `3·heads`; ResidualAdd: `3` (A-load both, add,
 A-store); ResidualSave: `0`) — A-load/W-load/compute per sub-tile,
 plus the program frame). The model total is `Σ over layers`;
