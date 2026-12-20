@@ -195,14 +195,22 @@ pub struct StreamSpec {
 /// columns within the region rows, its view being the (m, n) column
 /// block at that column of every row):
 ///
-/// - a body `MatMul` `a`/`b` operand: `A[i][j] = slice[i·k + j]` /
-///   `B[i][j] = slice[i·n + j]` (`m·k`/`k·n` must equal the region's
-///   `cols`); the `c` output can never be a stream (the C write addresses
-///   bank (0,0) and cannot advance per iteration);
-/// - a body `Vec` `in1`/`in2`/`out` operand: the op's `m·n` region is the
-///   slice (`m·n` must equal `cols`) — for a column stream the op's `n`
-///   must equal `col_advance` and the view is the column block at
-///   `t · col_advance` of every region row;
+/// - a body `MatMul` `b` operand: `B[i][j] = slice[i·n + j]` (`k·n` must
+///   equal the region's `cols`); a stream `a` (plan Phase 5d-3 — the GDN
+///   pass B `o8` read-back) instead reads `m` whole region rows as its
+///   (m, k) view (`k` must equal `cols`, beat-aligned region), the
+///   scheduler A-loading them in-frame at bank row 0; the `c` output can
+///   never be a stream (the C write addresses bank (0,0) and cannot
+///   advance per iteration);
+/// - a body `Vec` `in1`/`in2` operand: the op's `m·n` region is the slice
+///   (`m·n` must equal `cols`) — for a column stream the op's `n` must
+///   equal `col_advance` and the view is the column block at
+///   `t · col_advance` of every region row; a stream `out` is the
+///   whole-block write-back (plan Phase 5d-3 — the GDN pass A
+///   write-back): `n = cols` with `m ≤ rows` (one A-store of `m` whole
+///   rows, beat-aligned region) or the single-row form `m·n = cols` —
+///   for a column stream the same `n = col_advance` column-block rule
+///   applies;
 /// - a body `MatMul` with a non-stream `c` is fresh every iteration (base
 ///   0, zero-accumulate); accumulation is only within one iteration
 ///   (there is no C zero-init between iterations, doc §5.2);

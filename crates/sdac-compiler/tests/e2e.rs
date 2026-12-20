@@ -873,6 +873,100 @@ fn resident_acc_program() -> Program {
     Program::single("resident-acc-e2e", 7, tensors, vec![loop_op], 0, 4)
 }
 
+/// A whole-block stream loop (plan Phase 5d-3 — the head-like loop shape,
+/// minimally): a head-like loop (count 2, streams `x`/`o` at `row_advance
+/// 2`) whose body matmul reads the streamed `x` as a whole (2 x 8) block —
+/// a stream A, in-frame A-load (`k` = the region width) — and whose
+/// ScaleShift writes the quantized product back to `o` as a whole (2 x 8)
+/// block (one A-store, `n` = the region width).
+///
+/// The harness run must match the golden bit for bit: the A-load and the
+/// A-store ride the frame at its uniform delta (row_advance · stride = 16),
+/// and the golden's row base (row_advance · cols) agrees — the region is
+/// beat-aligned (cols == stride, the whole-block rule).
+#[test]
+fn e2e_whole_block_stream_loop_bit_exact() -> Result<()> {
+    let c = cfg();
+    let p = whole_block_program();
+    let plan = build_plan(&p, &c)?;
+    let sched = schedule(&p, &plan, &c)?;
+    let ext_len = ((plan.total_bytes as usize) + 63) & !63;
+    let mut h = Harness::new(&c, sched.uops.len() as u32, ext_len)?;
+    fill_ext(&mut h.ext, &p, &plan)?;
+    h.load_program(&sched.uops)?;
+    h.run_single_pass(0, sched.subroutines[1].start_pc, 1_000_000)?;
+    let golden = golden_run_seeded(&p, &c)?;
+    check_output(&h, &p, &c, &golden)
+}
+
+/// The whole-block program the e2e test runs (mirrors the scheduler unit
+/// test's `whole_block_program`): `x` (4 x 8, the model input) streams
+/// whole (2 x 8) blocks at `row_advance 2`; `w` (8 x 8) is the static
+/// weight; `c` (2 x 8, C) is the fresh body output; `o` (4 x 8, the
+/// output) receives the quantized blocks via whole-block write-back.
+fn whole_block_program() -> Program {
+    let tensors = vec![
+        Tensor::new(0, "x", 4, 8, 8, Domain::A8),
+        Tensor::new(1, "w", 8, 8, 8, Domain::W),
+        Tensor::new(2, "c", 2, 8, 32, Domain::C),
+        Tensor::new(3, "o", 4, 8, 8, Domain::A8),
+    ];
+    let body = vec![
+        // c = x_block · w (stream A: the in-frame A-load of the (2, 8)
+        // block)
+        PrimOp::MatMul(MatMul {
+            a: 0,
+            b: 1,
+            c: 2,
+            m: 2,
+            n: 8,
+            k: 8,
+            a_off: 0,
+            b_off: 0,
+            c_off: 0,
+            weight: Precision::Int8,
+            zero_acc: true,
+        }),
+        // o_block = quantize(c) (the whole-block write-back)
+        PrimOp::Vec(VecOp {
+            kind: VecKind::ScaleShift,
+            in1: 2,
+            in2: NO_TENSOR,
+            out: 3,
+            m: 2,
+            n: 8,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+            in1_bits: 32,
+            in2_bits: 0,
+            out_bits: 8,
+            pos: 0,
+            kv_mask: false,
+        }),
+    ];
+    let loop_op = PrimOp::Loop {
+        count: 2,
+        streams: vec![
+            StreamSpec {
+                tensor: 0,
+                row_advance: 2,
+                col_advance: 0,
+            },
+            StreamSpec {
+                tensor: 3,
+                row_advance: 2,
+                col_advance: 0,
+            },
+        ],
+        weight_off_step: 0,
+        body,
+    };
+    // x (0) is the model input (staged); o (3) is the output.
+    Program::single("whole-block-e2e", 7, tensors, vec![loop_op], 0, 3)
+}
+
 /// The nested-state program the e2e test runs (mirrors the scheduler unit
 /// test's `nested_state_program`): `x` (4 x 8, the model input) and `y`
 /// (4 x 8, the output) stream at both levels; `s` (1 x 8) is the inner

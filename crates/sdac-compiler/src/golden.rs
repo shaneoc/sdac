@@ -875,6 +875,12 @@ fn stream_addr(bases: &[StreamAddr], tensor: u32) -> Option<&StreamAddr> {
 /// cached GDN's persisted state — the contents a previous step stored), or
 /// zero when the tensor was never produced (the scheduler's one-time zero
 /// A-load of the loop state, doc §5.2).
+///
+/// `whole_rows`: a row-stream read of `m` WHOLE region rows (the body
+/// matmul's stream A, plan Phase 5d-3) — the view width `n` must be the
+/// region's `cols` (the scheduler's stream-A rule); every other read keeps
+/// the single-region-row rule `m·n == cols` (the view is one region row
+/// re-shaped).
 #[allow(clippy::too_many_arguments)] // one parameter per body-operand field
 fn body_view(
     program: &Program,
@@ -885,6 +891,7 @@ fn body_view(
     tensor: u32,
     m: u32,
     n: u32,
+    whole_rows: bool,
     what: &str,
 ) -> Result<Vec<i32>> {
     if let Some(s) = stream_addr(bases, tensor) {
@@ -919,15 +926,35 @@ fn body_view(
             }
             return Ok(v);
         }
-        ensure!(
-            m * n == region.cols,
-            "loop {what} stream tensor `{}` ({:?}) re-shaped to ({m} x {n}): the \
-             region's {cols}-wide row holds the op's m·n = {mn} elements",
-            region.name,
-            region.domain,
-            cols = region.cols,
-            mn = m * n
-        );
+        if whole_rows {
+            // The matmul's stream A (plan Phase 5d-3): m whole region
+            // rows — the view width is the region's cols (the scheduler's
+            // stream-A rule; the flat slice below is the same either way).
+            ensure!(
+                n == region.cols,
+                "loop {what} stream tensor `{}` ({:?}) reads ({m} x {n}) whole region \
+                 rows — the view width n must equal the region's {cols}",
+                region.name,
+                region.domain,
+                cols = region.cols
+            );
+            ensure!(
+                m <= region.rows,
+                "loop {what} stream tensor `{}` ({m} rows) exceeds the region's {} rows",
+                region.name,
+                region.rows
+            );
+        } else {
+            ensure!(
+                m * n == region.cols,
+                "loop {what} stream tensor `{}` ({:?}) re-shaped to ({m} x {n}): the \
+                 region's {cols}-wide row holds the op's m·n = {mn} elements",
+                region.name,
+                region.domain,
+                cols = region.cols,
+                mn = m * n
+            );
+        }
         let base = s.row as usize * region.cols as usize;
         Ok(d[base..base + (m * n) as usize].to_vec())
     } else {
@@ -1083,7 +1110,7 @@ fn run_body_op(
                 "loop op {i}.{j}: a body matmul's C output cannot be a stream"
             );
             let a = body_view(
-                program, plan, ext, data, bases, mm.a, mm.m, mm.k, "matmul A",
+                program, plan, ext, data, bases, mm.a, mm.m, mm.k, true, "matmul A",
             )?;
             let b = if program.tensor(mm.b)?.domain == Domain::W {
                 // The off-chip block (tensor, b_off + the enclosing
@@ -1092,7 +1119,7 @@ fn run_body_op(
                 weight_block_from_ext(plan, ext, mm.b, mm.b_off + b_off_extra, mm.weight)?
             } else {
                 body_view(
-                    program, plan, ext, data, bases, mm.b, mm.k, mm.n, "matmul B",
+                    program, plan, ext, data, bases, mm.b, mm.k, mm.n, false, "matmul B",
                 )?
             };
             // A body matmul with a non-stream C is fresh every iteration
@@ -1120,9 +1147,15 @@ fn run_body_op(
             data[mm.c as usize] = Some(c);
         }
         PrimOp::Vec(v) => {
-            let in1 = body_view(program, plan, ext, data, bases, v.in1, v.m, v.n, "vec in1")?;
+            let in1 = body_view(
+                program, plan, ext, data, bases, v.in1, v.m, v.n, false, "vec in1",
+            )?;
             let in2 = (v.in2 != crate::program::NO_TENSOR)
-                .then(|| body_view(program, plan, ext, data, bases, v.in2, v.m, v.n, "vec in2"))
+                .then(|| {
+                    body_view(
+                        program, plan, ext, data, bases, v.in2, v.m, v.n, false, "vec in2",
+                    )
+                })
                 .transpose()?;
             let o = vec_compute(
                 program,
@@ -1139,10 +1172,11 @@ fn run_body_op(
             if let Some(s) = stream_addr(bases, v.out) {
                 // Stream write-back: this iteration's slice of the region
                 // (the region starts zero — the off-chip A/CSlot fill —
-                // and the loop stores every row): a row stream's flat row
-                // slice, a column stream's per-row column block (the RoPE
-                // in-place rotation merges into the full tensor's other
-                // columns).
+                // and the loop stores every row): a row stream's flat
+                // slice (one region row, or — the whole-block write-back,
+                // plan Phase 5d-3 — m whole rows), a column stream's
+                // per-row column block (the RoPE in-place rotation merges
+                // into the full tensor's other columns).
                 let region = program.tensor(v.out)?;
                 let d = data[v.out as usize]
                     .get_or_insert_with(|| vec![0i32; (region.rows * region.cols) as usize]);
@@ -1167,6 +1201,16 @@ fn run_body_op(
                     }
                 } else {
                     let base = s.row as usize * region.cols as usize;
+                    ensure!(
+                        base + o.len() <= (region.rows * region.cols) as usize,
+                        "loop op {i}.{j}: stream `{}` write-back of {} elements at \
+                         region row {} exceeds the ({}, {}) region",
+                        region.name,
+                        o.len(),
+                        s.row,
+                        region.rows,
+                        region.cols
+                    );
                     d[base..base + o.len()].copy_from_slice(&o);
                 }
             } else {

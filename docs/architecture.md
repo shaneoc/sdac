@@ -1408,8 +1408,12 @@ evictions). In-place ops use `out == in1`. Lowerings:
   the Int8 `y8` output. `PrimOp::Loop` stream semantics: each stream
   tensor is a `count × cols` A8 region whose row `t` is a flat `cols`-
   element slice, re-shaped by the consuming body op (a body `MatMul`
-  operand re-shapes to `m·k`/`k·n`; a body `Vec` operand requires
-  `m·n == cols`); a body `MatMul` `c` can never be a stream (the C write
+  operand re-shapes to `m·k`/`k·n` — a stream A reads `m` whole region
+  rows, `k = cols`, plan Phase 5d-3; a body `Vec` READ operand requires
+  `m·n == cols`; a body `Vec` stream OUT is the whole-block write-back,
+  `n = cols` with `m ≤ rows` — one A-store of `m` whole rows — or the
+  single-row form `m·n == cols`); a body `MatMul` `c` can never be a
+  stream (the C write
   addresses bank (0,0) and cannot advance per iteration); a body `MatMul`
   with a non-stream `c` is fresh every iteration (zero-accumulation,
   doc §5.2). `Program::flatten_ops` (DFS pre-order: a `Loop` op, then its
@@ -1769,9 +1773,13 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    a pre-frame one-shot C-load zero-initializes its bank tenant, the
    compute's zero-acc flag clears so the C bank's RMW-add branch carries
    (plan Phase 5d-2); a nested level or a multi-matmul body bails),
-   with an A8 `a`
-   and a **stream** or **weight** `b`: a stream B is W-loaded per
-   iteration from its region row (the frame steps it); a W-domain B is
+   with an A8 `a` and a **stream** or **weight** `b`: a non-stream A is
+   a resident full bank tenant at row 0 (direct use); a **stream** A
+   (plan Phase 5d-3 — the GDN pass B `o8` read-back) in-frame A-loads
+   its `m` whole region rows (`k = cols`, beat-aligned region:
+   `cols == stride`) at bank row 0 of the matmul's compute pair; a
+   stream B is W-loaded per iteration from its region row (the frame
+   steps it); a W-domain B is
    W-loaded per iteration from the block at `block_addr(b_off)` — a
    `weight_off_step ≠ 0` level's head blocks step at the region's block
    pitch, riding the stepping frame (the W-load's step equals the
@@ -1807,14 +1815,18 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    re-loaded by its later consumers; staged/partial/dead tenants clear
    store-free. **Body
    emission** (iteration-0 addresses): a body `MatMul` uses its A tenant
-   directly at row 0 in the A bank's own compute pair, W-loads the stream
+   directly at row 0 in the A bank's own compute pair (a **stream** A —
+   plan Phase 5d-3 — in-frame A-loads its `m` whole region rows at row
+   0, the frame stepping the region address), W-loads the stream
    B row per iteration (one region row re-shaped to (k, n): bank row `i`
    takes bytes `[i·n, i·n+n)` — stride `n`), and zero-accumulates the C
    (fresh every iteration); a body `ScaleShift` reads the src C bank and
    writes the A dst — an A tenant of the same tensor already resident is
    **overwritten in place** (the state's decay write-back) with no new
    placement, and a *stream* out is always a partial tenant A-stored per
-   iteration (its bank rows packed into region row `t`); `Add`/`Sub` are
+   iteration (its bank rows packed into region row `t` — or, the
+   whole-block write-back (plan Phase 5d-3), `m` whole rows packed
+   contiguously into `m·cols` bytes); `Add`/`Sub` are
    in place (`out == in2`, the resident state) with `in1` either a stream
    (A-loaded per iteration into the src A bank, co-located *above* the
    dst tenant — the two A banks must differ) or a body-produced bank
@@ -1927,8 +1939,11 @@ blocks unpacked at the tensor's precision, HeadSliced blocks at their
 what every e2e test compares against bit-for-bit. A `PrimOp::Loop` runs
 its `body` `count` times, re-shaping each stream tensor's region row `t`
 (a flat `cols`-element slice) into the consuming op's view (a body
-`MatMul` operand to `m·k`/`k·n`, a body `Vec` operand to `m·n`, both
-required to equal `cols`). Two loop rules keep the golden in lock-step
+`MatMul` operand to `m·k`/`k·n` — a stream A reads `m` whole region
+rows, `k = cols`, plan Phase 5d-3 — a body `Vec` READ operand to `m·n`,
+required to equal `cols`; a body `Vec` stream OUT writes the whole
+block, `n = cols`, or the single-row form). Two loop rules keep the
+golden in lock-step
 with the scheduler's frame: (1) a body `MatMul` with a **non-stream** `c`
 is **fresh every iteration** — the interpreter resets the C output before
 each iteration's body (the zero-accumulation contract, doc §5.2; the

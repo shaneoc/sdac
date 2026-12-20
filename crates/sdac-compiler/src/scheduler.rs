@@ -1828,10 +1828,13 @@ impl<'a> Ctx<'a> {
     ///
     /// The body class (each body op validated before anything emits):
     /// - `MatMul`: a single (m,n,k) tile with zero offsets, an A8 `a` that
-    ///   is a full bank tenant at row 0 (the state or a body-produced A8
-    ///   tensor — a body A-load of a non-stream region cannot ride the
-    ///   frame: its address would step per iteration), a *stream* or
-    ///   **weight** `b` (a stream B is W-loaded per iteration from its
+    ///   is either a full bank tenant at row 0 (the state or a top-level
+    ///   resident — a body A-load of a non-stream region cannot ride the
+    ///   frame: its address would step per iteration) or a **stream**
+    ///   (plan Phase 5d-3 — the GDN pass B `o8` read-back): the in-frame
+    ///   A-load reads its `m` whole region rows (`k = cols`, beat-aligned
+    ///   region: `cols == stride`) at bank row 0 of the compute pair; a
+    ///   *stream* or **weight** `b` (a stream B is W-loaded per iteration from its
     ///   region row, the frame stepping it; a W-domain B from the block at
     ///   `block_addr(b_off)`, riding the stepping `weight_off_step` level's
     ///   frame at the region's block pitch — an A8 re-pack B would need an
@@ -1842,7 +1845,9 @@ impl<'a> Ctx<'a> {
     ///   level-0 one-shot zero C-load below and the compute's zero-acc
     ///   flag clears. A nested level or a multi-matmul body bails);
     /// - `Vec`: single-shot in-bank `ScaleShift` (C in -> A8 out; a stream
-    ///   out is A-stored per iteration; an out that is already a bank tenant
+    ///   out is A-stored per iteration — one region row, or the whole-block
+    ///   write-back (plan Phase 5d-3), `m` whole rows in one A-store; an
+    ///   out that is already a bank tenant
     ///   is overwritten in place — the loop state's decay write-back),
     ///   `Add`/`Sub` (in1 a stream — its row is A-loaded co-located above
     ///   the src bank's live tenants — or a bank tenant read in place,
@@ -2045,6 +2050,48 @@ impl<'a> Ctx<'a> {
                         self.program.tensor(mm.a)?.domain == Domain::A8,
                         "op {i}.{j}: a body matmul's A operand must be A8"
                     );
+                    // A stream A (plan Phase 5d-3 — the GDN pass B `o8`
+                    // read-back): the in-frame A-load reads the stream's
+                    // mm.m whole region rows as the (m, k) A view — k must
+                    // be the region width, and the region must be
+                    // beat-aligned (cols == stride) so the frame step
+                    // (row_advance x stride) agrees with the golden's row
+                    // base (row_advance x cols).
+                    if is_stream(mm.a) {
+                        let ra = self.plan.region(mm.a).ok_or_else(|| {
+                            anyhow!("op {i}.{j}: the stream A tensor {} has no region", mm.a)
+                        })?;
+                        let spec = streams
+                            .iter()
+                            .find(|s| s.tensor == mm.a)
+                            .ok_or_else(|| anyhow!("op {i}.{j}: stream A has no spec"))?;
+                        ensure!(
+                            spec.col_advance == 0,
+                            "op {i}.{j}: a body matmul's A operand cannot be a column \
+                             stream — the in-frame A-load reads whole region rows"
+                        );
+                        let a_name = self.program.tensor(mm.a)?.name.clone();
+                        ensure!(
+                            mm.k == ra.cols,
+                            "op {i}.{j}: the body matmul's stream A `{}` ({} cols) reads \
+                             {} whole region rows as its ({} x {}) A view — k must equal \
+                             the region width",
+                            a_name,
+                            ra.cols,
+                            mm.m,
+                            mm.m,
+                            mm.k
+                        );
+                        ensure!(
+                            ra.stride == ra.cols,
+                            "op {i}.{j}: the stream A `{}` has a padded region (stride {} \
+                             != cols {}) — the frame step (row_advance x stride) and the \
+                             golden's row base (row_advance x cols) must agree",
+                            a_name,
+                            ra.stride,
+                            ra.cols
+                        );
+                    }
                     if self.program.tensor(mm.b)?.domain == Domain::W {
                         // A W-domain B: the W-load reads the loop-stepped
                         // head block (block_addr(b_off), riding the
@@ -2141,6 +2188,44 @@ impl<'a> Ctx<'a> {
                                     r.rows,
                                     r.cols
                                 );
+                            } else if t == v.out {
+                                // A stream OUT (plan Phase 5d-3 — the GDN
+                                // pass A whole-block write-back): the op's
+                                // (m, n) view is either the legacy
+                                // single-region-row reshape (m·n == cols)
+                                // or — when it spans more than one region
+                                // row — n == cols (m whole rows, stored in
+                                // ONE A-store; the bank rows pack
+                                // contiguously, stride n). The whole-block
+                                // form needs a beat-aligned region
+                                // (cols == stride) so the frame step
+                                // (row_advance x stride) agrees with the
+                                // golden's row base (row_advance x cols).
+                                if v.m * v.n != r.cols {
+                                    let out_name = self.program.tensor(t)?.name.clone();
+                                    ensure!(
+                                        v.n == r.cols && v.m <= r.rows,
+                                        "op {i}.{j}: body stream tensor `{}` ({} cols) \
+                                         write-back view {}x{} — either m·n = the region \
+                                         row or n = the region width (m whole rows, \
+                                         m <= {})",
+                                        out_name,
+                                        r.cols,
+                                        v.m,
+                                        v.n,
+                                        r.rows
+                                    );
+                                    ensure!(
+                                        r.stride == r.cols,
+                                        "op {i}.{j}: the whole-block write-back of stream \
+                                         `{}` needs cols == stride ({} != {}) — the frame \
+                                         step (row_advance x stride) and the golden's row \
+                                         base (row_advance x cols) must agree",
+                                        out_name,
+                                        r.stride,
+                                        r.cols
+                                    );
+                                }
                             } else {
                                 ensure!(
                                     v.m * v.n == r.cols,
@@ -2473,9 +2558,9 @@ impl<'a> Ctx<'a> {
                 Some((b, true, 0)) => b,
                 _ => bail!(
                     "op {i}.{j}: the resident accumulator's A operand `{}` is not \
-                     a full bank tenant at row 0 before the loop — a body-produced \
-                     A would need in-frame placement (the stream-A A-load lands \
-                     with Phase 5d-3)",
+                     a full bank tenant at row 0 before the loop — a stream-A or \
+                     body-produced A for a resident accumulator (the C-load bank \
+                     pairing) lands with the GDN lowering (Phase 5d-4)",
                     self.program.tensor(mm.a)?.name
                 ),
             };
@@ -2521,7 +2606,9 @@ impl<'a> Ctx<'a> {
         let mut body_uops = Body::new();
         for (j, b) in body.iter().enumerate() {
             match b {
-                PrimOp::MatMul(mm) => self.body_matmul(i, j, mm, &mut body_uops, &all_frames)?,
+                PrimOp::MatMul(mm) => {
+                    self.body_matmul(i, j, mm, &mut body_uops, streams, &all_frames)?
+                }
                 PrimOp::Vec(v) => self.body_vec(i, j, v, &mut body_uops, streams, &all_frames)?,
                 PrimOp::Loop { .. } => {
                     // The nested level frames recursively: its one-shots
@@ -2595,9 +2682,13 @@ impl<'a> Ctx<'a> {
         self.loop_body(i, op, &[], 0).map(|_| ())
     }
 
-    /// One body `MatMul` (doc §5.2): the A operand must be a full tenant at
-    /// bank row 0 (direct use — no A-load inside the frame); the compute
-    /// pair is the A bank's own pair; the stream B is W-loaded per
+    /// One body `MatMul` (doc §5.2): the A operand is either a full tenant
+    /// at bank row 0 (direct use — no A-load inside the frame) or a
+    /// **stream** (plan Phase 5d-3 — the GDN pass B `o8` read-back): the
+    /// in-frame A-load reads its `m` whole region rows (`k = cols`,
+    /// beat-aligned: `cols == stride`) at bank row 0 of the compute pair;
+    /// the compute pair is the A bank's own pair; the stream B is
+    /// W-loaded per
     /// iteration (one region row re-shaped to (k, n): row `i` of the bank
     /// takes slice bytes `[i*n, i*n+n)` — stride `n` in the region); the C
     /// zero-accumulates (fresh every iteration) — except a resident
@@ -2612,22 +2703,65 @@ impl<'a> Ctx<'a> {
         j: usize,
         mm: &MatMul,
         body: &mut Body,
+        streams: &[StreamSpec],
         frames: &[FrameCtx],
     ) -> Result<()> {
         let a_t = self.program.tensor(mm.a)?;
-        let (a_bank, a_off) = match self.bank_of_a(mm.a) {
-            Some((b, true, off)) => (b, off),
-            _ => bail!(
-                "op {i}.{j}: the body matmul A tensor `{}` is not a full bank tenant at \
-                 row 0 — a body A-load of a non-stream region cannot ride the loop frame",
-                a_t.name
-            ),
+        let a_name = a_t.name.clone();
+        let (a_bank, a_off) = if streams.iter().any(|s| s.tensor == mm.a) {
+            // A stream A (plan Phase 5d-3 — the GDN pass B `o8`
+            // read-back): the in-frame A-load reads the stream's mm.m
+            // whole region rows (validated: k == cols, beat-aligned) from
+            // the frame-stepped address into bank row 0 — this matmul's
+            // compute pair. No eviction: a tenant evicted from inside the
+            // frame would re-issue its A-store every iteration, so the
+            // load needs a bank whose row-0 window [0, m) is free. The
+            // frame classification steps the load with the stream's
+            // levels (the golden's row base agrees — cols == stride).
+            let a_region = self.plan.region(mm.a).ok_or_else(|| {
+                anyhow!("op {i}.{j}: the stream A tensor `{}` has no region", a_name)
+            })?;
+            let bank = [BANK_A0, BANK_A1]
+                .into_iter()
+                .find(|&b| self.a_first_fit(b, mm.m) == Some(0))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "op {i}.{j}: no A bank can hold the stream A-load of `{}` at row 0 \
+                         ({} rows) — the row-0 A-operand window is occupied",
+                        a_name,
+                        mm.m
+                    )
+                })?;
+            let (mask, rides) = classify_dma(frames, mm.a, a_region.stride);
+            body.dma(
+                MicroOp::dma_load_shape(
+                    bank,
+                    a_region.ext_addr,
+                    mm.m as u16,
+                    mm.k as u16,
+                    a_region.stride as u16,
+                )
+                .with_row_off_a(0),
+                mask,
+                rides,
+            );
+            self.upsert_a_tenant(bank, mm.a, false, 0, mm.m);
+            (bank, 0)
+        } else {
+            match self.bank_of_a(mm.a) {
+                Some((b, true, off)) => (b, off),
+                _ => bail!(
+                    "op {i}.{j}: the body matmul A tensor `{}` is not a full bank tenant at \
+                     row 0 — a body A-load of a non-stream region cannot ride the loop frame",
+                    a_name
+                ),
+            }
         };
         ensure!(
             a_off == 0,
             "op {i}.{j}: the body matmul A tenant `{}` sits at row {a_off} — the body \
              matmul reads its A operand at bank row 0",
-            a_t.name
+            a_name
         );
         // The compute pair of the A bank. A resident accumulator
         // (`zero_acc = false`, plan Phase 5d-2): its C tenant was pre-
@@ -6560,6 +6694,157 @@ mod tests {
         };
         // x (0) is the model input (staged); y (4) is the output.
         Program::single("resident-acc", 7, tensors, vec![loop_op], 0, 4)
+    }
+
+    /// The whole-block program the 5d-3 test schedules (and the e2e test
+    /// runs): a head-like loop (count 2, streams `x`/`o` at `row_advance
+    /// 2`) whose body matmul reads the streamed `x` as a whole (2 x 8)
+    /// block — a stream A, in-frame A-load (`k` = the region width) — and
+    /// whose ScaleShift writes the quantized product back to `o` as a
+    /// whole (2 x 8) block (one A-store, `n` = the region width).
+    fn whole_block_program() -> Program {
+        let tensors = vec![
+            Tensor::new(0, "x", 4, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 8, 8, 8, Domain::W),
+            Tensor::new(2, "c", 2, 8, 32, Domain::C),
+            Tensor::new(3, "o", 4, 8, 8, Domain::A8),
+        ];
+        let body = vec![
+            // c = x_block · w (stream A: the in-frame A-load of the
+            // (2, 8) block)
+            PrimOp::MatMul(MatMul {
+                a: 0,
+                b: 1,
+                c: 2,
+                m: 2,
+                n: 8,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+                zero_acc: true,
+            }),
+            // o_block = quantize(c) (the whole-block write-back)
+            PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1: 2,
+                in2: NO_TENSOR,
+                out: 3,
+                m: 2,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: sdac_ir::fp::shift_to_bits(32, 8) as u8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            }),
+        ];
+        let loop_op = PrimOp::Loop {
+            count: 2,
+            streams: vec![
+                StreamSpec {
+                    tensor: 0,
+                    row_advance: 2,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: 3,
+                    row_advance: 2,
+                    col_advance: 0,
+                },
+            ],
+            weight_off_step: 0,
+            body,
+        };
+        // x (0) is the model input (staged); o (3) is the output.
+        Program::single("whole-block", 7, tensors, vec![loop_op], 0, 3)
+    }
+
+    /// Whole-block stream write-back + stream-A in-frame A-load (plan
+    /// Phase 5d-3): the head-like loop's body matmul A-loads the streamed
+    /// (2, 8) block at bank row 0 (one A-bank DmaLoad, 2 rows x 8 words),
+    /// and the ScaleShift A-stores the quantized (2, 8) block (one
+    /// A-bank DmaStore, 2 rows x 8 words). Both DMAs ride the frame at
+    /// its uniform delta = row_advance · stride = 16.
+    #[test]
+    fn whole_block_loop_body_schedulable() {
+        let p = whole_block_program();
+        let c = e2e_cfg();
+        let plan = build_plan(&p, &c).expect("plans");
+        let s = schedule(&p, &plan, &c).expect("schedules");
+        s.verify(&c).expect("legal");
+        let lb = (0..s.uops.len())
+            .find(|&i| s.uops[i].kind == UopKind::LoopBegin)
+            .expect("LOOP_BEGIN");
+        assert_eq!(s.uops[lb].len, 2, "trip count");
+        assert_eq!(
+            s.uops[lb].ext_addr, 16,
+            "frame delta = row_advance · stride = 2·8"
+        );
+        // The stream-A A-load: one A-bank DmaLoad, 2 rows x 8 words.
+        let a_loads: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| {
+                u.kind == UopKind::DmaLoad
+                    && (u.dst == BANK_A0 || u.dst == BANK_A1)
+                    && u.m_off == 2
+                    && u.n_off == 8
+            })
+            .collect();
+        assert_eq!(a_loads.len(), 1, "the one stream-A A-load: {:?}", s.uops);
+        // The whole-block A-store: one A-bank DmaStore, 2 rows x 8 words.
+        let a_stores: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| {
+                u.kind == UopKind::DmaStore
+                    && (u.src == BANK_A0 || u.src == BANK_A1)
+                    && u.m_off == 2
+                    && u.n_off == 8
+            })
+            .collect();
+        assert_eq!(
+            a_stores.len(),
+            1,
+            "the one whole-block A-store: {:?}",
+            s.uops
+        );
+        // The compute: (2, 8, 8), zero-accumulating (fresh C).
+        let comp = s
+            .uops
+            .iter()
+            .find(|u| u.kind == UopKind::ComputeTile)
+            .expect("compute");
+        assert_eq!((comp.m_t, comp.n_t, comp.k_t), (2, 8, 8));
+        assert_eq!(
+            comp.flags & sdac_ir::microcode::FLAG_ZERO_ACC,
+            sdac_ir::microcode::FLAG_ZERO_ACC
+        );
+    }
+
+    /// A stream-A body matmul whose `k` ≠ the region width bails: the
+    /// in-frame A-load reads whole region rows — the A view's width must
+    /// be the region's `cols`.
+    #[test]
+    fn stream_a_k_must_equal_region_width() {
+        let mut p = whole_block_program();
+        if let PrimOp::Loop { body, .. } = &mut p.subroutines[0].ops[0] {
+            match &mut body[0] {
+                PrimOp::MatMul(mm) => mm.k = 4,
+                _ => panic!("the body's first op is the matmul"),
+            }
+        }
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let err = schedule(&p, &plan, &e2e_cfg())
+            .expect_err("must bail")
+            .to_string();
+        assert!(err.contains("k must equal the region width"), "{err}");
     }
 
     /// A frame whose riders do not share one per-iteration byte step
