@@ -790,13 +790,21 @@ fn nested_state_window(
     body: &[PrimOp],
     streams: &[StreamSpec],
     top_produced: &std::collections::HashSet<u32>,
+    enclosing: &[u32],
 ) -> Result<u32> {
     let mut window = 0u32;
-    let state = loop_state_tensors(program, body, streams, top_produced)?;
+    let state = loop_state_tensors(program, body, streams, top_produced, enclosing)?;
     for &s in &state {
         let t = program.tensor(s)?;
         window = window.max(t.rows + t.cols);
     }
+    // The nested levels' scans exclude this level's streams too (a stream of
+    // an enclosing frame is frame-stepped real data, never zero state).
+    let enclosing_here: Vec<u32> = enclosing
+        .iter()
+        .copied()
+        .chain(streams.iter().map(|s| s.tensor))
+        .collect();
     for b in body {
         if let PrimOp::Loop {
             streams: nested_streams,
@@ -809,6 +817,7 @@ fn nested_state_window(
                 nested_body,
                 nested_streams,
                 top_produced,
+                &enclosing_here,
             )?);
         }
     }
@@ -826,11 +835,20 @@ fn nested_state_window(
 /// A nested level is opaque: its tensors (streams, state, body
 /// intermediates) are the inner level's concern — the inner scan runs on
 /// the inner body.
+///
+/// `enclosing` lists the stream tensors of the ENCLOSING frames (plan
+/// Phase 7b — the looped flash's packed `q8`): a stream of an enclosing
+/// level is frame-stepped into this body by the enclosing levels' streams,
+/// its region holding real (pre-loop-produced) data — never a zero-init
+/// state. Excluding them keeps the packed `q8` a plain region read (the
+/// golden's stream-base-threaded `body_view`) instead of a re-zeroed state
+/// tensor.
 pub(crate) fn loop_state_tensors(
     program: &Program,
     body: &[PrimOp],
     streams: &[StreamSpec],
     top_produced: &std::collections::HashSet<u32>,
+    enclosing: &[u32],
 ) -> Result<Vec<u32>> {
     let is_stream = |t: u32| streams.iter().any(|s| s.tensor == t);
     let mut state: Vec<u32> = Vec::new();
@@ -852,6 +870,7 @@ pub(crate) fn loop_state_tensors(
         };
         for &t in &a8_reads {
             if is_stream(t)
+                || enclosing.contains(&t)
                 || written.contains(&t)
                 || state.contains(&t)
                 || top_produced.contains(&t)
@@ -2279,9 +2298,19 @@ impl<'a> Ctx<'a> {
                     // initializes it, and the body matmul's compute
                     // accumulates into it (the RTL's SRAM RMW-add branch;
                     // the golden's carrying contract, doc §5.1). Level 0
-                    // only: a nested level's one-shot would re-zero per
-                    // enclosing iteration while the golden carries the
-                    // accumulator across every enclosing visit.
+                    // only for the zero C-load form: a nested level's
+                    // one-shot would re-zero per enclosing iteration while
+                    // the golden carries the accumulator across every
+                    // enclosing visit. The FLASH form (below) is the
+                    // exception — its one-shot is the RESET variant (no C
+                    // load), and the per-visit freshness the nesting needs
+                    // comes from the flash recurrence itself: the RESET uop
+                    // clears the pipe's row state at every (re-)entry, the
+                    // first tile's alpha = 0 rescale zeroes the accumulator
+                    // bank, and the golden mirrors both (the FlashNormalize
+                    // drops the row state after each query tile, so the next
+                    // visit's first FlashSoftmax starts at (i32::MIN, 0) and
+                    // its alpha = 0 rescale zeroes `data[o_acc]` in place).
                     // Single-matmul bodies: a second body matmul on the
                     // accumulator's C bank would clobber the tenant at
                     // runtime — the flash dual-bank form is the exception
@@ -2304,12 +2333,16 @@ impl<'a> Ctx<'a> {
                             if w.kind == VecKind::FlashSoftmax && w.in2 == mm.c)
                     });
                     ensure!(
-                        level == 0 || mm.zero_acc,
+                        level == 0 || mm.zero_acc || flash_consumer,
                         "op {i}.{j}: a nested resident accumulator \
                          (zero_acc = false) is not supported — the pre-frame \
                          zero C-load cannot run once per program at a nested \
                          level (the golden carries the accumulator across \
-                         the enclosing iterations)"
+                         the enclosing iterations). The flash form (a body \
+                         FlashSoftmax consumes the accumulator — the RESET \
+                         one-shot, plan Phase 7b) is the exception: its \
+                         per-visit freshness is the recurrence's own \
+                         (RESET + the first tile's alpha = 0 rescale)."
                     );
                     ensure!(
                         mm.zero_acc || body_mm_count == 1 || flash_consumer,
@@ -2344,11 +2377,30 @@ impl<'a> Ctx<'a> {
                         mm.n,
                         mm.k
                     );
-                    ensure!(
-                        mm.a_off == 0 && mm.c_off == 0,
-                        "op {i}.{j}: the loop body matmul offsets must be zero (the \
-                         tile reads/writes bank address (0,0))"
-                    );
+                    // A stream A of THIS level or an enclosing one (plan
+                    // Phase 7b — the looped flash's packed `q8`: the S
+                    // matmul's A rides the head frame and reads the query
+                    // tile's row window via `a_off`): the region row window
+                    // is checked against the region in the stream-A arm
+                    // below. Every other body matmul reads/writes bank
+                    // address (0,0) — the offsets stay zero.
+                    let a_stream = is_stream(mm.a)
+                        || all_frames
+                            .iter()
+                            .any(|f| f.streams.iter().any(|s| s.tensor == mm.a));
+                    if !a_stream {
+                        ensure!(
+                            mm.a_off == 0 && mm.c_off == 0,
+                            "op {i}.{j}: the loop body matmul offsets must be zero (the \
+                             tile reads/writes bank address (0,0))"
+                        );
+                    } else {
+                        ensure!(
+                            mm.c_off == 0,
+                            "op {i}.{j}: the loop body matmul C offset must be zero (the \
+                             tile writes bank address (0,0))"
+                        );
+                    }
                     ensure!(
                         !is_stream(mm.c),
                         "op {i}.{j}: a body matmul's C output cannot be a stream (the C \
@@ -2370,18 +2422,21 @@ impl<'a> Ctx<'a> {
                         "op {i}.{j}: a body matmul's A operand must be A8"
                     );
                     // A stream A (plan Phase 5d-3 — the GDN pass B `o8`
-                    // read-back): the in-frame A-load reads the stream's
-                    // mm.m whole region rows as the (m, k) A view — k must
-                    // be the region width, and the region must be
-                    // beat-aligned (cols == stride) so the frame step
-                    // (row_advance x stride) agrees with the golden's row
-                    // base (row_advance x cols).
-                    if is_stream(mm.a) {
+                    // read-back; plan Phase 7b — the looped flash's packed
+                    // `q8` riding the enclosing head frame): the in-frame
+                    // A-load reads the stream's mm.m whole region rows as the
+                    // (m, k) A view at the static row window `a_off` — k must
+                    // be the region width, the window must fit the region, and
+                    // the region must be beat-aligned (cols == stride) so the
+                    // frame step (row_advance x stride) agrees with the
+                    // golden's row base ((row_advance x iter + a_off) x cols).
+                    if a_stream {
                         let ra = self.plan.region(mm.a).ok_or_else(|| {
                             anyhow!("op {i}.{j}: the stream A tensor {} has no region", mm.a)
                         })?;
                         let spec = streams
                             .iter()
+                            .chain(all_frames.iter().flat_map(|f| f.streams.iter()))
                             .find(|s| s.tensor == mm.a)
                             .ok_or_else(|| anyhow!("op {i}.{j}: stream A has no spec"))?;
                         ensure!(
@@ -2400,6 +2455,15 @@ impl<'a> Ctx<'a> {
                             mm.m,
                             mm.m,
                             mm.k
+                        );
+                        ensure!(
+                            mm.a_off + mm.m <= ra.rows,
+                            "op {i}.{j}: the body matmul's stream A `{}` row window \
+                             [{}, {}) exceeds the region's {} rows",
+                            a_name,
+                            mm.a_off,
+                            mm.a_off + mm.m,
+                            ra.rows
                         );
                         ensure!(
                             ra.stride == ra.cols,
@@ -2496,10 +2560,12 @@ impl<'a> Ctx<'a> {
                                 | VecKind::Softmax
                                 | VecKind::Transpose
                                 | VecKind::FlashSoftmax
+                                | VecKind::FlashNormalize
                         ),
                         "op {i}.{j}: the loop body supports ScaleShift/Add/Sub/\
-                         Extend/Scale/RoPE/L2Norm/Softmax/Transpose/FlashSoftmax only \
-                         (the strip-scheduled kinds are unrollable only outside a frame)"
+                         Extend/Scale/RoPE/L2Norm/Softmax/Transpose/FlashSoftmax/\
+                         FlashNormalize only (the strip-scheduled kinds are \
+                         unrollable only outside a frame)"
                     );
                     vec_fit(v.kind, v.m, v.n, self.cfg)?;
                     // A stream operand: the op's (m, n) view is one region
@@ -2707,6 +2773,36 @@ impl<'a> Ctx<'a> {
                                 "op {i}.{j}: flash accumulator width {} exceeds the uop \
                                  ext_addr slot (8 bits)",
                                 self.program.tensor(v.in2)?.cols
+                            );
+                        }
+                        VecKind::FlashNormalize => {
+                            // The looped flash's per-query-tile normalization
+                            // (plan Phase 7b): a body op of the enclosing head
+                            // loop — in1 is the query tile's O_acc accumulator
+                            // (the resident C tenant the nested KV one-shot
+                            // registered; the pipe's held (m_i, l_i) row state
+                            // carries from the KV loop's last FlashSoftmax),
+                            // and the out is the packed o8 stream (the whole-
+                            // block write-back rule above: n == cols, m whole
+                            // rows, ONE per-tile A-store at the static `pos`
+                            // row window riding the head frame).
+                            ensure!(
+                                v.in2 == crate::program::NO_TENSOR,
+                                "op {i}.{j}: body FlashNormalize takes no in2"
+                            );
+                            ensure!(
+                                self.program.tensor(v.in1)?.domain == Domain::C,
+                                "op {i}.{j}: body FlashNormalize in1 must be C-domain \
+                                 (the O_acc accumulator)"
+                            );
+                            ensure!(
+                                self.program.tensor(v.out)?.domain == Domain::A8,
+                                "op {i}.{j}: body FlashNormalize out must be A8"
+                            );
+                            ensure!(
+                                !v.kv_mask,
+                                "op {i}.{j}: the decode KV mask is not lowered on the \
+                                 flash path"
                             );
                         }
                         VecKind::Transpose => {
@@ -2963,7 +3059,14 @@ impl<'a> Ctx<'a> {
             }
             s
         };
-        let state = loop_state_tensors(self.program, body, streams, &top_produced)?;
+        // The enclosing frames' stream tensors (plan Phase 7b): a nested
+        // level's body reads them frame-stepped (the packed `q8` rides the
+        // head frame into the KV body) — real data, never zero-init state.
+        let enclosing: Vec<u32> = frames
+            .iter()
+            .flat_map(|f| f.streams.iter().map(|s| s.tensor))
+            .collect();
+        let state = loop_state_tensors(self.program, body, streams, &top_produced, &enclosing)?;
         for &s in &state {
             let t = self.program.tensor(s)?;
             ensure!(
@@ -3098,6 +3201,7 @@ impl<'a> Ctx<'a> {
             body,
             streams,
             &top_produced,
+            &enclosing,
         )?);
         if window > 0 {
             for b in [BANK_A0, BANK_A1] {
@@ -3208,38 +3312,55 @@ impl<'a> Ctx<'a> {
                         )
                     })?;
                 let q8_name = self.program.tensor(smm.a)?.name.clone();
-                let a_bank = match self.bank_of_a(smm.a) {
-                    Some((b, true, 0)) => b,
-                    _ => {
-                        // Force the S matmul's A operand (q8) to row 0 of
-                        // an A bank (plan Phase 7a): the loop one-shot's
-                        // row-0 pre-clear dropped its tenant (the plain-read
-                        // staging above wrote its region first), so stage
-                        // (idempotent — already staged), free the row-0
-                        // window, A-load the full region, and register the
-                        // tenant. The load is iteration-invariant (it emits
-                        // before the frame): q8 is fixed across the KV
-                        // iterations.
-                        self.ensure_a_staged(smm.a, i)?;
-                        let q8_rows = self.program.tensor(smm.a)?.rows;
-                        let bank = [BANK_A0, BANK_A1]
-                            .into_iter()
-                            .find(|&b| {
-                                self.banks[b as usize].iter().all(|ten| {
-                                    ten.row_off() >= q8_rows || !self.needed_from(ten.tensor(), i)
+                // The S matmul's A bank (plan Phase 7a/7b). A stream of an
+                // enclosing frame (7b — the packed `q8` rides the head frame
+                // into the nested KV body): the body's in-frame A-load uses
+                // [`Ctx::stream_a_bank`]'s row-0 prediction — mirror it
+                // exactly. The forced full-region load below is the 7a
+                // non-stream form (q8 fixed across the KV iterations) — it
+                // is wrong for a frame-stepping stream (the whole packed
+                // region need not fit the bank, and the load's address must
+                // step with the frame).
+                let a_bank = if all_frames
+                    .iter()
+                    .any(|f| f.streams.iter().any(|s| s.tensor == smm.a))
+                {
+                    self.stream_a_bank(smm.a, smm.m)?
+                } else {
+                    match self.bank_of_a(smm.a) {
+                        Some((b, true, 0)) => b,
+                        _ => {
+                            // Force the S matmul's A operand (q8) to row 0 of
+                            // an A bank (plan Phase 7a): the loop one-shot's
+                            // row-0 pre-clear dropped its tenant (the plain-read
+                            // staging above wrote its region first), so stage
+                            // (idempotent — already staged), free the row-0
+                            // window, A-load the full region, and register the
+                            // tenant. The load is iteration-invariant (it emits
+                            // before the frame): q8 is fixed across the KV
+                            // iterations.
+                            self.ensure_a_staged(smm.a, i)?;
+                            let q8_rows = self.program.tensor(smm.a)?.rows;
+                            let bank = [BANK_A0, BANK_A1]
+                                .into_iter()
+                                .find(|&b| {
+                                    self.banks[b as usize].iter().all(|ten| {
+                                        ten.row_off() >= q8_rows
+                                            || !self.needed_from(ten.tensor(), i)
+                                    })
                                 })
-                            })
-                            .ok_or_else(|| {
-                                anyhow!(
-                                    "op {i}.{j}: no A bank can hold the flash S matmul's \
-                                     A operand `{q8_name}` at row 0 ({q8_rows} rows) — a \
-                                     live tenant occupies the row-0 window"
-                                )
-                            })?;
-                        self.evict_a_range(bank, i, 0, q8_rows)?;
-                        self.a_load_full(smm.a, bank, 0, q8_rows, 0)?;
-                        self.upsert_a_tenant(bank, smm.a, true, 0, q8_rows);
-                        bank
+                                .ok_or_else(|| {
+                                    anyhow!(
+                                        "op {i}.{j}: no A bank can hold the flash S matmul's \
+                                         A operand `{q8_name}` at row 0 ({q8_rows} rows) — a \
+                                         live tenant occupies the row-0 window"
+                                    )
+                                })?;
+                            self.evict_a_range(bank, i, 0, q8_rows)?;
+                            self.a_load_full(smm.a, bank, 0, q8_rows, 0)?;
+                            self.upsert_a_tenant(bank, smm.a, true, 0, q8_rows);
+                            bank
+                        }
                     }
                 };
                 // x = the score bank = the pair of q8's A bank; xb = x ^ 1.
@@ -3425,25 +3546,37 @@ impl<'a> Ctx<'a> {
     ) -> Result<()> {
         let a_t = self.program.tensor(mm.a)?;
         let a_name = a_t.name.clone();
-        let (a_bank, a_off) = if streams.iter().any(|s| s.tensor == mm.a) {
-            // A stream A (plan Phase 5d-3 — the GDN pass B `o8`
-            // read-back): the in-frame A-load reads the stream's mm.m
-            // whole region rows (validated: k == cols, beat-aligned) from
-            // the frame-stepped address into bank row 0 — this matmul's
-            // compute pair. No eviction: a tenant evicted from inside the
-            // frame would re-issue its A-store every iteration, so the
-            // load needs a bank whose row-0 window [0, m) is free. The
-            // frame classification steps the load with the stream's
-            // levels (the golden's row base agrees — cols == stride).
+        // A stream of THIS level or an enclosing one (plan Phase 7b — the
+        // looped flash's packed `q8` rides the head frame into the nested KV
+        // body: the A-load steps with the head frame, excluded from the KV
+        // frame — classify_dma keys off the stream's level).
+        let a_stream = streams.iter().any(|s| s.tensor == mm.a)
+            || frames
+                .iter()
+                .any(|f| f.streams.iter().any(|s| s.tensor == mm.a));
+        let (a_bank, a_off) = if a_stream {
+            // A stream A (plan Phase 5d-3 — the GDN pass B `o8` read-back;
+            // plan Phase 7b — the looped flash's packed `q8`): the in-frame
+            // A-load reads the stream's mm.m whole region rows (validated:
+            // k == cols, beat-aligned, window fits) from the frame-stepped
+            // address at the static row window `a_off` (the query tile's row
+            // base inside the head block — baked into the uop address; the
+            // frame adds the enclosing levels' steps) into bank row 0 — this
+            // matmul's compute pair. No eviction: a tenant evicted from
+            // inside the frame would re-issue its A-store every iteration, so
+            // the load needs a bank whose row-0 window [0, m) is free. The
+            // frame classification steps the load with the stream's levels
+            // (the golden's row base agrees — cols == stride).
             let a_region = self.plan.region(mm.a).ok_or_else(|| {
                 anyhow!("op {i}.{j}: the stream A tensor `{}` has no region", a_name)
             })?;
             let bank = self.stream_a_bank(mm.a, mm.m)?;
+            let addr = a_region.ext_addr + mm.a_off * a_region.stride;
             let (mask, rides) = classify_dma(frames, mm.a, a_region.stride);
             body.dma(
                 MicroOp::dma_load_shape(
                     bank,
-                    a_region.ext_addr,
+                    addr,
                     mm.m as u16,
                     mm.k as u16,
                     a_region.stride as u16,
@@ -3871,6 +4004,90 @@ impl<'a> Ctx<'a> {
                 // its A operand there (a_off == 0).
                 self.upsert_a_tenant(ab, v.out, true, 0, v.m);
                 self.ext_written[v.out as usize] = false;
+            }
+            // The looped flash's per-query-tile normalization (plan Phase
+            // 7b): a body op of the enclosing head loop. in1 is the query
+            // tile's O_acc accumulator — the C tenant the nested KV loop's
+            // one-shot RESET registered at xb = x^1 — and the pipe's held
+            // (m_i, l_i) row state carries from the KV loop's last
+            // FlashSoftmax (the per-visit RESET cleared it at the KV
+            // loop's entry). The out is the packed o8 stream: the op view
+            // is m whole rows at the STATIC `pos` row window of the
+            // frame-stepped head block — one per-tile A-store riding the
+            // head frame (the validation's whole-block write-back rule:
+            // n == cols, m whole rows).
+            VecKind::FlashNormalize => {
+                let in1_name = self.program.tensor(v.in1)?.name.clone();
+                let src = self.bank_of_c(v.in1).ok_or_else(|| {
+                    anyhow!(
+                        "op {i}.{j}: body FlashNormalize O_acc `{in1_name}` is not in a C bank \
+                         (the one-shot RESET did not run)"
+                    )
+                })?;
+                let region = self.plan.region(v.out).ok_or_else(|| {
+                    anyhow!(
+                        "op {i}.{j}: body FlashNormalize out tensor {} has no region",
+                        v.out
+                    )
+                })?;
+                let stream = streams.iter().any(|s| s.tensor == v.out);
+                ensure!(
+                    stream,
+                    "op {i}.{j}: the body FlashNormalize out must be a stream (the packed \
+                     o8 — the per-tile write-back rides the head frame)"
+                );
+                ensure!(
+                    v.n == region.cols,
+                    "op {i}.{j}: the body FlashNormalize out ({} cols) must be the region's \
+                     full width {}",
+                    v.n,
+                    region.cols
+                );
+                // A tenant of the same tensor already in a bank is
+                // overwritten in place; otherwise place a partial tenant
+                // (the bank holds the op's m rows; the store DMAs them to
+                // the region's `pos` window).
+                let (dst, off) = match self.bank_of_a(v.out) {
+                    Some((b, _, roff)) => {
+                        ensure!(
+                            roff + v.m <= self.cfg.a_slice_depth(),
+                            "op {i}.{j}: body FlashNormalize out tenant rows [{roff}, {}) \
+                             exceed the A depth",
+                            roff + v.m
+                        );
+                        (b, roff)
+                    }
+                    _ => self.place_a_tenant(v.out, i, false, v.m)?,
+                };
+                for r in 0..v.m {
+                    let mut u = MicroOp::vec_post(
+                        dst,
+                        src,
+                        VecKind::FlashNormalize,
+                        v.shift,
+                        1,
+                        v.n as u16,
+                    );
+                    u.row_off_a = (off + r) as u16;
+                    u.row_off_c = r as u16;
+                    body.vec(u);
+                }
+                // The whole-block write-back: bank rows [off, off + m) pack
+                // into region rows [pos, pos + m) at the frame-stepped
+                // address (the classification steps the store with the head
+                // frame — the golden's stream base + `pos` agrees).
+                let addr = region.ext_addr + v.pos * region.stride;
+                let (mask, rides) = classify_dma(frames, v.out, region.stride);
+                body.dma(
+                    MicroOp::dma_store_shape(dst, addr, v.m as u16, v.n as u16, v.n as u16)
+                        .with_row_off_a(off as u16),
+                    mask,
+                    rides,
+                );
+                self.ext_written[v.out as usize] = true;
+                // The A-store made the region canonical — drop the (partial)
+                // bank tenant (the stream write-back rule above).
+                self.drop_tenant(dst, v.out);
             }
             // Two-bank A read + A write on dst (out == in2, in place). in1
             // is either a stream — its row is A-loaded co-located above the

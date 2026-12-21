@@ -902,6 +902,12 @@ fn stream_addr(bases: &[StreamAddr], tensor: u32) -> Option<&StreamAddr> {
 /// region's `cols` (the scheduler's stream-A rule); every other read keeps
 /// the single-region-row rule `m·n == cols` (the view is one region row
 /// re-shaped).
+///
+/// `extra_row`: a static row window added to the stream's row base (the
+/// matmul's `a_off` — the looped flash's packed `q8` query tiles read the
+/// region rows `[a_off, a_off + m)` of the frame-stepped head block; every
+/// other read carries 0). The frame step and the base compose exactly the
+/// way the DMA addressing does: `(row_advance·iter + extra_row)` rows.
 #[allow(clippy::too_many_arguments)] // one parameter per body-operand field
 fn body_view(
     program: &Program,
@@ -913,6 +919,7 @@ fn body_view(
     m: u32,
     n: u32,
     whole_rows: bool,
+    extra_row: u32,
     what: &str,
 ) -> Result<Vec<i32>> {
     if let Some(s) = stream_addr(bases, tensor) {
@@ -990,7 +997,25 @@ fn body_view(
                 mn = m * n
             );
         }
-        let base = s.row as usize * region.cols as usize;
+        let base_row = s.row + extra_row;
+        // The view's row span: the whole-rows forms (the stream A and the
+        // stream-B whole-region-rows read-back) span m region rows; the
+        // reshaped form is a SINGLE region row (m*n == cols elements — the
+        // view never crosses into the next row).
+        let row_span = if !whole_rows && m * n == region.cols {
+            1
+        } else {
+            m
+        };
+        ensure!(
+            base_row + row_span <= region.rows,
+            "loop {what} stream tensor `{}` row window [{base_row}, {}) exceeds the \
+             region's {} rows",
+            region.name,
+            base_row + row_span,
+            region.rows
+        );
+        let base = base_row as usize * region.cols as usize;
         Ok(d[base..base + (m * n) as usize].to_vec())
     } else {
         // An unproduced body read: a persistent (cached GDN state) tensor
@@ -1110,7 +1135,13 @@ fn run_loop(
                 ..
             } = bop
             {
-                for &s in &loop_state_tensors(program, n_body, n_streams, top_produced)? {
+                // The enclosing levels' stream tensors (plan Phase 7b): the
+                // nested body reads them frame-stepped (the packed `q8`
+                // rides the head frame into the KV body) — real data the
+                // base-threaded view reads, never a zero-init state reset.
+                let enclosing: Vec<u32> = inherited.iter().map(|a| a.tensor).collect();
+                for &s in &loop_state_tensors(program, n_body, n_streams, top_produced, &enclosing)?
+                {
                     data[s as usize] = None;
                 }
             }
@@ -1167,7 +1198,7 @@ fn run_body_op(
                 "loop op {i}.{j}: a body matmul's C output cannot be a stream"
             );
             let a = body_view(
-                program, plan, ext, data, bases, mm.a, mm.m, mm.k, true, "matmul A",
+                program, plan, ext, data, bases, mm.a, mm.m, mm.k, true, mm.a_off, "matmul A",
             )?;
             let b = if program.tensor(mm.b)?.domain == Domain::W {
                 // The off-chip block (tensor, b_off + the enclosing
@@ -1176,7 +1207,7 @@ fn run_body_op(
                 weight_block_from_ext(plan, ext, mm.b, mm.b_off + b_off_extra, mm.weight)?
             } else {
                 body_view(
-                    program, plan, ext, data, bases, mm.b, mm.k, mm.n, false, "matmul B",
+                    program, plan, ext, data, bases, mm.b, mm.k, mm.n, false, 0, "matmul B",
                 )?
             };
             // A body matmul with a non-stream C is fresh every iteration
@@ -1205,12 +1236,12 @@ fn run_body_op(
         }
         PrimOp::Vec(v) => {
             let in1 = body_view(
-                program, plan, ext, data, bases, v.in1, v.m, v.n, false, "vec in1",
+                program, plan, ext, data, bases, v.in1, v.m, v.n, false, 0, "vec in1",
             )?;
             let in2 = (v.in2 != crate::program::NO_TENSOR)
                 .then(|| {
                     body_view(
-                        program, plan, ext, data, bases, v.in2, v.m, v.n, false, "vec in2",
+                        program, plan, ext, data, bases, v.in2, v.m, v.n, false, 0, "vec in2",
                     )
                 })
                 .transpose()?;
@@ -1257,14 +1288,19 @@ fn run_body_op(
                         d[off..off + v.n as usize].copy_from_slice(&o[src..src + v.n as usize]);
                     }
                 } else {
-                    let base = s.row as usize * region.cols as usize;
+                    // The op's `pos` is the static row window inside the
+                    // stream's frame-stepped block (the looped flash's
+                    // FlashNormalize writes its query tile's rows at
+                    // `pos` — every other body stream write-back carries 0).
+                    let base_row = s.row + v.pos;
+                    let base = base_row as usize * region.cols as usize;
                     ensure!(
                         base + o.len() <= (region.rows * region.cols) as usize,
                         "loop op {i}.{j}: stream `{}` write-back of {} elements at \
                          region row {} exceeds the ({}, {}) region",
                         region.name,
                         o.len(),
-                        s.row,
+                        base_row,
                         region.rows,
                         region.cols
                     );

@@ -1380,52 +1380,78 @@ evictions). In-place ops use `out == in1`. Lowerings:
   materialized. Query tiles `B_r = min(m, pe_rows, a_depth, c_depth)` rows
   and KV tiles `B_c = min(m, pe_cols, pe_rows, lanes, a_depth, c_depth)`
   cols (`attention_tiles`). The tile loops are **hardware loops** (plan
-  Phase 7a — O(1) ops per layer in `n_q`/`n_kv` per head): per KV group,
-  the K projection at the tile's row window (`a_off = c·B_c`), the K^T
-  re-pack chain and the V projection run **unrolled per KV tile** (RoPE's
-  `pos` is a per-tile static constant — the ISA blocker: frame-stepped
-  `pos` would need a per-frame pos delta latched at LOOP_BEGIN + a
-  VEC_POST flag bit, plus padding every frame-stepping flash region to
-  pitch d — ~heads× attention-scratch inflation, recorded as a
-  follow-up), and each tile's K^T8/V8 quantize **slice-stores** into the
-  group's packed regions `ktr8g` `(n_kv·d_h, B_c)` (tile `c` at rows
-  `[c·d_h, (c+1)·d_h)`) / `v8g` `(n_kv·B_c, d_h)` (tile `c` at rows
-  `[c·B_c, (c+1)·B_c)`) via a top-level `CacheWrite` (`kv_pos = false` —
-  the plain region store at the static `row_off`; the chain completes
-  before the KV frame reads the region). Per query tile `r`: the Q
-  projection at `a_off = r·B_r` + quantization (+ RoPE at the tile's
-  position base — unrolled, same static-`pos` blocker), then **Loop KV**
+  Phase 7a/7b — O(1) ops per layer in `heads`/`n_q`/`n_kv`: the head loop
+  wraps the KV tile loops): per KV group, the K projection at the tile's
+  row window (`a_off = c·B_c`), the K^T re-pack chain and the V projection
+  run **unrolled per KV tile** (RoPE's `pos` is a per-tile static constant
+  — the ISA blocker: frame-stepped `pos` would need a per-frame pos delta
+  latched at LOOP_BEGIN + a VEC_POST flag bit, plus padding every
+  frame-stepping flash region to pitch d — ~heads× attention-scratch
+  inflation, recorded as a follow-up), and each tile's K^T8/V8 quantize
+  **slice-stores** into the packed group regions `ktr8g` `(kv_heads·blk_k,
+  B_c)` / `v8g` `(kv_heads·blk_v, d_h)` via a top-level `CacheWrite`
+  (`kv_pos = false` — the plain region store at the static `row_off`:
+  group grp's tile `c` at rows `[grp·blk_k + c·d_h, +d_h)` /
+  `[grp·blk_v + c·B_c, +B_c)`; the chain completes before the KV frame
+  reads the region). The per-group block row counts `blk_k = g·R·d_h/B_c`
+  / `blk_v = g·R` (R = max(m, d) — the 6a padding trick; head h's live
+  window is `[h·R, h·R + m)`, dead rows pad m -> R) make the group
+  frame's ONE byte delta `g·R·d_h` uniform across the ktr8g/v8g/q8g/o8g
+  streams. Per head x query tile: the Q projection at `a_off = r·B_r` +
+  quantization (+ RoPE at the tile's position base — unrolled, same
+  static-`pos` blocker), the tile's slice-store into the packed `q8g`
+  `(heads·R, d_h)` (head h's tile r at rows `[h·R + r·B_r, +B_r)`). The
+  **head loop** — MHA (g = 1): one merged loop, count = heads, delta =
+  R·d_h, streams = q8g/o8g at `row_advance` R + ktr8g/v8g at `blk_k`/
+  `blk_v` (all four step the same byte delta); GQA: the group loop, count
+  = kv_heads, delta = g·R·d_h, wrapping the head-in-group loop, count = g,
+  delta = R·d_h, streams = q8g/o8g only (the packed KV regions never ride
+  the head frame — they address non-linearly in a flat head index when
+  g > 1, Decision 7) — carries the per-query-tile body: **Loop KV**
   (count = `n_kv`; streams = the packed `ktr8g`/`v8g` at `row_advance`
   `d_h` / `B_c` — the frame's ONE byte delta is the equal product
-  `d_h·B_c` for both): the `S_ij = q8·ktr8g` tile (B_r×B_c×d_h), the body
+  `d_h·B_c` for both): the `S_ij = q8g·ktr8g` tile (B_r×B_c×d_h — the A
+  operand is the packed q8g, a **cross-frame stream**: the A-load rides
+  the head frame at the static `a_off = r·B_r` row window, B is the
+  group's packed ktr8 frame-stepped at the tile's row base), the body
   `FlashSoftmax` (the online-softmax recurrence of doc §2.2 — the
   scheduler expands it into per-row uops carrying the `(m_i, l_i)` row
   state, doc §4.3), and the resident `O_acc += p8·v8g` matmul
   (B_r×d_h×B_c, `zero_acc = false` — the C bank's RMW-add carries the
-  running sum across the KV iterations). The scheduler **derives the
-  per-tile state clear from the body** (no marker op): a `zero_acc =
-  false` body matmul whose C is a body FlashSoftmax's `in2` → the
-  level-0 one-shot registers the O_acc tenant on the score bank's
-  **opposite** (xb = the pair of q8's A bank, ^1 — the body O mm's A
+  running sum across the KV iterations). The s/p8/o_acc intermediates
+  are **shared per query tile across the head visits** — the per-visit
+  freshness is the flash recurrence's own: the one-shot RESET clears the
+  pipe's row state at every (re-)entry, the first tile's `alpha = 0`
+  rescale zeroes the accumulator bank, and the golden's `FlashNormalize`
+  drops the row state after each query tile (the next visit's first
+  FlashSoftmax restarts at `(i32::MIN, 0)`). The scheduler **derives the
+  state clear from the body** (no marker op): a `zero_acc = false` body
+  matmul whose C is a body FlashSoftmax's `in2` → the one-shot registers
+  the O_acc tenant on the score bank's **opposite** (xb = the pair of
+  the S matmul's A bank — q8g rides the enclosing head frame, so the
+  prediction is the body A-load's `stream_a_bank` row-0 bank, the 7a
+  fixed-q8 form forcing the row-0 full tenant — and the body O mm's A
   operand p8 lands in the A bank paired with xb) and emits the
   `VEC_FLAG_RESET` uop before `LOOP_BEGIN` — no zero C-load: the first
   tile's `alpha = 0` rescale zeroes the untouched accumulator bank, and
-  the golden reads the unproduced accumulator as zero. The one-shot
-  forces q8 to bank row 0 (the loop one-shot's row-0 pre-clear would
-  otherwise drop its tenant). After the loop, one `FlashNormalize` VecOp
-  (per-row uops: `q = recip32(2^32, l_i)`, the o8 rows at the tile's row
-  base) writes the head's single `(m, d_h)` o8 tensor — placed **above**
-  the row-0 A-operand window every matmul A-loads into (doc §5.2). Pass
-  B (the Y matmuls + the final quantization) is unchanged (the head loop
-  + Loop B land with Phase 7b). The looped gate: `m % B_r == 0 && m %
-  B_c == 0` (exact tiles — the body shape is uniform), `B_c % beat == 0
-  && d_h % beat == 0` (the packed regions' strides beat-aligned: the
-  frame step `row_advance·stride` = the golden's row base
-  `row_advance·cols`), both body matmuls single-tile (the a/w/c slice
-  depths), `d_h < 256` (the FS uop's d_h field); a miss keeps the
-  unrolled per-tile expansion (Decision 3 fallback). Residuals:
-  `heads·n_q·~4` projection ops + `kv_heads·n_kv·~9` KV-chain ops per
-  layer. The flash `o8` lands in the fast path's fixed-point domain
+  the golden reads the unproduced accumulator as zero. After each KV
+  loop, one `FlashNormalize` VecOp (per-row uops: `q = recip32(2^32,
+  l_i)`) writes the query tile's o8 rows into the packed `o8g`
+  `(heads·R, d_h)` stream at the head block's static `pos = r·B_r`
+  window (the whole-block write-back rides the head frame; the partial
+  A tenant is A-stored + dropped per visit). Pass B stays the unrolled
+  per-head Y matmuls — the A operand reads o8g at the static `a_off =
+  h·R` (Loop B lands with Phase 7b-2). The looped gate: `m % B_r == 0
+  && m % B_c == 0` (exact tiles — the body shape is uniform), `B_c %
+  beat == 0 && d_h % beat == 0` (the packed regions' strides
+  beat-aligned: the frame step `row_advance·stride` = the golden's row
+  base `row_advance·cols`), `(g·R·d_h) % B_c == 0` (blk_k integral),
+  both body matmuls single-tile (the a/w/c slice depths), `d_h < 256`
+  (the FS uop's d_h field); a miss keeps the unrolled per-tile
+  expansion (Decision 3 fallback). Residuals: `heads·n_q·~4` Q-chain
+  ops + `kv_heads·n_kv·~9` KV-chain ops (+1 RoPE each where present) +
+  the unrolled pass B per layer. The flash `o8` lands in the fast
+  path's fixed-point domain
   (`o_shift = shift_to_bits(m, 8)` over the **full** sequence length, doc
   §2.2); the two differ only by the quantization order (P8 vs
   full-precision P, per-tile vs one-shot). The flash path requires a
@@ -1971,15 +1997,16 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    — the plan gives it a zeroed CSlot region and a pre-frame one-shot
    C-load zero-initializes its bank tenant, the compute's zero-acc flag
    clears so the C bank's RMW-add branch carries (plan Phase 5d-2); a
-   nested level bails. A **multi-matmul body** is allowed only in the
-   flash dual-bank form (plan Phase 7a): a body FlashSoftmax consumes
-   the accumulator (its `in2`), the level-0 one-shot's RESET variant
-   registers the O_acc tenant on the score bank's opposite (xb — no
-   zero C-load: the first tile's `alpha = 0` rescale zeroes the bank;
-   the CSlot requirement drops), and the other body matmul's C (the S
-   tile) lands on the score bank, the accumulator's opposite (the body
-   FS emission checks the banks meet) — any other second body matmul
-   bails),
+   nested level bails — the exception is the flash dual-bank form below
+   (plan Phase 7b: its RESET-derived one-shot needs no C-load and is
+   nestable). A **multi-matmul body** is allowed only in the flash
+   dual-bank form (plan Phase 7a): a body FlashSoftmax consumes the
+   accumulator (its `in2`), the one-shot's RESET variant registers the
+   O_acc tenant on the score bank's opposite (xb — no zero C-load: the
+   first tile's `alpha = 0` rescale zeroes the bank; the CSlot
+   requirement drops), and the other body matmul's C (the S tile) lands
+   on the score bank, the accumulator's opposite (the body FS emission
+   checks the banks meet) — any other second body matmul bails),
    with an A8 `a` and a **stream** or **weight** `b`: a non-stream A is
    a resident full bank tenant at row 0 (direct use) — or, plan Phase
    5d-4 (the looped GDN's `x`), a **plain-read** body tensor whose
@@ -1989,7 +2016,14 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    row-0 window (the nested time loop's state sits there); a **stream** A
    (plan Phase 5d-3 — the GDN pass B `o8` read-back) in-frame A-loads
    its `m` whole region rows (`k = cols`, beat-aligned region:
-   `cols == stride`) at bank row 0 of the matmul's compute pair; a
+   `cols == stride`) at bank row 0 of the matmul's compute pair; the
+   stream A may belong to an ENCLOSING frame (plan Phase 7b — the
+   looped flash's packed `q8g` rides the head frame into the nested KV
+   body), at the static `a_off` row window: the A-load rides every frame
+   whose level streams it (`classify_dma` on the full frame stack) and
+   reads the region rows `[a_off, a_off + m)` of the frame-stepped block
+   (validated: the window fits the region; the golden's base-threaded
+   view mirrors it); a
    stream B is W-loaded per iteration from its region (the frame steps
    it) — the single-region-row reshape (`k·n == cols`) or, plan Phase
    6a (the looped attention's ktr8/v8 read-backs), whole region rows
@@ -2008,8 +2042,9 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    in-frame A-load and a column-stream B bails — the k-tiled body
    matmul lands with Phase 3c); a body `Vec` is
    `ScaleShift`/`Add`/`Sub`/`Extend`/`Scale`/`RoPE`/`L2Norm`/
-   `Softmax`/`Transpose`/`FlashSoftmax` only (the other strip-scheduled
-   kinds are unrollable only outside a frame) and `vec_fit`-bounded; the
+   `Softmax`/`Transpose`/`FlashSoftmax`/`FlashNormalize` only (the other
+   strip-scheduled kinds are unrollable only outside a frame) and
+   `vec_fit`-bounded; the
    body
    `Softmax` (plan Phase 6a — the looped attention's per-head s -> p8;
    Phase 6c carries the decode's `kv_mask`) is the single-strip C-read
@@ -2024,8 +2059,17 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    opposite bank (pre-registered by the one-shot RESET — no RESET inside
    the frame), and place the P8 tile at row 0 of the A bank whose
    compute pair is the O_acc bank (so the body O matmul's C drain lands
-   on the accumulator); `ext_addr` carries the accumulator width d_h; the
-   `Transpose` (the K^T re-pack) is the C -> C two-bank form (src ->
+   on the accumulator); `ext_addr` carries the accumulator width d_h;
+   the body `FlashNormalize` (plan Phase 7b — the looped flash's
+   per-query-tile o8 write-back, a body op of the ENCLOSING head loop)
+   reads the O_acc row from its C bank (the pipe's held (m_i, l_i) row
+   state carries from the KV loop's last FlashSoftmax), quantizes it,
+   and writes the m rows into the packed o8 stream at the static `pos`
+   row window — the whole-block write-back (n == cols) as ONE per-tile
+   A-store at the frame-stepped address (the classification steps it
+   with the head frame; the partial A tenant is dropped after the
+   store); the `Transpose` (the K^T re-pack) is the C -> C two-bank
+   form (src ->
    the opposite bank, writing `v.n` rows at row 0 — the forced dst
    eviction is silent: every body C intermediate is dead at the loop
    level, `last_use = 0`); the body `L2Norm` (plan Phase 5d-4 — the looped
@@ -2056,9 +2100,12 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    tensor (no top-level reference) is dead at its enclosing loop, so a
    nested eviction drops it store-free instead of A-storing dead body
    data inside the frame. **State detection:** a body `A8` READ that is produced nowhere — not a
-   top-level input/output, not a stream, and not written by an *earlier*
-   body op (body order — a tensor the body re-writes in place, like the
-   decayed state, still counts, its first use being the read) — is the
+   top-level input/output, not a stream (of this level OR an enclosing
+   one — plan Phase 7b: the packed `q8g` rides the head frame into the
+   KV body, frame-stepped real data, never zero state), and not written
+   by an *earlier* body op (body order — a tensor the body re-writes in
+   place, like the decayed state, still counts, its first use being the
+   read) — is the
    **loop state** (unproduced ⇒ the golden resolves it to zero). Each
    state must fit `rows ≤ a_depth` and `rows + cols ≤ a_depth` (its stream
    co-location) and is A-loaded **once** into a bank **row-0 full tenant**
@@ -2076,7 +2123,9 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    emission** (iteration-0 addresses): a body `MatMul` uses its A tenant
    directly at row 0 in the A bank's own compute pair (a **stream** A —
    plan Phase 5d-3 — in-frame A-loads its `m` whole region rows at row
-   0, the frame stepping the region address), W-loads the stream
+   0, the frame stepping the region address; an enclosing-frame stream A
+   — plan Phase 7b — reads its static `a_off` row window of the
+   frame-stepped block), W-loads the stream
    B row per iteration (one region row re-shaped to (k, n): bank row `i`
    takes bytes `[i·n, i·n+n)` — stride `n`), and zero-accumulates the C
    (fresh every iteration); a body `ScaleShift` reads the src C bank and
@@ -2133,8 +2182,9 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    region per iteration). A nested body's loop *state* re-zeros per
    enclosing iteration to match: the golden resets the nested state
    tensors to unproduced (zero) at every enclosing iteration, running the
-   same state scan the scheduler runs (`loop_state_tensors`, doc §5.2),
-   so the hardware's per-enclosing-iteration zero A-loads and the
+   same state scan the scheduler runs (`loop_state_tensors`, doc §5.2
+   — both excluding the enclosing levels' stream tensors, plan Phase
+   7b), so the hardware's per-enclosing-iteration zero A-loads and the
    golden's reset agree. A nested body may only write tensors
    its own level streams or reads in place: the enclosing scans treat
    nested levels as opaque, so a cross-level A8 write would be

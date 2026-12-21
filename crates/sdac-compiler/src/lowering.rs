@@ -1541,15 +1541,19 @@ fn lower_attention(
         let (b_r, b_c) = attention_tiles(m, cfg);
         let n_q = m.div_ceil(b_r);
         let n_kv = m.div_ceil(b_c);
-        // The looped flash gate (plan Phase 7a): the query x KV tile loops
-        // become hardware loops when the tiles are exact (`m` divisible by
-        // B_r/B_c — the body shape is uniform), the packed group regions are
-        // beat-aligned (cols == stride: the frame step `row_advance*stride`
-        // and the golden's row base `row_advance*cols` agree), and both body
-        // matmuls are single-tile (the body emits one compute per matmul —
-        // no k-tiling). A miss keeps the unrolled form below (Decision 3
-        // fallback).
+        // The looped flash gate (plan Phase 7a/7b): the query x KV tile
+        // loops become hardware loops when the tiles are exact (`m`
+        // divisible by B_r/B_c — the body shape is uniform), the packed
+        // group regions are beat-aligned (cols == stride: the frame step
+        // `row_advance*stride` and the golden's row base
+        // `row_advance*cols` agree), both body matmuls are single-tile (the
+        // body emits one compute per matmul — no k-tiling), and the packed
+        // KV blocks are integral (blk_k = g*R*d_h/b_c — the head block row
+        // count R = max(m, d), the 6a padding trick; the group frame's byte
+        // delta g*R*d_h must divide evenly over the ktr8g pitch b_c). A
+        // miss keeps the unrolled form below (Decision 3 fallback).
         let beat = cfg.dma_bus_bits / 8;
+        let r_pad = m.max(d);
         let single_tile = |dims: (u32, u32, u32)| {
             matmul_tiles(dims.0, dims.1, dims.2, cfg)
                 .map(|t| t.m_tiles == 1 && t.n_tiles == 1 && t.k_tiles == 1)
@@ -1560,33 +1564,15 @@ fn lower_attention(
             && b_c % beat == 0
             && d_h % beat == 0
             && d_h < 256
+            && (g * r_pad * d_h) % b_c == 0
             && single_tile((b_r, b_c, d_h))
             && single_tile((b_r, d_h, b_c));
         if looped {
-            lower_attention_flash_loops(
-                tensors,
-                ops,
-                li,
-                x,
-                weight,
-                wq,
-                wk,
-                wv,
-                m,
-                d,
-                heads,
-                kv_heads,
-                g,
-                rope_dim,
-                b_r,
-                b_c,
-                n_q,
-                n_kv,
-                qkv_shift,
-                smx_shift,
-                o_shift,
-                &mut o8_by_head,
+            let y8 = lower_attention_flash_loops(
+                tensors, ops, li, x, weight, wq, wk, wv, m, d, heads, kv_heads, g, rope_dim, b_r,
+                b_c, n_q, n_kv, qkv_shift, smx_shift, o_shift, wo, y,
             )?;
+            return Ok((y8, None));
         } else {
             let mut ktr8_by_group: Vec<Vec<u32>> = Vec::new();
             let mut v8_by_group: Vec<Vec<u32>> = Vec::new();
@@ -1852,36 +1838,47 @@ fn lower_attention(
     Ok((y8, None))
 }
 
-/// The looped flash attention lowering (plan Phase 7a) — the query x KV
-/// tile loops become hardware loops, so the per-layer uop count is O(1) in
-/// `n_q`/`n_kv` per head (the uop-ROM invariant):
+/// The looped flash attention lowering (plan Phase 7b) — the query x KV
+/// tile loops become hardware loops and the head loop wraps them, so the
+/// per-layer uop count is O(1) in heads/n_q/n_kv (the uop-ROM invariant):
 ///
 /// - Per KV group: the UNROLLED K/V chain (RoPE `pos` is a per-tile static
 ///   constant — the ISA blocker; K^T re-pack + V projection per KV tile,
 ///   each an `a_off` row window into X) slice-stores every tile into the
-///   packed group regions `ktr8g` (n_kv*d_h, b_c — tile c at rows
-///   [c*d_h, (c+1)*d_h)) / `v8g` (n_kv*b_c, d_h — tile c at rows
-///   [c*b_c, (c+1)*b_c)) with a `kv_pos = false` CacheWrite (the plain
-///   region store at the static `row_off`). Residual: kv_heads*n_kv*~9 ops.
-/// - Per (head, query tile): the Q projection runs first (unrolled, static
-///   RoPE `pos`), then **Loop KV** (count = n_kv; streams = the packed
-///   group regions at `row_advance` d_h / b_c — the frame's single byte
-///   delta is the equal product d_h*b_c for both): the S mm (q8 * ktr8g ->
-///   s), the body FlashSoftmax (the online-softmax recurrence over the
-///   resident tenants), the O mm (p8 * v8g -> O_acc, the resident
-///   accumulator `zero_acc = false`). The scheduler's level-0 one-shot
-///   registers the O_acc tenant on the score bank's opposite and emits the
-///   RESET uop before the frame (the flash resident variant — no zero
-///   C-load: the first tile's alpha = 0 rescale zeroes the bank, and the
-///   golden reads the unproduced accumulator as zero).
-/// - `FlashNormalize` per query tile into the head's o8 (the same uop the
-///   unrolled path runs — the head-boundary staging is the scheduler's).
+///   packed group regions `ktr8g` (kv_heads*blk_k, b_c — group grp's tile c
+///   at rows [grp*blk_k + c*d_h, +d_h)) / `v8g` (kv_heads*blk_v, d_h — group
+///   grp's tile c at rows [grp*blk_v + c*b_c, +b_c)) with a `kv_pos = false`
+///   CacheWrite (the plain region store at the static `row_off`). The
+///   per-group block row counts blk_k = g*R*d_h/b_c / blk_v = g*R make the
+///   group frame's byte delta g*R*d_h uniform across the ktr8g/v8g/q8g/o8g
+///   streams (delta coherence; the gate keeps blk_k integral). Residual:
+///   kv_heads*n_kv*~9 ops.
+/// - Per head x query tile: the Q projection runs first (unrolled, static
+///   RoPE `pos`), its quantized tile slice-stored into the packed q8g region
+///   (head h's tile r at rows [h*R + r*b_r, +b_r)). Residual: heads*n_q*~4
+///   ops.
+/// - The head loop (count = heads; MHA merges the group level — count =
+///   heads, delta = R*d_h; GQA nests a count = g head loop, delta = R*d_h,
+///   inside a count = kv_heads group loop, delta = g*R*d_h): steps the
+///   packed q8g/o8g streams R rows per head (R = max(m, d) — the 6a padding
+///   trick; the head blocks' live window is [h*R, h*R + m), dead rows pad
+///   m -> R). Its body is [per query tile: **Loop KV** (count = n_kv;
+///   streams = the packed group regions at `row_advance` d_h / b_c — the
+///   frame's single byte delta is the equal product d_h*b_c for both; the
+///   q8g A-load rides the enclosing head frame and reads the tile's row
+///   window via `a_off`) + `FlashNormalize` (the o8g write-back at the
+///   static `pos` row window, riding the head frame)]. The scheduler's
+///   one-shot registers the O_acc tenant on the score bank's opposite and
+///   emits the RESET uop before the frame (the flash resident variant — no
+///   zero C-load: the first tile's alpha = 0 rescale zeroes the bank; the
+///   per-visit freshness comes from the recurrence itself — RESET clears the
+///   pipe's row state and the previous visit's FN dropped the golden's).
+/// - Pass B stays the unrolled per-head Y matmuls (reading o8g at the
+///   static head-block `a_off = h*R`; the Loop B Y-strip RMW body lands
+///   with Phase 7b-2).
 ///
-/// Pass B stays the unrolled per-head Y matmuls (the wide-Y strip RMW is
-/// the scheduler's existing top-level machinery; the head loop + Loop B
-/// land with Phase 7b). The gate (exact tiles, beat-aligned regions,
-/// single-tile body matmuls) lives at the call site; a miss keeps the
-/// unrolled form.
+/// The gate (exact tiles, beat-aligned regions, single-tile body matmuls,
+/// integral blk_k) lives at the call site; a miss keeps the unrolled form.
 #[allow(clippy::too_many_arguments)] // tensors/ops/li/x/weight/w*/dims/shifts
 fn lower_attention_flash_loops(
     tensors: &mut Vec<Tensor>,
@@ -1905,31 +1902,63 @@ fn lower_attention_flash_loops(
     qkv_shift: u32,
     smx_shift: u32,
     o_shift: u32,
-    o8_by_head: &mut Vec<u32>,
-) -> Result<()> {
+    wo: u32,
+    y: u32,
+) -> Result<u32> {
     let d_h = d / heads;
+    // The per-head block row count (plan Phase 7b — the 6a padding trick):
+    // R = max(m, d), so the head/group frame delta R*d_h also matches the
+    // Loop B Wo pitch R*d_h (7b-2); the q8g/o8g rows pad m -> R with dead
+    // rows (the head block's live window is [h*R, h*R + m)).
+    let r_pad = m.max(d);
+    // The per-group block row counts: the group frame's byte delta is the
+    // uniform g*r_pad*d_h across all four streams — blk_k*b_c =
+    // blk_v*d_h = g*r_pad*d_h (delta coherence; the gate keeps blk_k
+    // integral).
+    let blk_k = g * r_pad * d_h / b_c;
+    let blk_v = g * r_pad;
+
+    // ---- the packed q8/o8 head-block regions --------------------------------
+    let q8g = Tensor::intern(
+        tensors,
+        &format!("q8g{li}"),
+        heads * r_pad,
+        d_h,
+        8,
+        Domain::A8,
+    );
+    let o8g = Tensor::intern(
+        tensors,
+        &format!("o8g{li}"),
+        heads * r_pad,
+        d_h,
+        8,
+        Domain::A8,
+    );
 
     // ---- the packed KV group regions + the unrolled K/V chain -------------
-    let mut ktr8_grp_by_group: Vec<u32> = Vec::with_capacity(kv_heads as usize);
-    let mut v8_grp_by_group: Vec<u32> = Vec::with_capacity(kv_heads as usize);
+    // One region per KV stream: group grp's block sits at rows
+    // [grp*blk_k, (grp+1)*blk_k) (ktr8g) / [grp*blk_v, (grp+1)*blk_v)
+    // (v8g) — the group loop frames the tensor at `row_advance` blk_k/blk_v
+    // (the head loop never streams it — Decision 7: the per-group tensors
+    // address non-linearly in a flat head index when g > 1).
+    let ktr8g = Tensor::intern(
+        tensors,
+        &format!("ktr8g{li}"),
+        kv_heads * blk_k,
+        b_c,
+        8,
+        Domain::A8,
+    );
+    let v8g = Tensor::intern(
+        tensors,
+        &format!("v8g{li}"),
+        kv_heads * blk_v,
+        d_h,
+        8,
+        Domain::A8,
+    );
     for kv_h in 0..kv_heads {
-        let gtag = format!("{li}_{kv_h}");
-        let ktr8_grp = Tensor::intern(
-            tensors,
-            &format!("ktr8g{gtag}"),
-            n_kv * d_h,
-            b_c,
-            8,
-            Domain::A8,
-        );
-        let v8_grp = Tensor::intern(
-            tensors,
-            &format!("v8g{gtag}"),
-            n_kv * b_c,
-            d_h,
-            8,
-            Domain::A8,
-        );
         for c in 0..n_kv {
             let ctag = format!("{li}_{kv_h}_{c}");
             let c_base = c * b_c;
@@ -1991,12 +2020,13 @@ fn lower_attention_flash_loops(
             // The tile's slice-store into the packed group region: the
             // plain region store (`kv_pos = false` — no runtime position
             // shift; the chain completes before the KV frame reads the
-            // region).
+            // region). Tile c of group kv_h lands at the group block's
+            // tile-c window.
             ops.push(PrimOp::CacheWrite(CacheWrite {
                 src: ktr8,
-                dst: ktr8_grp,
+                dst: ktr8g,
                 m: d_h,
-                row_off: c * d_h,
+                row_off: kv_h * blk_k + c * d_h,
                 iter_step: 0,
                 kv_pos: false,
             }));
@@ -2019,22 +2049,21 @@ fn lower_attention_flash_loops(
             ops.push(PrimOp::Vec(scale_shift_op(v32, v8, b_c, d_h, qkv_shift)));
             ops.push(PrimOp::CacheWrite(CacheWrite {
                 src: v8,
-                dst: v8_grp,
+                dst: v8g,
                 m: b_c,
-                row_off: c * b_c,
+                row_off: kv_h * blk_v + c * b_c,
                 iter_step: 0,
                 kv_pos: false,
             }));
         }
-        ktr8_grp_by_group.push(ktr8_grp);
-        v8_grp_by_group.push(v8_grp);
     }
 
-    // ---- per (head, query tile): the Q projection + the KV loop + FN ------
+    // ---- the unrolled Q chain: per head x query tile ------------------------
+    // (RoPE `pos` is a per-tile static constant — the ISA blocker; the
+    // quantized tile slice-stores into the packed q8g region at the head
+    // block's tile-r window.)
     for h in 0..heads {
         let tag = format!("{li}_{h}");
-        let kv_h = h / g;
-        let o8 = Tensor::intern(tensors, &format!("o8{tag}"), m, d_h, 8, Domain::A8);
         for r in 0..n_q {
             let r_base = r * b_r;
             let q32 = Tensor::intern(tensors, &format!("q32{tag}_{r}"), b_r, d_h, 32, Domain::C);
@@ -2057,30 +2086,63 @@ fn lower_attention_flash_loops(
             if let Some(rd) = rope_dim {
                 ops.push(PrimOp::Vec(rope_op(q8, b_r, d_h, rd, 0, r_base)));
             }
-            // The per-tile flash intermediates: ONE s/p8/o_acc each, reused
-            // across the KV loop's iterations (the tenants are re-placed by
-            // the body emission — no per-tile tensors).
-            let s = Tensor::intern(tensors, &format!("s{tag}_{r}"), b_r, b_c, 32, Domain::C);
-            let p8 = Tensor::intern(tensors, &format!("p8{tag}_{r}"), b_r, b_c, 8, Domain::A8);
-            // The query tile's O_acc accumulator (no producer: the
-            // one-shot RESET registers its tenant + the golden starts its
-            // row state at (i32::MIN, 0) — the first tile's alpha = 0
-            // zeroes the untouched accumulator bank on top of that).
-            let o_acc = Tensor::intern(tensors, &format!("oacc{tag}_{r}"), b_r, d_h, 32, Domain::C);
-            let ktr8_grp = ktr8_grp_by_group[kv_h as usize];
-            let v8_grp = v8_grp_by_group[kv_h as usize];
-            let body = vec![
-                // S tile = Q8_tile * K^T8_tile (b_r, b_c, k=d_h; B is the
-                // group's packed ktr8 region, frame-stepped at the tile's
-                // row base).
+            // The tile's slice-store into the packed q8g region: head h's
+            // block sits at rows [h*r_pad, (h+1)*r_pad), tile r at the
+            // tile-r window within it.
+            ops.push(PrimOp::CacheWrite(CacheWrite {
+                src: q8,
+                dst: q8g,
+                m: b_r,
+                row_off: h * r_pad + r_base,
+                iter_step: 0,
+                kv_pos: false,
+            }));
+        }
+    }
+
+    // ---- the head loop's body: per query tile, the KV loop + FN -------------
+    // The per-r flash intermediates are shared across the head visits (the
+    // per-visit freshness is the flash recurrence's own: the one-shot RESET
+    // clears the pipe's row state at every (re-)entry and the first tile's
+    // alpha = 0 rescale zeroes the accumulator bank; the previous visit's
+    // FN dropped the golden's row state).
+    let mut head_body: Vec<PrimOp> = Vec::with_capacity(2 * n_q as usize);
+    for r in 0..n_q {
+        let s = Tensor::intern(tensors, &format!("s{li}_{r}"), b_r, b_c, 32, Domain::C);
+        let p8 = Tensor::intern(tensors, &format!("p8{li}_{r}"), b_r, b_c, 8, Domain::A8);
+        // The query tile's O_acc accumulator (no producer: the one-shot
+        // RESET registers its tenant + the golden starts its row state at
+        // (i32::MIN, 0)).
+        let o_acc = Tensor::intern(tensors, &format!("oacc{li}_{r}"), b_r, d_h, 32, Domain::C);
+        head_body.push(PrimOp::Loop {
+            count: n_kv,
+            streams: vec![
+                StreamSpec {
+                    tensor: ktr8g,
+                    row_advance: d_h,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: v8g,
+                    row_advance: b_c,
+                    col_advance: 0,
+                },
+            ],
+            weight_off_step: 0,
+            body: vec![
+                // S tile = Q8_tile * K^T8_tile (b_r, b_c, k=d_h): the A
+                // operand is the packed q8g — the enclosing head frame steps
+                // it a head block per iteration, `a_off` is the tile's row
+                // window within the block; B is the group's packed ktr8
+                // region, frame-stepped at the tile's row base.
                 PrimOp::MatMul(MatMul {
-                    a: q8,
-                    b: ktr8_grp,
+                    a: q8g,
+                    b: ktr8g,
                     c: s,
                     m: b_r,
                     n: b_c,
                     k: d_h,
-                    a_off: 0,
+                    a_off: r * b_r,
                     b_off: 0,
                     c_off: 0,
                     weight,
@@ -2113,7 +2175,7 @@ fn lower_attention_flash_loops(
                 // carries the running sum across the KV iterations).
                 PrimOp::MatMul(MatMul {
                     a: p8,
-                    b: v8_grp,
+                    b: v8g,
                     c: o_acc,
                     m: b_r,
                     n: d_h,
@@ -2124,48 +2186,142 @@ fn lower_attention_flash_loops(
                     weight,
                     zero_acc: false,
                 }),
-            ];
-            ops.push(PrimOp::Loop {
-                count: n_kv,
+            ],
+        });
+        // FlashNormalize: q = recip32(2^32, l_i); the o8g rows
+        // [pos, pos + b_r) = clamp8(((O_acc*q)>>16 + 64) >> (7 + o_shift))
+        // — the fast path's O ScaleShift domain. The out is the packed o8g
+        // stream: the per-tile write-back rides the head frame at the head
+        // block's static `pos` window.
+        head_body.push(PrimOp::Vec(VecOp {
+            kind: VecKind::FlashNormalize,
+            in1: o_acc,
+            in2: NO_TENSOR,
+            out: o8g,
+            m: b_r,
+            n: d_h,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: o_shift as u8,
+            in1_bits: 32,
+            in2_bits: 0,
+            out_bits: 8,
+            pos: r * b_r,
+            kv_mask: false,
+        }));
+    }
+
+    // ---- the head loop (+ the group loop for GQA) ----------------------------
+    if g == 1 {
+        // MHA: every head owns its KV block — the group level merges into
+        // the head loop (one frame, count = heads, delta = r_pad*d_h; all
+        // four streams step the same byte delta: q8g/o8g r_pad*d_h,
+        // ktr8g blk_k*b_c = r_pad*d_h, v8g blk_v*d_h = r_pad*d_h).
+        ops.push(PrimOp::Loop {
+            count: heads,
+            streams: vec![
+                StreamSpec {
+                    tensor: q8g,
+                    row_advance: r_pad,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: o8g,
+                    row_advance: r_pad,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: ktr8g,
+                    row_advance: blk_k,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: v8g,
+                    row_advance: blk_v,
+                    col_advance: 0,
+                },
+            ],
+            weight_off_step: 0,
+            body: head_body,
+        });
+    } else {
+        // GQA: the group loop frames the packed KV regions (blk_k/blk_v rows
+        // per group — delta g*r_pad*d_h, shared with the group blocks of
+        // q8g/o8g) and the head-in-group loop frames the packed q8g/o8g
+        // (r_pad rows per head — delta r_pad*d_h). The KV regions never ride
+        // the head frame (Decision 7 — they address non-linearly in a flat
+        // head index when g > 1).
+        ops.push(PrimOp::Loop {
+            count: kv_heads,
+            streams: vec![
+                StreamSpec {
+                    tensor: q8g,
+                    row_advance: g * r_pad,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: o8g,
+                    row_advance: g * r_pad,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: ktr8g,
+                    row_advance: blk_k,
+                    col_advance: 0,
+                },
+                StreamSpec {
+                    tensor: v8g,
+                    row_advance: blk_v,
+                    col_advance: 0,
+                },
+            ],
+            weight_off_step: 0,
+            body: vec![PrimOp::Loop {
+                count: g,
                 streams: vec![
                     StreamSpec {
-                        tensor: ktr8_grp,
-                        row_advance: d_h,
+                        tensor: q8g,
+                        row_advance: r_pad,
                         col_advance: 0,
                     },
                     StreamSpec {
-                        tensor: v8_grp,
-                        row_advance: b_c,
+                        tensor: o8g,
+                        row_advance: r_pad,
                         col_advance: 0,
                     },
                 ],
                 weight_off_step: 0,
-                body,
-            });
-            // FlashNormalize: q = recip32(2^32, l_i); the o8 rows
-            // [r_base, r_base + b_r) = clamp8(((O_acc*q)>>16 + 64) >>
-            // (7 + o_shift)) — the fast path's O ScaleShift domain.
-            ops.push(PrimOp::Vec(VecOp {
-                kind: VecKind::FlashNormalize,
-                in1: o_acc,
-                in2: NO_TENSOR,
-                out: o8,
-                m: b_r,
-                n: d_h,
-                off1: 0,
-                off2: 0,
-                off_out: 0,
-                shift: o_shift as u8,
-                in1_bits: 32,
-                in2_bits: 0,
-                out_bits: 8,
-                pos: r_base,
-                kv_mask: false,
-            }));
-        }
-        o8_by_head.push(o8);
+                body: head_body,
+            }],
+        });
     }
-    Ok(())
+
+    // ---- pass B (7b-1: the unrolled per-head Y matmuls) ----------------------
+    // Y += O8g_h * Wo[:, h]  (m, d, k=d_h) per head, accumulated in one C
+    // tensor — the A operand reads the head's packed o8g block at the static
+    // `a_off = h*r_pad` (the live window is m rows; the R-padding's dead
+    // rows are never read). Loop B (the Y-strip RMW body) lands with 7b-2.
+    for h in 0..heads {
+        ops.push(PrimOp::MatMul(MatMul {
+            a: o8g,
+            b: wo,
+            c: y,
+            m,
+            n: d,
+            k: d_h,
+            a_off: h * r_pad,
+            b_off: h * d_h,
+            c_off: 0,
+            weight,
+            zero_acc: true,
+        }));
+    }
+
+    // Final quantization of the accumulated Y (Int32 -> Int8 output).
+    let y8 = Tensor::intern(tensors, &format!("y8{li}"), m, d, 8, Domain::A8);
+    ops.push(PrimOp::Vec(scale_shift_op(y, y8, m, d, qkv_shift)));
+    Ok(y8)
 }
 
 /// The looped single-block fast path (plan Phase 6a): the per-head op list
