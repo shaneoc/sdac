@@ -488,3 +488,117 @@ fn cosim_gdn_head_loops_16x16_bit_exact() {
     };
     cosim_cfgd("gdn16", &g, &cosim_cfg16(&g.name));
 }
+
+/// The 32x32 config for the nested-geometry attention co-sim (plan Phase
+/// 6d): the looped attention's projections' k = d = 32 single k-tile needs
+/// `w_depth >= 32` — the 1 KiB W-SRAM gives `w_depth = 2048·8/(36·8) = 28`
+/// (`cosim_cfg`), so the W-SRAM doubles to 2 KiB (`w_depth = 56`). The
+/// 1 KiB act-SRAM's `a_depth = 32` holds the d = 32 operands and the 4 KiB
+/// acc-SRAM's `c_depth = 32` holds the S/O C rows.
+fn cosim_cfg_nested32(model: &str) -> HwConfig {
+    HwConfig {
+        model: model.into(),
+        tech: "t".into(),
+        pe_rows: 32,
+        pe_cols: 32,
+        precision: Precision::Int8,
+        weight_sram_kb: 2,
+        act_sram_kb: 1,
+        acc_sram_kb: 4,
+        dma_bus_bits: 64,
+        vector_lanes: 32,
+        fifo_depth: 32,
+        spare_pe_cols: 4,
+        spare_sram_rows: 382,
+        dse: Default::default(),
+    }
+}
+
+/// The nested-geometry attention head loops (plan Phase 6d) through the
+/// emitted RTL on the 32x32 geometry: m=8, d=32, heads=4, kv_heads=2,
+/// rope=8 — the TRUE nesting (g = 2): the FRAMED A1 group loop (count = 2)
+/// with the nested A2 head-in-group loop (count = 2) + the count = 4 pass-B
+/// loop, the multi-frame Q W-load (riding BOTH stepping frames — the
+/// golden's `b_off_extra` = a1·g·d_h + a2·d_h), the g = 2 ktr8/v8 pitch
+/// composition at the shared R = max(m, d) = 32 pitch, and the looped
+/// RoPE. None of the existing co-sims reach it: the 8x8/32x32 model co-sims'
+/// attentions fall back to the unrolled form (d > pe_cols or the beat gate —
+/// the llama block's d = 64 > 32), the 16x16 geometry cannot hold d >= 32,
+/// and the schedule census tests run MHA (g = 1 inlines A2). The Single
+/// cache mode keeps the co-sim off the cached flow's A-bank-bound decode
+/// (the looped decode's `max_seq >= g·d = 64` exceeds this geometry's
+/// `a_depth = 32`); the cached looped flow's RTL validation is the 16x16
+/// e2e (g = 1) + this test's nesting.
+#[test]
+fn cosim_attention_head_loops_32x32_bit_exact() {
+    use sdac_compiler::PrimOp;
+    use sdac_ir::model::LayerSpec;
+    let g = ModelGraph {
+        name: "attn_loops".into(),
+        max_seq_len: None,
+        seed: 7,
+        layers: vec![LayerSpec::FusedAttention {
+            m: 8,
+            d: 32,
+            heads: 4,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+            kv_heads: Some(2),
+            rope_dim: Some(8),
+        }],
+    };
+    let cfg = cosim_cfg_nested32(&g.name);
+    // Structural pre-check: the co-sim must validate the NESTED loop form
+    // (a gate regression would silently fall back to the unrolled per-head
+    // expansion and still co-sim bit-exact). The nesting: A1 (count =
+    // kv_heads = 2, the framed group loop, weight_off_step = g·d_h) carries
+    // the nested A2 (count = g = 2, weight_off_step = d_h, the 7-op
+    // per-head chain with RoPE); pass B is its own top-level loop (count =
+    // heads = 4, the single resident-accumulator matmul).
+    let p = lower(&g, &cfg).expect("lowers");
+    let top: Vec<&PrimOp> = p
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, PrimOp::Loop { .. }))
+        .collect();
+    assert_eq!(top.len(), 2, "the A1 + pass-B top-level loops: {top:?}");
+    let (a1, b) = match (&top[0], &top[1]) {
+        (
+            PrimOp::Loop {
+                count: c1,
+                weight_off_step: s1,
+                body: b1,
+                ..
+            },
+            PrimOp::Loop {
+                count: c2,
+                weight_off_step: s2,
+                body: b2,
+                ..
+            },
+        ) => {
+            assert_eq!((*c1, *s1), (2, 16), "A1: count = kv_heads, step = g·d_h");
+            assert_eq!((*c2, *s2), (4, 8), "B: count = heads, step = d_h");
+            (b1, b2)
+        }
+        _ => unreachable!(),
+    };
+    let a2 = a1
+        .iter()
+        .find_map(|op| match op {
+            PrimOp::Loop {
+                count,
+                weight_off_step,
+                body,
+                ..
+            } if *count == 2 && *weight_off_step == 8 => Some(body),
+            _ => None,
+        })
+        .expect("A1 carries the nested A2 head-in-group loop");
+    assert_eq!(a2.len(), 7, "the 7-op per-head chain (Q..O8, RoPE inline)");
+    match &b[0] {
+        PrimOp::MatMul(mm) => assert!(!mm.zero_acc, "Y accumulates across head iterations"),
+        _ => panic!("pass B's body must be the single matmul"),
+    }
+    cosim_cfgd("attn32", &g, &cfg);
+}

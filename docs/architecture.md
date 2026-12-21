@@ -2527,11 +2527,18 @@ weights it carries.
    slower simulation for a ~3x faster build) and driven by the closed-loop
    `tb_npu.cpp` (boot-loads the 192-bit uop ROM word-wise, models off-chip
    memory with 1-cycle read latency, runs the program to `halt`, compares
-   the final off-chip state). Three gates: the 8x8 pre-norm block (the e2e
-   model through the emitted RTL, ~14 s wall) and the 32x64 llama and
-   Qwen3.8-hybrid blocks on a 32x32 config (1024-PE arrays the Rust
-   CycleSim covers only impractically, ~85-90 s wall each, dominated by
-   the co-sim build). The expected state is the golden run's final values
+    the final off-chip state). The gates: the 8x8 pre-norm block (the e2e
+    model through the emitted RTL, ~14 s wall); the 16x16 GDN head loops
+    (the two-loop form's new frame shapes — plan Phase 5d-4); the 32x64
+    llama and Qwen3.8-hybrid blocks on a 32x32 config (1024-PE arrays the
+    Rust CycleSim covers only impractically, ~85-90 s wall each, dominated
+    by the co-sim build); and the 32x32 nested attention head loops (plan
+    Phase 6d: m=8, d=32, heads=4, kv_heads=2, rope=8 on a 2 KiB-W-SRAM
+    32x32 config — the TRUE g = 2 nesting (framed A1 group loop + nested
+    A2 head-in-group loop + pass-B loop, the multi-frame Q W-load, the
+    pitch composition), with a structural pre-check pinning the looped
+    form so a gate regression cannot silently downgrade the co-sim to the
+    unrolled expansion). The expected state is the golden run's final values
    for every region the schedule stores (`golden_run_all` + the schedule's
    `DmaStore` uops); every other byte — input/weight staging, never-stored
    regions, everything outside the regions — must remain exactly as filled,
