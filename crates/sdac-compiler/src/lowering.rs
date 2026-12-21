@@ -982,6 +982,58 @@ fn lower_attention(
     // Per-head tensor table (ids captured for pass B).
     let mut o8_by_head: Vec<u32> = Vec::new();
     if let CacheMode::Decode { max_seq } = cache_mode {
+        // The looped decode (plan Phase 6c) vs the unrolled per-head op
+        // list: [`lower_attention_head_loops`] rolls the same A1 (group) /
+        // A2 (head-in-group) / pass-B nesting as the looped prefill — the
+        // cache window (kc/vc) and the K^T re-pack (ktr8) ride A1 as
+        // READ-ONLY streams, the per-head chain carries the masked
+        // Softmax — O(1) ops per layer regardless of `heads`/`kv_heads`
+        // (the uop-ROM invariant). The gate (all forced by the single
+        // per-frame delta and the weight regions' pitch shared across the
+        // two cached subroutines):
+        // - `max_seq % g == 0` — the head-block pitch P = max_seq/g
+        //   integral;
+        // - `max_seq >= g * d` — the weight-pitch floor `P·d_h >= d·d_h`
+        //   (the wq/wo block pitch must EQUAL the frame delta AND cover the
+        //   natural packed block — no ISA escape: the aux step is
+        //   store-only);
+        // - `d_h % beat == 0` / `max_seq % beat == 0` — the stream regions'
+        //   strides beat-aligned (cols == stride: the frame step
+        //   `ra·stride` and the golden's row base `ra·cols` agree);
+        // - the depth floors: the kc A-load / p8 rows + the projections'
+        //   operands (a_depth), the O mm's `k = max_seq` single k-tile
+        //   (w_depth), the Transpose's C depth + the S width (c_depth /
+        //   pe_cols);
+        // - the RoPE single-strip: `rd <= d_h` and `d_h <= pe_rows`.
+        // A miss keeps the unrolled form below (Decision 3 fallback).
+        let beat = cfg.dma_bus_bits / 8;
+        let looped = max_seq % g == 0
+            && max_seq >= g * d
+            && d_h % beat == 0
+            && max_seq % beat == 0
+            && d <= cfg.pe_cols
+            && max_seq <= cfg.pe_cols
+            && d <= cfg
+                .pe_rows
+                .min(cfg.a_slice_depth())
+                .min(cfg.w_slice_depth())
+            && d_h
+                <= cfg
+                    .pe_rows
+                    .min(cfg.a_slice_depth())
+                    .min(cfg.w_slice_depth())
+            && d_h <= cfg.c_slice_depth()
+            && max_seq
+                <= cfg
+                    .a_slice_depth()
+                    .min(cfg.w_slice_depth())
+                    .min(cfg.c_slice_depth())
+            && rope_dim.is_none_or(|rd| rd <= d_h && d_h <= cfg.pe_rows);
+        if looped {
+            return lower_attention_head_loops(
+                tensors, ops, li, x, cur_k, weight, m, d, heads, kv_heads, rope_dim, cache_mode,
+            );
+        }
         // Autoregressive decode (m == 1): the new token attends over the
         // persistent KV cache. The per-KV-group caches (kc/vc) were created
         // by the prefill pass ([`intern_persistent`] finds them); the new
@@ -1195,23 +1247,25 @@ fn lower_attention(
             o8_by_head.push(o8);
         }
     } else if attention_fast_path(m, cfg) {
-        // The head-loop fast path (plan Phase 6a) vs the unrolled per-head
+        // The head-loop fast path (plan Phase 6a/6b) vs the unrolled per-head
         // op list: [`lower_attention_head_loops`] emits O(1) ops per layer
         // regardless of `heads`/`kv_heads` (the uop-ROM invariant), but it
         // needs the packed streams beat-aligned, the ktr8 group pitch
         // integral, and every body matmul single-tile:
         // - `Single` or `Prefill` cache mode (the prefill path's looped
         //   CacheWrite body op, the aux-step store into the stacked cache;
-        //   decode stays unrolled until Phase 6c, and the unrolled fallback
-        //   keeps the cache writes);
+        //   the DECODE path has its own gate above — plan Phase 6c — and a
+        //   miss there keeps the unrolled decode with its per-head cache
+        //   writes);
         // - `d <= pe_cols` — Loop B's C width (Y, d wide) + the projections'
         //   n-tiles;
         // - `d_h % beat == 0` / `m % beat == 0` — the packed streams'
         //   strides are beat-aligned (cols == stride: the frame step
         //   `ra·stride` and the golden's row base `ra·cols` agree);
-        // - `m | g·R·d_h` — the ktr8 group pitch K_rows = g·R·d_h/m is
-        //   integral (the A1 frame's one delta is the streams' common step
-        //   g·R·d_h);
+        // - the ktr8 group pitch integral: `m | g·R·d_h` for Single
+        //   (K_rows = g·R·d_h/m, the A1 frame's one delta is the streams'
+        //   common step g·R·d_h); `m | max_seq·d_h` for Prefill (the P
+        //   packing's K_rows = max_seq·d_h/m — see below);
         // - every body matmul single-tile: the projections'/S mm's k = d /
         //   d_h and the O mm's k = m are single k-tiles (`k_t`), every M
         //   depth m is a single m-tile (`m_t`);
@@ -1221,11 +1275,27 @@ fn lower_attention(
         // pre-loop schedules.
         let beat = cfg.dma_bus_bits / 8;
         let r_gate = m.max(d);
+        // The cached passes pack the head streams at the shared pitch
+        // `P = max_seq / g` (not `max(m, d)`) — the plan's weight block
+        // pitch is one number for both cached subroutines, and the decode's
+        // A1 delta is forced to `max_seq * d_h` by the stacked cache window
+        // (the A1 delta is `g * pitch`). So the prefill gate adds: the
+        // divisibility, the weight-pitch floor `P >= d`, the prefill's m-row
+        // `o8` blocks fitting P rows, and the ktr8 group pitch integrality
+        // at the P packing (`k_rows = max_seq·d_h/m`).
+        let (k_num, cached_extra) = match cache_mode {
+            CacheMode::Prefill { max_seq } => (
+                max_seq * d_h,
+                max_seq % g == 0 && max_seq >= g * d && m <= max_seq / g,
+            ),
+            _ => (g * r_gate * d_h, true),
+        };
         let looped = matches!(cache_mode, CacheMode::Single | CacheMode::Prefill { .. })
+            && cached_extra
             && d <= cfg.pe_cols
             && d_h % beat == 0
             && m % beat == 0
-            && (g * r_gate * d_h) % m == 0
+            && k_num % m == 0
             && d <= cfg
                 .pe_rows
                 .min(cfg.a_slice_depth())
@@ -1717,16 +1787,21 @@ fn lower_attention(
 /// regardless of `heads`/`kv_heads` (the uop-ROM invariant).
 ///
 /// - **Loop A1** (the GROUP loop, count = kv_heads): the per-group K/V chain
-///   (K mm, SS, RoPE, Extend, Transpose, SS -> `ktr8`; V mm, SS -> `v8`) +
-///   the nested Loop A2. `weight_off_step = g·d_h` steps the K/V weight
-///   blocks (the group's first head's slice — the block set
-///   `{kv_h·g·d_h}` gives the region's `off_step`).
+///   (K mm, SS, RoPE, then — cached — the aux-step CacheWrite into the
+///   stacked K cache, then Extend, Transpose, SS -> `ktr8`; V mm, then
+///   — cached — the V quantize and its aux-step CacheWrite, or for decode
+///   the v8 quantize the store rides directly; then SS -> `v8`) + the
+///   nested Loop A2. `weight_off_step = g·d_h` steps the K/V weight blocks
+///   (the group's first head's slice — the block set `{kv_h·g·d_h}` gives
+///   the region's `off_step`).
 /// - **Loop A2** (the head-in-group loop, count = g): the per-head chain
 ///   (Q mm, SS, RoPE, S mm, Softmax, O mm, SS -> `o8` write-back).
 ///   `weight_off_step = d_h` steps the Q weight blocks; the Q mm's W-load
 ///   rides BOTH frames (the golden's `b_off_extra` = a1·g·d_h + a2·d_h =
 ///   head_id·d_h — the head's block). `g = 1` (MHA) inlines: a count = 1
-///   level pushes no frame, the group level IS the head level.
+///   level pushes no frame, the group level IS the head level. The decode's
+///   Softmax carries `kv_mask` (the unpopulated-cache-tail bound) and the
+///   O mm reads the group's V-cache window instead of `v8`.
 /// - **Loop B** (pass B alone, top-level, count = heads): the single
 ///   resident-accumulator matmul `Y += o8_h·Wo[:,h]` (`zero_acc = false`,
 ///   the pre-frame zero C-load) — a nested resident accumulator is
@@ -1734,19 +1809,29 @@ fn lower_attention(
 ///   level), so pass B is its OWN top-level loop (the GDN loop-2 pattern).
 ///   The final `y8` SS stays top-level after it.
 ///
-/// The packed streams ride the frame deltas (R = max(m, d), the GDN's
-/// common pitch): head `h = a1·g + a2` owns region rows `[h·R, h·R + m)` of
-/// `o8` (heads·R, d_h) — A1 steps it by g·R (ra = g·R) and A2 by R (ra = R),
-/// so the hardware's `Σ iter_f·delta_f` and the golden's row base agree
-/// (`delta = ra·stride`, `stride = cols` under the beat gates). `v8`
-/// (heads·R, d_h) is A1-only (ra = g·R — the group's V at rows
-/// `[kv_h·g·R, ...)`; A2's O mm reads it through the inherited A1 base —
-/// the g heads of a group share the V). `ktr8` (kv_heads·K_rows, m) is
-/// A1-only (ra = K_rows = g·R·d_h/m — the A1 frame's ONE delta is the
-/// streams' common step g·R·d_h, so K_rows·m = g·R·d_h; the gate requires
-/// `m | g·R·d_h`). The S/O mm B-loads read the ktr8/v8 blocks as whole
-/// region rows (the stream-B whole-rows form) and ride A1 only (A2 is not
-/// their stream's level — `classify_dma` excludes it).
+/// The packed streams ride the frame deltas at the pass's common pitch X:
+/// `max(m, d)` for Single (the GDN's R), `P = max_seq / g` for the cached
+/// passes (the weight regions' pitch is shared across the two subroutines —
+/// see the `cache_max_seq` note below). Head `h = a1·g + a2` owns region
+/// rows `[h·X, h·X + m)` of `o8` (heads·X, d_h) — A1 steps it by g·X (ra =
+/// g·X) and A2 by X (ra = X), so the hardware's `Σ iter_f·delta_f` and the
+/// golden's row base agree (`delta = ra·stride`, `stride = cols` under the
+/// beat gates). `v8` (heads·X, d_h) is A1-only (ra = g·X — the group's V at
+/// rows `[kv_h·g·X, ...)`; A2's O mm reads it through the inherited A1 base
+/// — the g heads of a group share the V); the DECODE's `v8` is a (1, d_h)
+/// BODY-INTERNAL tensor instead (its O mm reads the V cache). `ktr8` is
+/// (kv_heads·K_rows, m) for Single/Prefill — A1-only (ra = K_rows =
+/// g·X·d_h/m; the A1 frame's ONE delta is the streams' common step
+/// g·X·d_h, so K_rows·m = g·X·d_h; the gate requires `m | g·X·d_h`) — but
+/// (kv_heads·d_h, max_seq) for decode (ra = d_h: the A1 write-back stores
+/// the re-packed cache window, the step d_h·max_seq = the A1 delta; the
+/// A2 S mm reads the group's d_h whole region rows as its B). The cached
+/// passes additionally stream the stacked K/V caches (`kc`/`vc`,
+/// kv_heads·max_seq rows) A1-only as READ-ONLY row streams (ra = max_seq —
+/// the group window; decode's A1 delta is max_seq·d_h). The S/O mm B-loads
+/// read the ktr8/v8/vc blocks as whole region rows (the stream-B
+/// whole-rows form) and ride A1 only (A2 is not their stream's level —
+/// `classify_dma` excludes it).
 ///
 /// The per-head/per-group intermediates (q32/q8/s/p8/o32/k32/k8/k8c/ktr/
 /// v32) are SHARED single tensors (O(1), not O(heads)): the body rewrites
@@ -1774,10 +1859,25 @@ fn lower_attention_head_loops(
     let x = ensure_a8(tensors, ops, x, cur_k, &format!("ax{li}"))?;
     let d_h = d / heads;
     let g = heads / kv_heads;
-    // The common stream pitch (the GDN's R): head blocks of `o8`/`v8` are
-    // disjoint (R >= m) and the weight regions' frame deltas compose (the
-    // plan's per-frame canonical pitch).
-    let r = m.max(d);
+    // The common stream pitch: `max(m, d)` for the Single pass (the GDN's R:
+    // head blocks of `o8`/`v8` are disjoint, R >= m). The cached passes pack
+    // the head streams at `P = max_seq / g` instead: the plan's weight block
+    // pitch is ONE number for both subroutines (the Q/K/V W-loads ride the
+    // shared frames at it), and the decode's A1 frame delta is forced to
+    // `max_seq * d_h` by the stacked cache window (the kc/vc streams step
+    // `max_seq` rows per group iteration) — the A1 delta is `g * pitch`, so
+    // the cached pitch is P. The gate guarantees the divisibility, the
+    // weight-pitch floor `P >= d`, and the prefill's m-row `o8` blocks
+    // fitting P rows.
+    let cache_max_seq = match cache_mode {
+        CacheMode::Prefill { max_seq } | CacheMode::Decode { max_seq } => Some(max_seq),
+        CacheMode::Single => None,
+    };
+    let r = match cache_max_seq {
+        Some(max_seq) => max_seq / g,
+        None => m.max(d),
+    };
+    let decode = matches!(cache_mode, CacheMode::Decode { .. });
     let wq = intern_weight(tensors, &format!("wq{li}"), d, d);
     let wk = intern_weight(tensors, &format!("wk{li}"), d, kv_heads * d_h);
     let wv = intern_weight(tensors, &format!("wv{li}"), d, kv_heads * d_h);
@@ -1785,19 +1885,62 @@ fn lower_attention_head_loops(
     let y = Tensor::intern(tensors, &format!("y{li}"), m, d, 32, Domain::C);
     let qkv_shift = fp::shift_to_bits(d, 8);
     let smx_shift = fp::shift_to_bits(d_h, 8);
-    let o_shift = fp::shift_to_bits(m, 8);
+    // The O accumulator's quantization shift: the O mm's accumulation depth
+    // (k) — `m` for the Single/Prefill passes (the group's m v8 rows),
+    // `max_seq` for decode (the cache's max_seq rows).
+    let o_shift = fp::shift_to_bits(
+        match cache_mode {
+            CacheMode::Decode { max_seq } => max_seq,
+            _ => m,
+        },
+        8,
+    );
+
+    // The decode pass's cache streams: the stacked K/V caches (created by the
+    // prefill pass — `intern_persistent` finds them) ride A1 as READ-ONLY row
+    // streams (ra = max_seq: the group window). The prefill pass's aux-step
+    // CacheWrites write the same two tensors.
+    let (kc, vc) = match cache_mode {
+        CacheMode::Prefill { max_seq } | CacheMode::Decode { max_seq } => (
+            intern_persistent(tensors, &format!("kc{li}"), kv_heads * max_seq, d_h),
+            intern_persistent(tensors, &format!("vc{li}"), kv_heads * max_seq, d_h),
+        ),
+        CacheMode::Single => (NO_TENSOR, NO_TENSOR),
+    };
+
+    // The K^T re-pack shapes: the Single/Prefill passes re-pack the fresh K8
+    // (m rows); decode re-packs the cache window (max_seq rows) — the
+    // k8c/ktr/ktr8 chain the unrolled decode's, shared across the groups.
+    // Decode's ktr8 is (kv_heads·d_h, max_seq): the A1 write-back stores
+    // d_h rows per group iteration at the ra = d_h base (the step
+    // d_h·max_seq = the A1 delta), and the A2 S mm reads the group's d_h
+    // whole region rows as its B.
+    let k_rows = (g * r * d_h) / m; // the gate: m | g·R·d_h (Single/Prefill)
+    let (k8c_rows, ktr_cols, ktr8_rows, ktr8_cols, s_cols) = match cache_mode {
+        CacheMode::Decode { max_seq } => (max_seq, max_seq, kv_heads * d_h, max_seq, max_seq),
+        _ => (m, m, kv_heads * k_rows, m, m),
+    };
 
     // The packed streams: `o8` (heads·R, d_h) rides A1 (ra = g·R) + A2
-    // (ra = R) + Loop B (ra = R); `v8` (heads·R, d_h) A1-only (ra = g·R);
-    // `ktr8` (kv_heads·K_rows, m) A1-only (ra = K_rows).
+    // (ra = R) + Loop B (ra = R); `v8` A1-only — a (heads·R, d_h) stream for
+    // Single/Prefill (ra = g·R; the O mm reads the group's m whole region
+    // rows), but a (1, d_h) BODY-INTERNAL tensor for decode (its O mm reads
+    // the V cache, not v8 — the SS quantize keeps a full tenant the aux-step
+    // CacheWrite rides).
     let o8 = Tensor::intern(tensors, &format!("o8{li}"), heads * r, d_h, 8, Domain::A8);
-    let v8 = Tensor::intern(tensors, &format!("v8{li}"), heads * r, d_h, 8, Domain::A8);
-    let k_rows = (g * r * d_h) / m; // the gate: m | g·R·d_h
+    let v8 = Tensor::intern(
+        tensors,
+        &format!("v8{li}"),
+        if decode { 1 } else { heads * r },
+        d_h,
+        8,
+        Domain::A8,
+    );
     let ktr8 = Tensor::intern(
         tensors,
         &format!("ktr8{li}"),
-        kv_heads * k_rows,
-        m,
+        ktr8_rows,
+        ktr8_cols,
         8,
         Domain::A8,
     );
@@ -1805,13 +1948,13 @@ fn lower_attention_head_loops(
     // The shared per-head/per-group intermediates (O(1) tensors).
     let q32 = Tensor::intern(tensors, &format!("q32{li}"), m, d_h, 32, Domain::C);
     let q8 = Tensor::intern(tensors, &format!("q8{li}"), m, d_h, 8, Domain::A8);
-    let s = Tensor::intern(tensors, &format!("s{li}"), m, m, 32, Domain::C);
-    let p8 = Tensor::intern(tensors, &format!("p8{li}"), m, m, 8, Domain::A8);
+    let s = Tensor::intern(tensors, &format!("s{li}"), m, s_cols, 32, Domain::C);
+    let p8 = Tensor::intern(tensors, &format!("p8{li}"), m, s_cols, 8, Domain::A8);
     let o32 = Tensor::intern(tensors, &format!("o32{li}"), m, d_h, 32, Domain::C);
     let k32 = Tensor::intern(tensors, &format!("k32{li}"), m, d_h, 32, Domain::C);
     let k8 = Tensor::intern(tensors, &format!("k8{li}"), m, d_h, 8, Domain::A8);
-    let k8c = Tensor::intern(tensors, &format!("k8c{li}"), m, d_h, 8, Domain::C);
-    let ktr = Tensor::intern(tensors, &format!("ktr{li}"), d_h, m, 8, Domain::C);
+    let k8c = Tensor::intern(tensors, &format!("k8c{li}"), k8c_rows, d_h, 8, Domain::C);
+    let ktr = Tensor::intern(tensors, &format!("ktr{li}"), d_h, ktr_cols, 8, Domain::C);
     let v32 = Tensor::intern(tensors, &format!("v32{li}"), m, d_h, 32, Domain::C);
 
     let proj = |b: u32, c: u32| {
@@ -1843,14 +1986,15 @@ fn lower_attention_head_loops(
         a2_body.push(PrimOp::Vec(rope_op(q8, m, d_h, rd, 0, 0)));
     }
     a2_body.extend_from_slice(&[
-        // S_h = Q8_h·ktr8 (m, m, k=d_h; B = the group's ktr8 block —
-        // d_h whole region rows at the inherited A1 base).
+        // S_h = Q8_h·ktr8 (m, s_cols, k=d_h; B = the group's ktr8 block —
+        // d_h whole region rows at the inherited A1 base). Decode: the
+        // cache re-pack (s_cols = max_seq columns).
         PrimOp::MatMul(MatMul {
             a: q8,
             b: ktr8,
             c: s,
             m,
-            n: m,
+            n: s_cols,
             k: d_h,
             a_off: 0,
             b_off: 0,
@@ -1859,14 +2003,17 @@ fn lower_attention_head_loops(
             zero_acc: true,
         }),
         // Softmax reads the Int32 S row directly (shift-invariant) and
-        // writes Int8 bytes to the A bank (the single-strip form).
+        // writes Int8 bytes to the A bank (the single-strip form). Decode:
+        // `kv_mask` — the unpopulated cache tail (columns >= pos_offset + m)
+        // drops out (FLAG_KV_MASK; the bound is exact because the decode row
+        // window starts at global column 0).
         PrimOp::Vec(VecOp {
             kind: VecKind::Softmax,
             in1: s,
             in2: NO_TENSOR,
             out: p8,
             m,
-            n: m,
+            n: s_cols,
             off1: 0,
             off2: 0,
             off_out: 0,
@@ -1875,17 +2022,19 @@ fn lower_attention_head_loops(
             in2_bits: 0,
             out_bits: 8,
             pos: 0,
-            kv_mask: false,
+            kv_mask: decode,
         }),
-        // O_h = P8_h·v8 (m, d_h, k=m; B = the group's v8 block — m whole
-        // region rows at the inherited A1 base).
+        // O_h = P8_h·(v8 | vc) (m, d_h, k=s_cols; B = the group's v8 block
+        // (Single/Prefill — m whole region rows at the inherited A1 base) or
+        // the group's V-cache window (decode — max_seq whole region rows of
+        // the stacked vc at the A1 base; the masked P8 tail contributes 0)).
         PrimOp::MatMul(MatMul {
             a: p8,
-            b: v8,
+            b: if decode { vc } else { v8 },
             c: o32,
             m,
             n: d_h,
-            k: m,
+            k: s_cols,
             a_off: 0,
             b_off: 0,
             c_off: 0,
@@ -1905,13 +2054,13 @@ fn lower_attention_head_loops(
     if let Some(rd) = rope_dim {
         a1_body.push(PrimOp::Vec(rope_op(k8, m, d_h, rd, 0, 0)));
     }
-    // Cached prefill (Phase 6b): the group's rotated K lands in the STACKED
-    // cache (kc{li}, kv_heads*max_seq rows) at the loop iteration t's window
-    // - the aux-step CacheWrite (iter_step = max_seq rows = the group pitch).
-    // The store rides k8's full bank tenant (right after the RoPE, nothing
-    // in between evicts it).
-    if let CacheMode::Prefill { max_seq } = cache_mode {
-        let kc = intern_persistent(tensors, &format!("kc{li}"), kv_heads * max_seq, d_h);
+    // Cached prefill/decode (Phase 6b/6c): the group's rotated K lands in
+    // the STACKED cache (kc{li}, kv_heads*max_seq rows) at the loop
+    // iteration t's window - the aux-step CacheWrite (iter_step = max_seq
+    // rows = the group pitch; decode's store additionally rides the runtime
+    // pos_offset via FLAG_KV_POS). The store rides k8's full bank tenant
+    // (right after the RoPE, nothing in between evicts it).
+    if let CacheMode::Prefill { max_seq } | CacheMode::Decode { max_seq } = cache_mode {
         a1_body.push(PrimOp::CacheWrite(CacheWrite {
             src: k8,
             dst: kc,
@@ -1921,15 +2070,17 @@ fn lower_attention_head_loops(
         }));
     }
     a1_body.extend_from_slice(&[
-        // The K^T re-pack chain on the *quantized* K8 (the unrolled path's
-        // chain verbatim): Extend (A->C), Transpose (C->C, the two C
-        // banks), ScaleShift(0) (C->A, the ktr8 stream write-back at the
-        // A1 base — the group's block of d_h whole region rows).
+        // The K^T re-pack chain (the unrolled path's chain verbatim): Extend
+        // (A->C), Transpose (C->C, the two C banks), ScaleShift(0) (C->A,
+        // the ktr8 stream write-back at the A1 base). The prefill Extend
+        // reads the fresh k8 tenant (m rows); the decode Extend A-loads the
+        // cache's group window (kc's max_seq rows at the A1 base — the
+        // new row included: the CacheWrite above committed it).
         PrimOp::Vec(vec_op(VecOpSpec {
             kind: VecKind::Extend,
-            in1: k8,
+            in1: if decode { kc } else { k8 },
             out: k8c,
-            m,
+            m: k8c_rows,
             n: d_h,
             shift: 0,
             in1_bits: 8,
@@ -1939,7 +2090,7 @@ fn lower_attention_head_loops(
             kind: VecKind::Transpose,
             in1: k8c,
             out: ktr,
-            m,
+            m: k8c_rows,
             n: d_h,
             shift: 0,
             in1_bits: 8,
@@ -1950,35 +2101,51 @@ fn lower_attention_head_loops(
             in1: ktr,
             out: ktr8,
             m: d_h,
-            n: m,
+            n: ktr_cols,
             shift: 0,
             in1_bits: 8,
             out_bits: 8,
         })),
-        // V_{kv_h} = X·Wv[:,kv_h] (the cached V write + the v8 stream
-        // write-back follow the re-pack chain, below).
+        // V_{kv_h} = X·Wv[:,kv_h] (the cached V write + the v8 handling
+        // follow the re-pack chain, below).
         proj(wv, v32),
     ]);
-    if let CacheMode::Prefill { max_seq } = cache_mode {
-        // Cached V write: the one-shot quantize (v8o) feeds the aux-step
-        // store into the stacked cache's iteration-t window. The v8 stream
-        // write-back below re-quantizes v32 into v8 (the O matmul's B reads
-        // v8's region, and a stream write-back drops its bank tenant, so the
-        // cache store needs its own A8 source).
-        let v8o = Tensor::intern(tensors, &format!("v8o{li}"), m, d_h, 8, Domain::A8);
-        a1_body.push(PrimOp::Vec(scale_shift_op(v32, v8o, m, d_h, qkv_shift)));
-        let vc = intern_persistent(tensors, &format!("vc{li}"), kv_heads * max_seq, d_h);
-        a1_body.push(PrimOp::CacheWrite(CacheWrite {
-            src: v8o,
-            dst: vc,
-            m,
-            row_off: 0,
-            iter_step: max_seq,
-        }));
+    if let CacheMode::Prefill { max_seq } | CacheMode::Decode { max_seq } = cache_mode {
+        if decode {
+            // The decode V write: v8 is NOT a stream (the O mm reads the V
+            // cache), so the SS quantize keeps a FULL bank tenant the
+            // aux-step store rides directly — no one-shot needed.
+            a1_body.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)));
+            a1_body.push(PrimOp::CacheWrite(CacheWrite {
+                src: v8,
+                dst: vc,
+                m,
+                row_off: 0,
+                iter_step: max_seq,
+            }));
+        } else {
+            // Cached V write: the one-shot quantize (v8o) feeds the aux-step
+            // store into the stacked cache's iteration-t window. The v8
+            // stream write-back below re-quantizes v32 into v8 (the O
+            // matmul's B reads v8's region, and a stream write-back drops
+            // its bank tenant, so the cache store needs its own A8 source).
+            let v8o = Tensor::intern(tensors, &format!("v8o{li}"), m, d_h, 8, Domain::A8);
+            a1_body.push(PrimOp::Vec(scale_shift_op(v32, v8o, m, d_h, qkv_shift)));
+            a1_body.push(PrimOp::CacheWrite(CacheWrite {
+                src: v8o,
+                dst: vc,
+                m,
+                row_off: 0,
+                iter_step: max_seq,
+            }));
+        }
     }
-    // The v8 stream write-back at the A1 base (the group's V at rows
-    // [kv_h*g*R, ...)).
-    a1_body.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)));
+    if !decode {
+        // The v8 stream write-back at the A1 base (the group's V at rows
+        // [kv_h*g*R, ...)) — Single/Prefill only (decode's v8 is the
+        // body-internal quantize source above).
+        a1_body.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)));
+    }
     a1_body.push(PrimOp::Loop {
         count: g,
         streams: vec![StreamSpec {
@@ -1989,9 +2156,37 @@ fn lower_attention_head_loops(
         weight_off_step: d_h,
         body: a2_body,
     });
-    ops.push(PrimOp::Loop {
-        count: kv_heads,
-        streams: vec![
+    let a1_streams = match cache_mode {
+        CacheMode::Decode { max_seq } => vec![
+            // The stacked K/V caches: READ-ONLY A1 streams (the group
+            // window — ra = max_seq rows per group iteration; the decode's
+            // A1 delta is max_seq·d_h).
+            StreamSpec {
+                tensor: kc,
+                row_advance: max_seq,
+                col_advance: 0,
+            },
+            StreamSpec {
+                tensor: vc,
+                row_advance: max_seq,
+                col_advance: 0,
+            },
+            // The cache re-pack: the A1 write-back stores d_h rows per
+            // group iteration at the ra = d_h base (the step
+            // d_h·max_seq = the A1 delta), the A2 S mm reads the group's
+            // d_h whole region rows as its B.
+            StreamSpec {
+                tensor: ktr8,
+                row_advance: d_h,
+                col_advance: 0,
+            },
+            StreamSpec {
+                tensor: o8,
+                row_advance: g * r,
+                col_advance: 0,
+            },
+        ],
+        _ => vec![
             StreamSpec {
                 tensor: o8,
                 row_advance: g * r,
@@ -2008,6 +2203,10 @@ fn lower_attention_head_loops(
                 col_advance: 0,
             },
         ],
+    };
+    ops.push(PrimOp::Loop {
+        count: kv_heads,
+        streams: a1_streams,
         weight_off_step: g * d_h,
         body: a1_body,
     });

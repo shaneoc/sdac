@@ -1414,12 +1414,17 @@ evictions). In-place ops use `out == in1`. Lowerings:
   the pre-frame zero C-load; a nested resident accumulator is unsupported
   — the zero C-load cannot run once per program at a nested level, so
   pass B is its own top-level loop); the final `y8` SS stays top-level
-  after it. The packed streams use the GDN common pitch (`R = max(m, d)`,
-  head `h` owning rows `[h·R, h·R+m)`): `o8`/`v8` `(heads·R, d_h)` (A1
-  steps both by `g·R`; `v8` is A1-only — the group's `g` heads share its
+  after it. The packed streams use the pass's common pitch X — `R = max(m,
+  d)` for Single (the GDN's common pitch), `P = max_seq / g` for the cached
+  passes (plan Phase 6c: the plan's weight block pitch is ONE number shared
+  across both cached subroutines — the Q/K/V W-loads ride the shared frames
+  at it — and the decode's A1 frame delta is forced to `max_seq·d_h` by the
+  stacked cache window, the A1 delta being `g·X`, so the cached pitch is
+  P; head `h` owns rows `[h·X, h·X+m)`): `o8`/`v8` `(heads·X, d_h)` (A1
+  steps both by `g·X`; `v8` is A1-only — the group's `g` heads share its
   V, read back through the inherited base), `ktr8` `(kv_heads·K_rows, m)`
-  with `K_rows = g·R·d_h/m` (the A1 frame's ONE delta is the streams'
-  common step `g·R·d_h`; the gate requires `m | g·R·d_h`). The per-head/
+  with `K_rows = g·X·d_h/m` (the A1 frame's ONE delta is the streams'
+  common step `g·X·d_h`; the gate requires `m | g·X·d_h`). The per-head/
   per-group intermediates (q32/q8/s/p8/o32/k32/k8/k8c/ktr/v32) are
   **shared single tensors** (dead at the loop level — the 5d-4
   dead-tenant discipline, store-free eviction); the body RoPE ops are the
@@ -1428,12 +1433,28 @@ evictions). In-place ops use `out == in1`. Lowerings:
   whole region rows and ride A1 only (A2 is not their stream's level —
   `classify_dma` excludes it). The Q projection's W-load is the
   multi-level case: it rides BOTH stepping frames (A1 `g·d_h` + A2 `d_h` =
-  head_id·`d_h` — the head's Wq block). The gate: `CacheMode::Single` +
-  `d <= pe_cols` + `d_h % beat == 0` + `m % beat == 0` (the packed
-  streams' strides beat-aligned) + `m | g·R·d_h` + every body matmul
-  single-tile (the a/w/c slice depths) + the RoPE single-strip
-  (`rd <= d_h`, `d_h <= pe_rows`). A miss keeps the unrolled expansion
-  above — bit-identical to the pre-loop schedules.
+  head_id·`d_h` — the head's Wq block). The gate (per cache mode):
+  **Single/Prefill** — `d <= pe_cols` + `d_h % beat == 0` + `m % beat == 0`
+  (the packed streams' strides beat-aligned) + `m | g·X·d_h` + every body
+  matmul single-tile (the a/w/c slice depths) + the RoPE single-strip
+  (`rd <= d_h`, `d_h <= pe_rows`); the cached pass adds the X = P
+  constraints (`max_seq % g == 0`, `max_seq >= g·d` — the wq/wo block pitch
+  must EQUAL the frame delta AND cover the natural packed block `d·d_h`,
+  and the prefill's m-row `o8` blocks fit P rows). **Decode** (plan Phase
+  6c) — the same beat alignment at `max_seq` (`d_h % beat == 0`, `max_seq %
+  beat == 0`), `max_seq % g == 0`, `max_seq >= g·d`, `d`/`max_seq <=
+  pe_cols`, the depth floors (`d`, `d_h`, `max_seq` against the a/w/c slice
+  depths + `pe_rows`; the O mm's `k = max_seq` single k-tile, the
+  Transpose's C depth, the kc A-load), and the RoPE single-strip. The
+  cached decode's A1 streams add the stacked `kc`/`vc` as READ-ONLY row
+  streams (ra = `max_seq` — the group window; the K^T re-pack's `Extend`
+  A-loads the cache window, whole region rows, and the decode's `ktr8` is
+  `(kv_heads·d_h, max_seq)` at ra = `d_h`), the decode's `v8` becomes a
+  (1, d_h) body-internal tensor (its O mm reads the V cache window), and
+  the per-head Softmax carries `kv_mask` (`FLAG_KV_MASK`; the single-strip
+  bound is exact — the column window starts at global column 0). A miss
+  keeps the unrolled expansion above (prefill/decode) — bit-identical to
+  the pre-loop schedules.
 - `GatedDeltaNet{m,d,heads,weight,act}` (d_h = d/heads) -> a **two-pass,
   per-head** expansion around one hardware `Loop`. **Pass A** (per head
   `h`, single-shot, before the loop): `Q_h = X·Wq[:, h·d_h..]`,
@@ -1470,7 +1491,10 @@ evictions). In-place ops use `out == in1`. Lowerings:
   element slice, re-shaped by the consuming body op (a body `MatMul`
   operand re-shapes to `m·k`/`k·n` — a stream A reads `m` whole region
   rows, `k = cols`, plan Phase 5d-3; a body `Vec` READ operand requires
-  `m·n == cols`; a body `Vec` stream OUT is the whole-block write-back,
+  `m·n == cols` — except a body `Extend` whose in1 is a stream (the looped
+  decode's K^T re-pack reads the persistent cache): it reads `m` WHOLE
+  region rows (`n = cols`, `m ≤ rows`, the region beat-aligned, plan
+  Phase 6c); a body `Vec` stream OUT is the whole-block write-back,
   `n = cols` with `m ≤ rows` — one A-store of `m` whole rows — or the
   single-row form `m·n == cols`); a body `MatMul` `c` can never be a
   stream (the C write
@@ -1574,21 +1598,35 @@ then `decode` once per step at the step's `pos_offset` (`prefill_len`,
   matmul's B and drops its bank tenant). The unrolled fallback (gate miss)
   keeps the single-pass expansion with top-level `CacheWrite`s carrying the
   static `row_off = kv_h · max_seq` window — bit-identical schedules.
-- **FusedAttention decode** (`m = 1`, unrolled): per-head
-  `Q8 = X·Wq[:,h] + ScaleShift + RoPE(pos = 0)` (the runtime `pos_offset` port
-  supplies Q's position; the cached K rows carry their own baked-in
-  positions); per-KV-group `K8` / `V8` projections + RoPE (pos = 0);
-  `CacheWrite K8 -> kc` **before** the V projection (same eviction reason),
-  `V8 -> vc` after — both with the static stacked window `row_off = kv_h ·
-  max_seq` folded into the store's address. The K^T re-pack chain reads the
-  group's cache window back — `Extend(kc -> k8c, m = max_seq, pos = kv_h ·
-  max_seq)` (the `pos` field is the in1 row window the scheduler folds into
-  the A-load's off-chip source address; the new row included) -> `Transpose`
-  -> `ScaleShift(0)` -> `ktr8`; then `S = Q8·ktr8` (1 × max_seq), `Softmax`
-  carrying **`FLAG_KV_MASK`**, and `O = P8·vc` with `b_off = kv_h · max_seq`
-  (the re-pack W-load's base reads the group's window; the masked P8 tail
-  contributes 0). The decode `o_shift` is `shift_to_bits(max_seq, 8)` — a
-  context-window-fixed shift shared by every decode step.
+- **FusedAttention decode** (`m = 1`): when the decode head-loop gate passes
+  (doc §5.1's `lower_attention_head_loops` — the X = P pitch, `max_seq % g ==
+  0`, `max_seq >= g·d`, beat alignment, depth floors), the decode rides the
+  same O(1) A1/A2/pass-B head loops as the looped prefill: the stacked
+  `kc`/`vc` windows and the K^T re-pack ride A1 as READ-ONLY row streams
+  (ra = `max_seq`; the re-pack's `Extend` A-loads the whole group window —
+  the new row included, the `CacheWrite K8` right before it committed),
+  `ktr8` re-shapes to `(kv_heads·d_h, max_seq)` (the A1 write-back stores the
+  re-packed window at ra = `d_h`, step `d_h·max_seq` = the A1 delta), the
+  per-head chain carries the **masked Softmax** (`FLAG_KV_MASK`, single-strip),
+  and the O mm reads the group's V-cache window instead of `v8` (the decode's
+  `v8` becomes a (1, d_h) body-internal tensor the aux-step CacheWrite rides
+  directly — no one-shot `v8o`). The K/V cache writes are the same
+  `FLAG_EXT_STEP_AUX` stores as the prefill (m = 1 row, the same group-pitch
+  step), riding the runtime `pos_offset` via `FLAG_KV_POS`. The decode
+  `o_shift` is `shift_to_bits(max_seq, 8)` — a context-window-fixed shift
+  shared by every decode step. A gate miss keeps the unrolled form
+  (bit-identical schedules): per-head `Q8 = X·Wq[:,h] + ScaleShift + RoPE(pos
+  = 0)` (the runtime `pos_offset` port supplies Q's position; the cached K
+  rows carry their own baked-in positions); per-KV-group `K8`/`V8` projections
+  + RoPE (pos = 0); `CacheWrite K8 -> kc` **before** the V projection (same
+  eviction reason) with the static stacked window `row_off = kv_h·max_seq`
+  folded into the store's address, `V8 -> vc` after; `Extend(kc -> k8c, m =
+  max_seq, pos = kv_h·max_seq)` re-packs the window (the `pos` field is the
+  in1 row window the scheduler folds into the A-load's off-chip source
+  address) -> `Transpose` -> `ScaleShift(0)` -> `ktr8`; then `S = Q8·ktr8` (1
+  × max_seq), `Softmax` carrying **`FLAG_KV_MASK`**, and `O = P8·vc` with
+  `b_off = kv_h·max_seq` (the re-pack W-load's base reads the group's window;
+  the masked P8 tail contributes 0).
 - **Decode mask geometry.** The hardware `FLAG_KV_MASK` compares a uop-**local**
   column `j` against `pos_offset + v_m` (doc §4.3), which is exact only when
   the uop's column window starts at global column 0. The decode softmax is
@@ -1655,6 +1693,22 @@ slot `beat_pad(last·4)`; the row pitch is the sum of the slots). The slot
 padding bytes are never re-read as data. `Region::elem_off(cfg, r, c)`
 resolves an element's byte offset for every layout (the e2e tests read
 the staged output through it).
+
+Block-pitch consistency spans **every stepping consumer of a weight tensor across
+all subroutines** (plan Phase 6c): a cached program's `prefill` and `decode`
+subroutines share the weight tensors (one shared tensor table — `intern_weight`
+dedupes by name), so their stepping frames must agree on ONE block pitch or the
+plan bails. The looped attention's cached passes satisfy this by packing the
+head streams at the common pitch `X = P = max_seq/g` (doc §5.1): the decode's
+A1 frame delta is forced to `max_seq·d_h` by the stacked cache window (the
+`kc`/`vc` streams step `max_seq` rows per group iteration), the A1 delta is
+`g·pitch`, and the `wq`/`wo` block pitch (`P·d_h`, A1 delta `g·P·d_h`, A2
+delta `P·d_h`) and `wk`/`wv` block pitch (`max_seq·d_h`) all compose into the
+two subroutines' frames at the plan's per-frame canonical pitch. The gate the
+geometry must pass for this: `max_seq % g == 0`, `max_seq >= g·d` (the `wq`/`wo`
+pitch must EQUAL the frame delta AND cover the natural packed block `d·d_h` —
+no ISA escape: the aux step is store-only), and the prefill's m-row `o8`
+blocks fitting P rows (`m <= P`, `m | max_seq·d_h`).
 
 **Tiling** (`ir::tiling::matmul_tiles`, shared with the DSE): **all three
 dimensions tile** — `m_t = min(m, pe_rows, a_depth, c_depth)`,
@@ -1912,10 +1966,12 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    `ScaleShift`/`Add`/`Sub`/`Extend`/`Scale`/`RoPE`/`L2Norm`/
    `Softmax`/`Transpose` only (the other strip-scheduled kinds are
    unrollable only outside a frame) and `vec_fit`-bounded; the body
-   `Softmax` (plan Phase 6a — the looped attention's per-head s -> p8)
-   is the single-strip C-read -> A-write form (in1 resident C, out A8;
-   the pipe's Softmax VEC_POST mode — the row max/sum/exp run
-   internally; the decode `kv_mask` lands with Phase 6c); the body
+   `Softmax` (plan Phase 6a — the looped attention's per-head s -> p8;
+   Phase 6c carries the decode's `kv_mask`) is the single-strip C-read
+   -> A-write form (in1 resident C, out A8; the pipe's Softmax VEC_POST
+   mode — the row max/sum/exp run internally; `FLAG_KV_MASK` rides the
+   body uop like the top-level one — the single-strip bound is exact,
+   the column window starts at global column 0); the body
    `Transpose` (the K^T re-pack) is the C -> C two-bank form (src ->
    the opposite bank, writing `v.n` rows at row 0 — the forced dst
    eviction is silent: every body C intermediate is dead at the loop
@@ -1986,7 +2042,7 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    in place (`out == in2`, the resident state) with `in1` either a stream
    (A-loaded per iteration into the src A bank, co-located *above* the
    dst tenant — the two A banks must differ) or a body-produced bank
-   tenant read in place; `Extend` (resident A8 → C) and `Scale` (in place
+   tenant read in place; `Extend` (resident A8 → C — the looped decode's K^T re-pack instead A-loads its STREAM in1, the cache's whole region rows at the frame-stepped address, plan Phase 6c) and `Scale` (in place
    on C) are the single-shot forms; a body `RoPE` A-loads its column
    stream's (m, n) head block into a partial tenant, rotates it in the
    pipe (dst = src at the tenant's row offset), and A-stores it back —

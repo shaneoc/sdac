@@ -2550,6 +2550,40 @@ impl<'a> Ctx<'a> {
                                         r.cols
                                     );
                                 }
+                            } else if v.kind == VecKind::Extend && t == v.in1 {
+                                // The looped decode's K^T re-pack (plan
+                                // Phase 6c): in1 is the persistent cache as a
+                                // READ-ONLY row stream — the op's (m, n) view
+                                // is `m` WHOLE region rows (n == cols, m <=
+                                // rows), A-loaded per iteration at the
+                                // frame-stepped address (the cache group
+                                // window rides the frame; the op's `pos`
+                                // stays 0). The beat-aligned region
+                                // (cols == stride) keeps the frame step
+                                // (row_advance·stride) and the golden's row
+                                // base (row_advance·cols) in agreement.
+                                let in1_name = self.program.tensor(t)?.name.clone();
+                                ensure!(
+                                    v.n == r.cols && v.m <= r.rows,
+                                    "op {i}.{j}: body Extend stream in1 `{}` ({} cols) \
+                                     reads {}x{} — n must equal the region width with \
+                                     m <= {} rows",
+                                    in1_name,
+                                    r.cols,
+                                    v.m,
+                                    v.n,
+                                    r.rows
+                                );
+                                ensure!(
+                                    r.stride == r.cols,
+                                    "op {i}.{j}: body Extend stream in1 `{}` has a padded \
+                                     region (stride {} != cols {}) — the frame step \
+                                     (row_advance·stride) and the golden's row base \
+                                     (row_advance·cols) must agree",
+                                    in1_name,
+                                    r.stride,
+                                    r.cols
+                                );
                             } else {
                                 ensure!(
                                     v.m * v.n == r.cols,
@@ -2583,8 +2617,7 @@ impl<'a> Ctx<'a> {
                             // one (m, n) pass (n <= pe_cols — the S region
                             // is single-column-tile under the fast-path
                             // gate). `kv_mask` stays false on the Single
-                            // path (the decode path's masked form lands
-                            // with Phase 6c).
+                            // path (no cache to mask).
                             ensure!(
                                 self.program.tensor(v.in1)?.domain == Domain::C,
                                 "op {i}.{j}: body Softmax in1 must be C-domain (the bank-resident producer)"
@@ -2600,11 +2633,13 @@ impl<'a> Ctx<'a> {
                                 v.n,
                                 self.cfg.pe_cols
                             );
-                            ensure!(
-                                !v.kv_mask,
-                                "op {i}.{j}: a kv_masked body Softmax is not staged yet \
-                                 (the decode path lands with Phase 6c)"
-                            );
+                            // The kv_mask form (plan Phase 6c — the looped
+                            // decode's per-head Softmax): the single-strip
+                            // bound is exact for the same reason the
+                            // top-level single-block path is (the uop's
+                            // column window starts at global column 0), so
+                            // FLAG_KV_MASK rides the body vec uop like the
+                            // top-level one.
                         }
                         VecKind::Transpose => {
                             // The looped attention's K^T re-pack (plan Phase
@@ -2664,10 +2699,13 @@ impl<'a> Ctx<'a> {
                                 self.program.tensor(v.in1)?.domain == Domain::A8,
                                 "op {i}.{j}: body Extend in1 must be A8"
                             );
-                            ensure!(
-                                !is_stream(v.in1),
-                                "op {i}.{j}: body Extend in1 must be resident (not a stream)"
-                            );
+                            // in1 is a bank tenant (the prefill path's k8 —
+                            // the SS quantize's output, checked at emit time)
+                            // or a READ-ONLY stream (the looped decode's K^T
+                            // re-pack: the persistent cache kc as an A1-level
+                            // row stream — plan Phase 6c; the stream-operand
+                            // validation above checked the whole-region-rows
+                            // view: n == cols, m <= rows, beat-aligned).
                             ensure!(
                                 self.program.tensor(v.out)?.domain == Domain::C,
                                 "op {i}.{j}: body Extend out must be C-domain"
@@ -3573,10 +3611,18 @@ impl<'a> Ctx<'a> {
                         self.place_a_tenant(v.out, i, full, v.m)?
                     }
                 };
-                body.vec(
-                    MicroOp::vec_post(dst, src, v.kind, v.shift, v.m as u16, v.n as u16)
-                        .with_row_off_a(off as u16),
-                );
+                let mut u = MicroOp::vec_post(dst, src, v.kind, v.shift, v.m as u16, v.n as u16)
+                    .with_row_off_a(off as u16);
+                // The decode KV bound (FLAG_KV_MASK, plan Phase 6c): the
+                // looped decode's per-head Softmax (m = 1, n = max_seq <=
+                // pe_cols under the loop gate). Same single-strip exactness
+                // as the top-level single-block path — the uop's column
+                // window starts at global column 0, so `col >= pos_offset + m`
+                // is the exact unpopulated-cache-tail bound.
+                if v.kv_mask {
+                    u.flags |= FLAG_KV_MASK;
+                }
+                body.vec(u);
                 if stream {
                     let (mask, rides) = classify_dma(frames, v.out, region.stride);
                     body.dma(
@@ -3684,12 +3730,56 @@ impl<'a> Ctx<'a> {
                      (pos = {})",
                     v.pos
                 );
-                let (src, off) = match self.bank_of_a(v.in1) {
-                    Some((b, true, off)) => (b, off),
-                    _ => bail!(
-                        "op {i}.{j}: body Extend in1 tensor {} is not a full bank tenant",
-                        self.program.tensor(v.in1)?.name
-                    ),
+                let (src, off) = if streams.iter().any(|s| s.tensor == v.in1) {
+                    // The looped decode's K^T re-pack (plan Phase 6c): in1 is
+                    // the persistent cache as a READ-ONLY row stream — A-load
+                    // the op's `m` whole region rows (the cache group window)
+                    // from the frame-stepped address into a partial tenant
+                    // above the live tenants (no eviction: the stream is
+                    // re-loaded every iteration; the tenant record only
+                    // reserves the rows for the rest of the body, and the
+                    // eviction path stores nothing back for a read-only
+                    // stream). The frame classification steps the load with
+                    // the cache's levels (the golden's row base agrees —
+                    // cols == stride, the stream-operand rule).
+                    let in1_name = self.program.tensor(v.in1)?.name.clone();
+                    let in1_region = self.plan.region(v.in1).ok_or_else(|| {
+                        anyhow!("op {i}.{j}: body Extend stream in1 `{in1_name}` has no region")
+                    })?;
+                    let (bank, off) = [BANK_A0, BANK_A1]
+                        .into_iter()
+                        .find_map(|b| self.a_first_fit(b, v.m).map(|off| (b, off)))
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "op {i}.{j}: no room in either A bank for the stream A-load \
+                                 of `{in1_name}` ({} rows) — the cache window and the live \
+                                 tenants need the A slice depth to hold both",
+                                v.m
+                            )
+                        })?;
+                    let (mask, rides) = classify_dma(frames, v.in1, in1_region.stride);
+                    body.dma(
+                        MicroOp::dma_load_shape(
+                            bank,
+                            in1_region.ext_addr,
+                            v.m as u16,
+                            v.n as u16,
+                            v.n as u16,
+                        )
+                        .with_row_off_a(off as u16),
+                        mask,
+                        rides,
+                    );
+                    self.upsert_a_tenant(bank, v.in1, false, off, v.m);
+                    (bank, off)
+                } else {
+                    match self.bank_of_a(v.in1) {
+                        Some((b, true, off)) => (b, off),
+                        _ => bail!(
+                            "op {i}.{j}: body Extend in1 tensor {} is not a full bank tenant",
+                            self.program.tensor(v.in1)?.name
+                        ),
+                    }
                 };
                 let dst = self.choose_c_bank(i, None)?;
                 self.evict_c(dst, i)?;

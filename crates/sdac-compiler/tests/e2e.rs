@@ -15,7 +15,7 @@ use sdac_compiler::{
 };
 use sdac_hdl::word::Word;
 use sdac_ir::microcode::{
-    BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, FLAG_EXT_STEP_AUX, UopKind, VecKind,
+    BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, FLAG_EXT_STEP_AUX, FLAG_KV_MASK, UopKind, VecKind,
 };
 use sdac_ir::model::LayerSpec;
 use sdac_ir::rng::XorShift64;
@@ -1785,9 +1785,13 @@ fn e2e_cached_gqa_rope_bit_exact() -> Result<()> {
 /// inlines) exercises the aux-step store end to end: the group loop's frame
 /// steps the cache write window by `max_seq * stride` bytes per iteration
 /// (the uop's `len` under FLAG_EXT_STEP_AUX), and the decode read-back reads
-/// each group's stacked window (rows kv_h*max_seq..). Still bit-exact vs
-/// the golden. (A g >= 2 looped GQA needs d_h % 8 == 0 with heads >= 4, so
-/// d >= 32 — the 32x32 cosim's geometry, Phase 6d.)
+/// each group's stacked window (rows kv_h*max_seq..). Since Phase 6c the
+/// same geometry also passes the DECODE head-loop gate, so the decode pass
+/// is looped too (its two aux stores + the masked Softmax are asserted by
+/// [`e2e_cached_looped_decode_bit_exact`]); this test still pins the
+/// prefill-side structure. Still bit-exact vs the golden. (A g >= 2 looped
+/// GQA needs d_h % 8 == 0 with heads >= 4, so d >= 32 — the 32x32 cosim's
+/// geometry, Phase 6d.)
 #[test]
 fn e2e_cached_looped_prefill_bit_exact() -> Result<()> {
     let c = cfg16();
@@ -1799,10 +1803,14 @@ fn e2e_cached_looped_prefill_bit_exact() -> Result<()> {
     let plan = build_plan(&p, &c)?;
     let sched = schedule(&p, &plan, &c)?;
 
-    // Structural: the looped prefill emits exactly two aux-step stores (the
-    // K + V cache writes of the one attention layer), each stepping the
-    // stacked cache window by max_seq rows per group-loop iteration. The
-    // GDN layer's state writes stay top-level (its loops are Single-only).
+    // Structural: the looped prefill emits two aux-step stores (the K + V
+    // cache writes of the one attention layer) and the looped decode emits
+    // its own two (same geometry — Phase 6c rolls the decode path too), so
+    // the ROM holds four aux-step stores, each stepping the stacked cache
+    // window by max_seq rows per group-loop iteration (the prefill's stores
+    // write m rows, the decode's m = 1, but the per-iteration STEP is the
+    // same group pitch). The GDN layer's state writes stay top-level (its
+    // loops are Single-only).
     let kc_id = p
         .tensors
         .iter()
@@ -1820,12 +1828,92 @@ fn e2e_cached_looped_prefill_bit_exact() -> Result<()> {
         .iter()
         .filter(|u| u.kind == UopKind::DmaStore && u.flags & FLAG_EXT_STEP_AUX != 0)
         .collect();
-    assert_eq!(aux.len(), 2, "the looped prefill's K + V aux-step stores");
+    assert_eq!(
+        aux.len(),
+        4,
+        "the looped prefill's + decode's K + V aux-step stores"
+    );
     assert!(
         aux.iter().all(|u| u.len == max_seq * kc_stride)
             && aux.iter().all(|u| u.len == max_seq * vc_stride),
         "the aux step is the group pitch (max_seq * stride) per iteration"
     );
+
+    let (_h, hw) = run_cached(&p, &plan, &sched, &c, prefill_len, max_seq)?;
+    let golden = golden_cached(&p, &plan, prefill_len, max_seq)?;
+    assert_eq!(hw[0], golden[0], "prefill output");
+    for (i, t) in (prefill_len..max_seq).enumerate() {
+        assert_eq!(hw[i + 1], golden[i + 1], "decode output at pos_offset {t}");
+    }
+    Ok(())
+}
+
+/// The looped decode (Phase 6c): the same geometry as the looped prefill
+/// test (m=8, d=16, heads=2, kv_heads=2, max_seq=16 on 16x16) also passes
+/// the DECODE head-loop gate (max_seq % g == 0, max_seq >= g·d, d_h and
+/// max_seq beat-aligned, the depth floors hold), so the decode pass rolls
+/// into the O(1) A1/A2/pass-B head loops — the uop ROM no longer grows with
+/// heads/KV-groups on the decode side either. Structural asserts scoped to
+/// the decode subroutine's uop range (`Schedule.uops` spans
+/// `[boot, prefill, decode]` contiguously):
+/// - two aux-step cache stores (the K + V cache writes; each steps the
+///   stacked cache window by max_seq rows per group iteration — the decode
+///   stores ride the runtime pos_offset via FLAG_KV_POS), and
+/// - exactly one masked Softmax (FLAG_KV_MASK — the unpopulated cache tail
+///   drops out; bit 5 kind-aliases the DMA frame-mask bits, so the filter
+///   is by kind).
+///
+/// Then the full flow: prefill + 8 decode steps, bit-exact vs the golden.
+#[test]
+fn e2e_cached_looped_decode_bit_exact() -> Result<()> {
+    let c = cfg16();
+    let (prefill_len, max_seq) = (8u32, 16u32);
+    let g = cached_graph(8, 16, 2, max_seq, Some(2), Some(8));
+    let p = lower_cached(&g, &c, prefill_len, max_seq)?;
+    let plan = build_plan(&p, &c)?;
+    let sched = schedule(&p, &plan, &c)?;
+
+    // Scope the structural asserts to the decode subroutine's uops.
+    let dec = sched
+        .subroutines
+        .iter()
+        .find(|s| s.name == "decode")
+        .expect("decode subroutine");
+    let body = &sched.uops[dec.start_pc as usize..(dec.start_pc + dec.len) as usize];
+
+    let kc_id = p
+        .tensors
+        .iter()
+        .position(|t| t.name == "kc0")
+        .expect("kc0 tensor");
+    let vc_id = p
+        .tensors
+        .iter()
+        .position(|t| t.name == "vc0")
+        .expect("vc0 tensor");
+    let kc_stride = plan.region(kc_id as u32).expect("kc0 region").stride;
+    let vc_stride = plan.region(vc_id as u32).expect("vc0 region").stride;
+
+    // The decode's K + V cache writes: aux-step stores stepping the stacked
+    // cache window by max_seq rows per group iteration (m = 1 row each).
+    let aux: Vec<&sdac_ir::microcode::MicroOp> = body
+        .iter()
+        .filter(|u| u.kind == UopKind::DmaStore && u.flags & FLAG_EXT_STEP_AUX != 0)
+        .collect();
+    assert_eq!(aux.len(), 2, "the looped decode's K + V aux-step stores");
+    assert!(
+        aux.iter().all(|u| u.len == max_seq * kc_stride)
+            && aux.iter().all(|u| u.len == max_seq * vc_stride),
+        "the aux step is the group pitch (max_seq * stride) per iteration"
+    );
+
+    // The per-head Softmax carries the decode KV bound: exactly one uop in
+    // the decode segment (the one attention layer's A2 body).
+    let masked = body
+        .iter()
+        .filter(|u| u.kind == UopKind::VecPost && u.flags & FLAG_KV_MASK != 0)
+        .count();
+    assert_eq!(masked, 1, "the looped decode's masked Softmax");
 
     let (_h, hw) = run_cached(&p, &plan, &sched, &c, prefill_len, max_seq)?;
     let golden = golden_cached(&p, &plan, prefill_len, max_seq)?;
