@@ -1293,16 +1293,21 @@ pub enum PrimOp {
     // inertly (the golden's weight-offset threading only feeds W-domain
     // reads).
     // A persistent KV-cache / state write: store `m` rows of `src` into the
-    // persistent `dst` region at row base = row_off + the runtime pos_offset.
-    // The cache is STACKED: one tensor per layer (kc{li}/vc{li},
-    // kv_heads*max_seq rows), KV group t owning rows t*max_seq..(t+1)*max_seq.
-    // `row_off` is the static group window (the unrolled decode / prefill
-    // writes); a looped CacheWrite inside the prefill group loop instead sets
-    // `iter_step` (the group pitch) and leaves row_off = 0 — the scheduler
-    // lowers that to a FLAG_EXT_STEP_AUX DmaStore carrying the byte step in
-    // the uop's len (doc §2.3), so the write window rides the group loop's
-    // iteration counter. Top-level writes carry iter_step = 0.
-    CacheWrite { src, dst, m, row_off, iter_step },
+    // persistent `dst` region at row base = row_off + the runtime pos_offset
+    // (`kv_pos = true`, the FLAG_KV_POS encoding). The cache is STACKED: one
+    // tensor per layer (kc{li}/vc{li}, kv_heads*max_seq rows), KV group t
+    // owning rows t*max_seq..(t+1)*max_seq. `row_off` is the static group
+    // window (the unrolled decode / prefill writes); a looped CacheWrite
+    // inside the prefill group loop instead sets `iter_step` (the group
+    // pitch) and leaves row_off = 0 — the scheduler lowers that to a
+    // FLAG_EXT_STEP_AUX DmaStore carrying the byte step in the uop's len
+    // (doc §2.3), so the write window rides the group loop's iteration
+    // counter. Top-level writes carry iter_step = 0. `kv_pos = false` (the
+    // looped flash's packed ktr8g/v8g tile slice stores, doc §5.1) is the
+    // plain region store at the static row_off — no runtime shift, dst a
+    // scratch A8 region (contract: the chain completes before the KV frame
+    // reads it).
+    CacheWrite { src, dst, m, row_off, iter_step, kv_pos },
 }
 pub struct Subroutine { name: String, ops: Vec<PrimOp>, input: u32, output: u32 }
 pub struct Program { model: String, seed: u64, tensors: Vec<Tensor>,
@@ -1374,27 +1379,58 @@ evictions). In-place ops use `out == in1`. Lowerings:
   with the S/P middle **tiled** — the m×m `S_h`/`P8_h` matrices are never
   materialized. Query tiles `B_r = min(m, pe_rows, a_depth, c_depth)` rows
   and KV tiles `B_c = min(m, pe_cols, pe_rows, lanes, a_depth, c_depth)`
-  cols (`attention_tiles`). Per KV group (GQA as above): the per-tile K
-  projection at the tile's row window (`a_off = c·B_c`), the K^T re-pack
-  chain and the V projection per KV tile. Per query tile `r`: the Q
+  cols (`attention_tiles`). The tile loops are **hardware loops** (plan
+  Phase 7a — O(1) ops per layer in `n_q`/`n_kv` per head): per KV group,
+  the K projection at the tile's row window (`a_off = c·B_c`), the K^T
+  re-pack chain and the V projection run **unrolled per KV tile** (RoPE's
+  `pos` is a per-tile static constant — the ISA blocker: frame-stepped
+  `pos` would need a per-frame pos delta latched at LOOP_BEGIN + a
+  VEC_POST flag bit, plus padding every frame-stepping flash region to
+  pitch d — ~heads× attention-scratch inflation, recorded as a
+  follow-up), and each tile's K^T8/V8 quantize **slice-stores** into the
+  group's packed regions `ktr8g` `(n_kv·d_h, B_c)` (tile `c` at rows
+  `[c·d_h, (c+1)·d_h)`) / `v8g` `(n_kv·B_c, d_h)` (tile `c` at rows
+  `[c·B_c, (c+1)·B_c)`) via a top-level `CacheWrite` (`kv_pos = false` —
+  the plain region store at the static `row_off`; the chain completes
+  before the KV frame reads the region). Per query tile `r`: the Q
   projection at `a_off = r·B_r` + quantization (+ RoPE at the tile's
-  position base), then per KV tile `c` the `S_ij = q8·ktr8` tile
-  (B_r×B_c×d_h), a `FlashSoftmax` VecOp (the online-softmax recurrence of
-  doc §2.2 — the scheduler expands it into per-row uops carrying the
-  `(m_i, l_i)` row state, doc §4.3), and the accumulating `O_acc +=
-  p8·v8` matmul (B_r×d_h×B_c, the C-bank accumulator across the KV
-  tiles; the first `FlashSoftmax`'s `alpha = 0` zeroes the untouched
-  accumulator). After the KV tiles, one `FlashNormalize` VecOp (per-row
-  uops: `q = recip32(2^32, l_i)`, the o8 rows at the tile's row base)
-  writes the head's single `(m, d_h)` o8 tensor — placed **above** the
-  row-0 A-operand window every matmul A-loads into (doc §5.2). Pass B
-  (the Y matmuls + the final quantization) is unchanged. The flash `o8`
-  lands in the fast path's fixed-point domain (`o_shift =
-  shift_to_bits(m, 8)` over the **full** sequence length, doc §2.2); the
-  two differ only by the quantization order (P8 vs full-precision P,
-  per-tile vs one-shot). The flash path requires a **wide** Y
-  (`d > pe_cols`): a narrow Y is bank-only and its m-tiles cannot be
-  staged — narrow Y rides the fast path.
+  position base — unrolled, same static-`pos` blocker), then **Loop KV**
+  (count = `n_kv`; streams = the packed `ktr8g`/`v8g` at `row_advance`
+  `d_h` / `B_c` — the frame's ONE byte delta is the equal product
+  `d_h·B_c` for both): the `S_ij = q8·ktr8g` tile (B_r×B_c×d_h), the body
+  `FlashSoftmax` (the online-softmax recurrence of doc §2.2 — the
+  scheduler expands it into per-row uops carrying the `(m_i, l_i)` row
+  state, doc §4.3), and the resident `O_acc += p8·v8g` matmul
+  (B_r×d_h×B_c, `zero_acc = false` — the C bank's RMW-add carries the
+  running sum across the KV iterations). The scheduler **derives the
+  per-tile state clear from the body** (no marker op): a `zero_acc =
+  false` body matmul whose C is a body FlashSoftmax's `in2` → the
+  level-0 one-shot registers the O_acc tenant on the score bank's
+  **opposite** (xb = the pair of q8's A bank, ^1 — the body O mm's A
+  operand p8 lands in the A bank paired with xb) and emits the
+  `VEC_FLAG_RESET` uop before `LOOP_BEGIN` — no zero C-load: the first
+  tile's `alpha = 0` rescale zeroes the untouched accumulator bank, and
+  the golden reads the unproduced accumulator as zero. The one-shot
+  forces q8 to bank row 0 (the loop one-shot's row-0 pre-clear would
+  otherwise drop its tenant). After the loop, one `FlashNormalize` VecOp
+  (per-row uops: `q = recip32(2^32, l_i)`, the o8 rows at the tile's row
+  base) writes the head's single `(m, d_h)` o8 tensor — placed **above**
+  the row-0 A-operand window every matmul A-loads into (doc §5.2). Pass
+  B (the Y matmuls + the final quantization) is unchanged (the head loop
+  + Loop B land with Phase 7b). The looped gate: `m % B_r == 0 && m %
+  B_c == 0` (exact tiles — the body shape is uniform), `B_c % beat == 0
+  && d_h % beat == 0` (the packed regions' strides beat-aligned: the
+  frame step `row_advance·stride` = the golden's row base
+  `row_advance·cols`), both body matmuls single-tile (the a/w/c slice
+  depths), `d_h < 256` (the FS uop's d_h field); a miss keeps the
+  unrolled per-tile expansion (Decision 3 fallback). Residuals:
+  `heads·n_q·~4` projection ops + `kv_heads·n_kv·~9` KV-chain ops per
+  layer. The flash `o8` lands in the fast path's fixed-point domain
+  (`o_shift = shift_to_bits(m, 8)` over the **full** sequence length, doc
+  §2.2); the two differ only by the quantization order (P8 vs
+  full-precision P, per-tile vs one-shot). The flash path requires a
+  **wide** Y (`d > pe_cols`): a narrow Y is bank-only and its m-tiles
+  cannot be staged — narrow Y rides the fast path.
   The single-block fast-path expansion above is the **unrolled fallback**:
   its op (and uop ROM) count grows with `heads` + `kv_heads`. When the
   geometry allows (plan Phase 6a), `lower_attention` instead emits the
@@ -1932,10 +1968,18 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    iterations. A zero_acc = false resident accumulator (the in-loop
    pass B `Y`, the flash `O_acc`: the golden's per-iteration C reset
    excludes it, it carries across iterations) is schedulable at level 0
-   in a single-matmul body — the plan gives it a zeroed CSlot region and
-   a pre-frame one-shot C-load zero-initializes its bank tenant, the
-   compute's zero-acc flag clears so the C bank's RMW-add branch carries
-   (plan Phase 5d-2); a nested level or a multi-matmul body bails),
+   — the plan gives it a zeroed CSlot region and a pre-frame one-shot
+   C-load zero-initializes its bank tenant, the compute's zero-acc flag
+   clears so the C bank's RMW-add branch carries (plan Phase 5d-2); a
+   nested level bails. A **multi-matmul body** is allowed only in the
+   flash dual-bank form (plan Phase 7a): a body FlashSoftmax consumes
+   the accumulator (its `in2`), the level-0 one-shot's RESET variant
+   registers the O_acc tenant on the score bank's opposite (xb — no
+   zero C-load: the first tile's `alpha = 0` rescale zeroes the bank;
+   the CSlot requirement drops), and the other body matmul's C (the S
+   tile) lands on the score bank, the accumulator's opposite (the body
+   FS emission checks the banks meet) — any other second body matmul
+   bails),
    with an A8 `a` and a **stream** or **weight** `b`: a non-stream A is
    a resident full bank tenant at row 0 (direct use) — or, plan Phase
    5d-4 (the looped GDN's `x`), a **plain-read** body tensor whose
@@ -1964,14 +2008,23 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    in-frame A-load and a column-stream B bails — the k-tiled body
    matmul lands with Phase 3c); a body `Vec` is
    `ScaleShift`/`Add`/`Sub`/`Extend`/`Scale`/`RoPE`/`L2Norm`/
-   `Softmax`/`Transpose` only (the other strip-scheduled kinds are
-   unrollable only outside a frame) and `vec_fit`-bounded; the body
+   `Softmax`/`Transpose`/`FlashSoftmax` only (the other strip-scheduled
+   kinds are unrollable only outside a frame) and `vec_fit`-bounded; the
+   body
    `Softmax` (plan Phase 6a — the looped attention's per-head s -> p8;
    Phase 6c carries the decode's `kv_mask`) is the single-strip C-read
    -> A-write form (in1 resident C, out A8; the pipe's Softmax VEC_POST
    mode — the row max/sum/exp run internally; `FLAG_KV_MASK` rides the
    body uop like the top-level one — the single-strip bound is exact,
    the column window starts at global column 0); the body
+   `FlashSoftmax` (plan Phase 7a — the looped flash's KV-tile
+   online-softmax) is the dual-C-bank form: the per-row uops read their
+   score row from the S bank (the body S matmul's C — stable across the
+   KV iterations; a moved S bank bails), rescale the O_acc row on the
+   opposite bank (pre-registered by the one-shot RESET — no RESET inside
+   the frame), and place the P8 tile at row 0 of the A bank whose
+   compute pair is the O_acc bank (so the body O matmul's C drain lands
+   on the accumulator); `ext_addr` carries the accumulator width d_h; the
    `Transpose` (the K^T re-pack) is the C -> C two-bank form (src ->
    the opposite bank, writing `v.n` rows at row 0 — the forced dst
    eviction is silent: every body C intermediate is dead at the loop

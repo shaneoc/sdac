@@ -1340,11 +1340,13 @@ impl<'a> Ctx<'a> {
             src_t.name,
             dst_t.name
         );
-        ensure!(
-            dst_t.persistent,
-            "op {i}: CacheWrite dst `{}` is not a persistent tensor",
-            dst_t.name
-        );
+        // The dst is normally the persistent KV cache; the flash path's
+        // packed tile slice stores (the unrolled K/V chain filling a
+        // group's `ktr8`/`v8` stream region tile by tile, `kv_pos =
+        // false`) target a scratch A8 region instead. The contract for a
+        // non-persistent dst: every region row the loop's consumers read
+        // is written before they read it (the chain completes before the
+        // KV frame runs).
         ensure!(
             src_t.rows >= cw.m && cw.m >= 1,
             "op {i}: CacheWrite row count {} exceeds src `{}`'s {} rows",
@@ -1417,7 +1419,9 @@ impl<'a> Ctx<'a> {
             dst_region.stride as u16,
         )
         .with_row_off_a(row_off as u16);
-        u.flags = sdac_ir::microcode::FLAG_KV_POS;
+        if cw.kv_pos {
+            u.flags = sdac_ir::microcode::FLAG_KV_POS;
+        }
         self.uops.push(u);
         // The dst region is staged now (the cache rows written plus the
         // zero tail a_load_full reads); mark it written so a later
@@ -2277,11 +2281,28 @@ impl<'a> Ctx<'a> {
                     // the golden's carrying contract, doc §5.1). Level 0
                     // only: a nested level's one-shot would re-zero per
                     // enclosing iteration while the golden carries the
-                    // accumulator across every enclosing visit. Single-
-                    // matmul bodies only: a second body matmul on the
+                    // accumulator across every enclosing visit.
+                    // Single-matmul bodies: a second body matmul on the
                     // accumulator's C bank would clobber the tenant at
-                    // runtime (the bank juggling lands with the GDN
-                    // lowering).
+                    // runtime — the flash dual-bank form is the exception
+                    // (the S matmul's C lands on the score bank, the
+                    // accumulator's opposite).
+                    // The flash pattern (plan Phase 7a): a body
+                    // FlashSoftmax consumes this accumulator — the
+                    // dual-bank online-softmax form. The one-shot RESET
+                    // variant registers the tenant at the score bank's
+                    // opposite (no zero C-load: the first tile's alpha = 0
+                    // rescale zeroes the bank), so the CSlot region
+                    // requirement drops, and a second body matmul (the S
+                    // matmul) is safe: its C lands on the score bank, the
+                    // accumulator's opposite (the body FS emission checks
+                    // the banks meet). The nested-level rule stays strict
+                    // until the golden's nested resident-C reset lands
+                    // (plan Phase 7b).
+                    let flash_consumer = body.iter().any(|b| {
+                        matches!(b, PrimOp::Vec(w)
+                            if w.kind == VecKind::FlashSoftmax && w.in2 == mm.c)
+                    });
                     ensure!(
                         level == 0 || mm.zero_acc,
                         "op {i}.{j}: a nested resident accumulator \
@@ -2291,14 +2312,13 @@ impl<'a> Ctx<'a> {
                          the enclosing iterations)"
                     );
                     ensure!(
-                        mm.zero_acc || body_mm_count == 1,
+                        mm.zero_acc || body_mm_count == 1 || flash_consumer,
                         "op {i}.{j}: a resident accumulator (zero_acc = \
-                         false) supports a single-matmul body — a second \
-                         body matmul would clobber the accumulator's C \
-                         tenant (the bank juggling lands with the GDN \
-                         lowering)"
+                         false) supports a single-matmul body (or the flash \
+                         dual-bank form) — a second body matmul would \
+                         clobber the accumulator's C tenant"
                     );
-                    if !mm.zero_acc {
+                    if !mm.zero_acc && !flash_consumer {
                         let acc_name = self.program.tensor(mm.c)?.name.clone();
                         let rc = self.plan.region(mm.c).ok_or_else(|| {
                             anyhow!(
@@ -2475,10 +2495,11 @@ impl<'a> Ctx<'a> {
                                 | VecKind::L2Norm
                                 | VecKind::Softmax
                                 | VecKind::Transpose
+                                | VecKind::FlashSoftmax
                         ),
-                        "op {i}.{j}: the v1 loop body supports ScaleShift/Add/Sub/\
-                         Extend/Scale/RoPE/L2Norm/Softmax/Transpose only (the \
-                         strip-scheduled kinds are unrollable only outside a frame)"
+                        "op {i}.{j}: the loop body supports ScaleShift/Add/Sub/\
+                         Extend/Scale/RoPE/L2Norm/Softmax/Transpose/FlashSoftmax only \
+                         (the strip-scheduled kinds are unrollable only outside a frame)"
                     );
                     vec_fit(v.kind, v.m, v.n, self.cfg)?;
                     // A stream operand: the op's (m, n) view is one region
@@ -2640,6 +2661,53 @@ impl<'a> Ctx<'a> {
                             // column window starts at global column 0), so
                             // FLAG_KV_MASK rides the body vec uop like the
                             // top-level one.
+                        }
+                        VecKind::FlashSoftmax => {
+                            // The looped flash's KV-tile online softmax (plan
+                            // Phase 7a): the per-row expansion of the
+                            // top-level form, over the resident tenants —
+                            // the score tile (in1, the body S matmul's C
+                            // output) in its C bank, the O_acc accumulator
+                            // (in2) pre-registered at the score bank's
+                            // opposite by the one-shot RESET, the P8 tile
+                            // (out) A-stored at the bank whose compute pair
+                            // is the accumulator's. No RESET here (the
+                            // one-shot ran before the frame); the row state
+                            // rides the pipe across the per-row uops.
+                            ensure!(
+                                v.in2 != crate::program::NO_TENSOR,
+                                "op {i}.{j}: body FlashSoftmax needs the O_acc accumulator (in2)"
+                            );
+                            ensure!(
+                                self.program.tensor(v.in1)?.domain == Domain::C,
+                                "op {i}.{j}: body FlashSoftmax score input must be C-domain"
+                            );
+                            ensure!(
+                                self.program.tensor(v.in2)?.domain == Domain::C,
+                                "op {i}.{j}: body FlashSoftmax O_acc input must be C-domain"
+                            );
+                            ensure!(
+                                self.program.tensor(v.out)?.domain == Domain::A8,
+                                "op {i}.{j}: body FlashSoftmax P8 output must be A8"
+                            );
+                            ensure!(
+                                v.n <= self.cfg.pe_cols,
+                                "op {i}.{j}: body FlashSoftmax width {} exceeds pe_cols={} — \
+                                 a wide score row is single-chunk only",
+                                v.n,
+                                self.cfg.pe_cols
+                            );
+                            ensure!(
+                                !v.kv_mask,
+                                "op {i}.{j}: the decode KV mask is not lowered on the flash \
+                                 path"
+                            );
+                            ensure!(
+                                self.program.tensor(v.in2)?.cols < 256,
+                                "op {i}.{j}: flash accumulator width {} exceeds the uop \
+                                 ext_addr slot (8 bits)",
+                                self.program.tensor(v.in2)?.cols
+                            );
                         }
                         VecKind::Transpose => {
                             // The looped attention's K^T re-pack (plan Phase
@@ -3105,6 +3173,99 @@ impl<'a> Ctx<'a> {
                 PrimOp::MatMul(mm) => mm,
                 _ => unreachable!("validated above"),
             };
+            // The flash pattern (plan Phase 7a): a body FlashSoftmax
+            // consumes this accumulator — the RESET-derived one-shot. No
+            // zero C-load: the first tile's alpha = 0 rescale zeroes the
+            // bank, and the O mm's A operand (p8) is body-produced (the
+            // A-operand prediction below does not apply). Evict the score
+            // bank's opposite, register the O_acc tenant there, and emit
+            // the RESET uop (bank-agnostic in RESET mode — the pipe fires
+            // it on launch+flag+kind and clears the whole row-state file;
+            // the operands below are the future S/P8 banks). xb is
+            // predicted exactly: the score bank x is the S matmul's C bank
+            // = the pair of the S matmul's A (q8 — a full row-0 tenant
+            // before the loop); the accumulator sits on the score bank's
+            // opposite xb = x ^ 1 (the FS's dual-C-bank rescale pattern),
+            // and the body O matmul's A (p8) must then live in the A bank
+            // whose pair is xb — the q8 bank's opposite (pair A0->C0,
+            // A1->C1).
+            let fs = body.iter().find_map(|b| match b {
+                PrimOp::Vec(w) if w.kind == VecKind::FlashSoftmax && w.in2 == mm.c => Some(w),
+                _ => None,
+            });
+            if let Some(fs) = fs {
+                let acc_name = self.program.tensor(mm.c)?.name.clone();
+                let smm = body
+                    .iter()
+                    .find_map(|b| match b {
+                        PrimOp::MatMul(m2) if m2.c == fs.in1 => Some(m2),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "op {i}.{j}: the flash accumulator `{acc_name}` has no body S \
+                             matmul (its C is the FlashSoftmax's score input)"
+                        )
+                    })?;
+                let q8_name = self.program.tensor(smm.a)?.name.clone();
+                let a_bank = match self.bank_of_a(smm.a) {
+                    Some((b, true, 0)) => b,
+                    _ => {
+                        // Force the S matmul's A operand (q8) to row 0 of
+                        // an A bank (plan Phase 7a): the loop one-shot's
+                        // row-0 pre-clear dropped its tenant (the plain-read
+                        // staging above wrote its region first), so stage
+                        // (idempotent — already staged), free the row-0
+                        // window, A-load the full region, and register the
+                        // tenant. The load is iteration-invariant (it emits
+                        // before the frame): q8 is fixed across the KV
+                        // iterations.
+                        self.ensure_a_staged(smm.a, i)?;
+                        let q8_rows = self.program.tensor(smm.a)?.rows;
+                        let bank = [BANK_A0, BANK_A1]
+                            .into_iter()
+                            .find(|&b| {
+                                self.banks[b as usize].iter().all(|ten| {
+                                    ten.row_off() >= q8_rows || !self.needed_from(ten.tensor(), i)
+                                })
+                            })
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "op {i}.{j}: no A bank can hold the flash S matmul's \
+                                     A operand `{q8_name}` at row 0 ({q8_rows} rows) — a \
+                                     live tenant occupies the row-0 window"
+                                )
+                            })?;
+                        self.evict_a_range(bank, i, 0, q8_rows)?;
+                        self.a_load_full(smm.a, bank, 0, q8_rows, 0)?;
+                        self.upsert_a_tenant(bank, smm.a, true, 0, q8_rows);
+                        bank
+                    }
+                };
+                // x = the score bank = the pair of q8's A bank; xb = x ^ 1.
+                let x = if a_bank == BANK_A1 { BANK_C1 } else { BANK_C0 };
+                let xb = x ^ 1;
+                self.evict_c(xb, i)?;
+                self.banks[xb as usize].push(Tenant::C {
+                    t: mm.c,
+                    row_off: 0,
+                    rows: mm.m,
+                });
+                // The RESET uop: bank operands are don't-care in RESET mode
+                // (the pipe fires on launch + flag + kind and clears the
+                // whole row-state file); pass the future P8/S banks for
+                // readability.
+                self.uops.push(MicroOp::vec_post_mode(
+                    a_bank ^ 1,
+                    x,
+                    VecKind::FlashSoftmax,
+                    VEC_FLAG_RESET,
+                    0,
+                    1,
+                    0,
+                ));
+                continue;
+            }
             let a_bank = if streams.iter().any(|s| s.tensor == mm.a) {
                 self.stream_a_bank(mm.a, mm.m)?
             } else {
@@ -3642,6 +3803,74 @@ impl<'a> Ctx<'a> {
                 } else {
                     self.ext_written[v.out as usize] = false;
                 }
+            }
+            // The looped flash's KV-tile online softmax (plan Phase 7a):
+            // the per-row expansion over the resident tenants. The score
+            // tile (in1) sits in its C bank (the body S matmul's output —
+            // the bank is stable across the KV iterations); the O_acc
+            // accumulator (in2) was pre-registered at xb = x^1 by the
+            // one-shot RESET (no RESET here — it ran before the frame);
+            // the P8 tile (out) is placed at row 0 of the A bank whose
+            // compute pair is xb (the body O matmul's C drain lands on the
+            // accumulator — pair A0->C0, A1->C1, so the P8 bank is the q8
+            // bank's opposite). One uop per query row: the pipe holds the
+            // row state (m_i, l_i) across them, `ext_addr` carries the
+            // accumulator width d_h.
+            VecKind::FlashSoftmax => {
+                let in1_name = self.program.tensor(v.in1)?.name.clone();
+                let x = self.bank_of_c(v.in1).ok_or_else(|| {
+                    anyhow!(
+                        "op {i}.{j}: body FlashSoftmax score tensor `{in1_name}` is not in a \
+                         C bank"
+                    )
+                })?;
+                let xb = if x == BANK_C0 { BANK_C1 } else { BANK_C0 };
+                let in2_name = self.program.tensor(v.in2)?.name.clone();
+                match self.bank_of_c(v.in2) {
+                    Some(b) => ensure!(
+                        b == xb,
+                        "op {i}.{j}: the flash O_acc `{in2_name}` sits in C bank {b}, the \
+                         score tile's opposite is {xb} — the one-shot RESET did not run"
+                    ),
+                    None => bail!(
+                        "op {i}.{j}: the flash O_acc `{in2_name}` has no C tenant — the \
+                         one-shot RESET did not run"
+                    ),
+                }
+                let d_h = self.program.tensor(v.in2)?.cols;
+                let ab = if xb == BANK_C1 { BANK_A1 } else { BANK_A0 };
+                ensure!(
+                    v.m <= self.cfg.a_slice_depth(),
+                    "op {i}.{j}: body FlashSoftmax P8 rows {} exceed the A slice depth {}",
+                    v.m,
+                    self.cfg.a_slice_depth()
+                );
+                // Place p8 at row 0 of ab: every tenant overlapping the
+                // row-0 window is dead by construction (a body-internal
+                // tensor keeps last_use 0; an earlier phase's tenants are
+                // consumed) — drop the overlaps, no A-store.
+                let dead: Vec<u32> = self.banks[ab as usize]
+                    .iter()
+                    .filter(|ten| ten.row_off() < v.m && !self.needed_from(ten.tensor(), i))
+                    .map(|ten| ten.tensor())
+                    .collect();
+                for &t in &dead {
+                    self.drop_tenant(ab, t);
+                }
+                for r in 0..v.m {
+                    let mut u =
+                        MicroOp::vec_post(ab, x, VecKind::FlashSoftmax, v.shift, 1, v.n as u16);
+                    u.row_off_a = r as u16;
+                    u.row_off_c = r as u16;
+                    // The accumulator width d_h rides the free `ext_addr`
+                    // (the pipe's `vec_pos` input), like the top-level form.
+                    u.ext_addr = d_h;
+                    body.vec(u);
+                }
+                // The P8 tenant: full at row 0 — the body O matmul reads
+                // its A operand there (a_off == 0).
+                self.upsert_a_tenant(ab, v.out, true, 0, v.m);
+                self.ext_written[v.out as usize] = false;
             }
             // Two-bank A read + A write on dst (out == in2, in place). in1
             // is either a stream — its row is A-loaded co-located above the
@@ -8195,6 +8424,7 @@ mod tests {
                 m: 8,
                 row_off: 0,
                 iter_step: 0,
+                kv_pos: true,
             }),
         ];
         Program::single("cw", 7, tensors, ops, 0, 3)

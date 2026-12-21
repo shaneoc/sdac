@@ -15,7 +15,8 @@ use sdac_compiler::{
 };
 use sdac_hdl::word::Word;
 use sdac_ir::microcode::{
-    BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, FLAG_EXT_STEP_AUX, FLAG_KV_MASK, UopKind, VecKind,
+    BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, FLAG_EXT_STEP_AUX, FLAG_KV_MASK, UopKind,
+    VEC_FLAG_RESET, VecKind,
 };
 use sdac_ir::model::LayerSpec;
 use sdac_ir::rng::XorShift64;
@@ -538,7 +539,80 @@ fn e2e_gqa_attention_bit_exact() -> Result<()> {
 /// bit for bit.
 #[test]
 fn e2e_flash_attention_bit_exact() -> Result<()> {
-    let (h, p, _s) = run_model(vec![attn(32, 64, 8, None, None)])?;
+    let (h, p, s) = run_model(vec![attn(32, 64, 8, None, None)])?;
+    // The looped flash structure (plan Phase 7a): the query x KV tile loops
+    // are hardware loops — one KV loop per (head, query tile) (heads*n_q =
+    // 32), count = n_kv = 4, the frame delta = d_h*b_c (the packed group
+    // regions' equal step products). The flash resident one-shot's RESET
+    // uop precedes each frame.
+    let loops: Vec<&PrimOp> = p
+        .subroutines
+        .iter()
+        .flat_map(|sub| sub.ops.iter())
+        .filter(|op| matches!(op, PrimOp::Loop { .. }))
+        .collect();
+    assert_eq!(loops.len(), 32, "one KV loop per (head, query tile)");
+    for op in &loops {
+        if let PrimOp::Loop {
+            count,
+            streams,
+            body,
+            ..
+        } = op
+        {
+            assert_eq!(*count, 4, "the loop runs over the KV tiles");
+            assert_eq!(streams.len(), 2, "the packed ktr8/v8 group streams");
+            assert_eq!(
+                body.iter()
+                    .filter_map(|b| match b {
+                        PrimOp::MatMul(mm) => Some(mm),
+                        PrimOp::Vec(v) if v.kind == VecKind::FlashSoftmax => None,
+                        _ => None,
+                    })
+                    .count(),
+                2,
+                "the body is S mm + FlashSoftmax + resident O mm"
+            );
+            assert!(
+                matches!(&body[2], PrimOp::MatMul(mm) if !mm.zero_acc),
+                "the O mm is the resident accumulator"
+            );
+        }
+    }
+    let lbs: Vec<usize> = (0..s.uops.len())
+        .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
+        .collect();
+    assert_eq!(lbs.len(), 32, "one frame per KV loop");
+    for &lb in &lbs {
+        assert_eq!(s.uops[lb].len, 4, "the loop runs over the KV tiles");
+        assert_eq!(s.uops[lb].ext_addr, 64, "delta = d_h*b_c");
+        let prev = s.uops[lb - 1];
+        assert_eq!(
+            (prev.kind, prev.flags & VEC_FLAG_RESET),
+            (UopKind::VecPost, VEC_FLAG_RESET),
+            "the one-shot RESET uop precedes the frame"
+        );
+    }
+    // The rolled body: 2 stream W-loads + 2 computes (S, O) + b_r = 8
+    // per-row FlashSoftmax uops.
+    let le = s
+        .uops
+        .iter()
+        .position(|u| u.kind == UopKind::LoopEnd)
+        .expect("the loop frame closes");
+    let body = &s.uops[lbs[0] + 1..le];
+    assert_eq!(
+        (
+            body.iter().filter(|u| u.kind == UopKind::DmaLoad).count(),
+            body.iter().filter(|u| u.kind == UopKind::DmaStore).count(),
+            body.iter()
+                .filter(|u| u.kind == UopKind::ComputeTile)
+                .count(),
+            body.iter().filter(|u| u.kind == UopKind::VecPost).count(),
+        ),
+        (2, 0, 2, 8),
+        "the rolled flash body is 2 W-loads + 2 computes + 8 FS row uops"
+    );
     let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
@@ -550,7 +624,15 @@ fn e2e_flash_attention_bit_exact() -> Result<()> {
 /// the golden.
 #[test]
 fn e2e_flash_attention_gqa_rope_bit_exact() -> Result<()> {
-    let (h, p, _s) = run_model(vec![attn(32, 64, 8, Some(2), Some(4))])?;
+    let (h, p, s) = run_model(vec![attn(32, 64, 8, Some(2), Some(4))])?;
+    // The looped flash path (plan Phase 7a) is active under GQA + partial
+    // RoPE too: the KV hardware loops frame over the packed group streams.
+    assert!(
+        s.uops
+            .iter()
+            .any(|u| u.kind == UopKind::LoopBegin && u.len == 4),
+        "the KV tile loop should frame"
+    );
     let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }

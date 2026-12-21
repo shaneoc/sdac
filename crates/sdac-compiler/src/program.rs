@@ -299,6 +299,12 @@ pub struct CacheWrite {
     /// enclosing loop (the looped CacheWrite's cache-group pitch); 0 for a
     /// top-level (non-looped) write. Only meaningful inside a loop body.
     pub iter_step: u32,
+    /// Whether the store rides the runtime position offset (`FLAG_KV_POS`
+    /// — the decode's `pos_offset` shifts the write window). The KV-cache
+    /// writes set it; the flash path's packed tile slice stores (the
+    /// unrolled K/V chain filling the group's `ktr8`/`v8` stream regions)
+    /// clear it — a plain region store at the static `row_off`.
+    pub kv_pos: bool,
 }
 
 /// A lowered model: the tensor list and the named subroutines. `seed` is the

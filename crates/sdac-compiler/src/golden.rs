@@ -332,11 +332,10 @@ pub fn run_all_sub(
                     src_t.name,
                     dst_t.name
                 );
-                ensure!(
-                    dst_t.persistent,
-                    "op {i}: CacheWrite dst `{}` is not a persistent tensor",
-                    dst_t.name
-                );
+                // The dst is normally the persistent KV cache; the flash
+                // path's packed tile slice stores (kv_pos = false) target
+                // a scratch A8 region instead (the chain completes before
+                // the KV frame reads it).
                 ensure!(
                     src_t.rows >= cw.m && cw.m >= 1,
                     "op {i}: CacheWrite row count {} exceeds src `{}`'s {} rows",
@@ -357,12 +356,15 @@ pub fn run_all_sub(
                     "op {i}: CacheWrite iter_step > 0 is a loop-body op, not a top-level op"
                 );
                 // The stacked cache's static group window: the merge row is
-                // `row_off + pos_offset` (the golden mirror of the scheduler's
-                // FLAG_KV_POS store at region row row_off).
+                // `row_off + pos_offset` for the KV-cache form (the golden
+                // mirror of the scheduler's FLAG_KV_POS store at region row
+                // row_off); a `kv_pos = false` store (the flash packed tile
+                // slice, scratch dst) has no runtime shift.
+                let pos = if cw.kv_pos { pos_offset } else { 0 };
                 ensure!(
-                    cw.row_off + pos_offset + cw.m <= dst_t.rows,
+                    cw.row_off + pos + cw.m <= dst_t.rows,
                     "op {i}: CacheWrite rows [{} + {}) exceed dst `{}`'s {} rows",
-                    cw.row_off + pos_offset,
+                    cw.row_off + pos,
                     cw.m,
                     dst_t.name,
                     dst_t.rows
@@ -377,7 +379,7 @@ pub fn run_all_sub(
                     None => vec![0i32; (dst_t.rows * dst_t.cols) as usize],
                 };
                 let cols = src_t.cols as usize;
-                let row0 = cw.row_off + pos_offset;
+                let row0 = cw.row_off + pos;
                 for r in 0..cw.m {
                     for c in 0..cols {
                         dst_data[(row0 + r) as usize * cols + c] = src[r as usize * cols + c];
@@ -3124,6 +3126,7 @@ mod tests {
                 m: 8,
                 row_off: 0,
                 iter_step: 0,
+                kv_pos: true,
             }),
         ];
         let decode_ops = vec![PrimOp::MatMul(MatMul {
