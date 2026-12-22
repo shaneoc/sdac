@@ -382,15 +382,43 @@ fn parse_errors() {
     bytes[0] ^= 0xFF;
     assert!(GgufFile::parse(&bytes).is_err());
 
-    // Bad version (v2).
+    // v2 parses (v2/v3 share the layout; only v1 used u32 dims).
     let mut b = GgufBuilder::new();
     b.set_kv("general.architecture", MetadataValue::Str("x".into()));
     let mut bytes = b.finish().expect("finish");
     bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
-    let err = GgufFile::parse(&bytes)
-        .expect_err("bad version")
-        .to_string();
+    let f = GgufFile::parse(&bytes).expect("v2 parses");
+    assert_eq!(f.version(), 2);
+
+    // v1 is rejected (u32 dims, dropped by llama.cpp as well).
+    let mut bytes = b.finish().expect("finish");
+    bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let err = GgufFile::parse(&bytes).expect_err("v1").to_string();
+    assert!(err.contains("v1"), "{err}");
+
+    // A version newer than the reader is rejected.
+    let mut bytes = b.finish().expect("finish");
+    bytes[4..8].copy_from_slice(&4u32.to_le_bytes());
+    let err = GgufFile::parse(&bytes).expect_err("v4").to_string();
     assert!(err.contains("version"), "{err}");
+
+    // Dims are written as u64 (the v2+ layout).
+    let mut b = GgufBuilder::new();
+    b.add_tensor("t", &[4], GgmlType::F32, vec![0u8; 16])
+        .expect("add");
+    let mut bytes = b.finish().expect("finish");
+    // Descriptor layout: name_len u64 | name | n_dims u32 | dim u64 | ...
+    // With no KV pairs the descriptor starts at byte 24 (the header); the
+    // single tensor's dim follows the 1-byte name "t".
+    let dim_at = 24 + 8 + 1 + 4;
+    assert_eq!(
+        u64::from_le_bytes(bytes[dim_at..dim_at + 8].try_into().expect("8 bytes")),
+        4
+    );
+    // A dim wider than u32 is rejected (the reader stores dims as u32).
+    bytes[dim_at..dim_at + 8].copy_from_slice(&(u32::MAX as u64 + 1).to_le_bytes());
+    let err = GgufFile::parse(&bytes).expect_err("dim > u32").to_string();
+    assert!(err.contains("u32::MAX"), "{err}");
 
     // Truncated file.
     let bytes = GgufBuilder::new().finish().expect("finish");

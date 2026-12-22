@@ -1,17 +1,20 @@
-//! GGUF v3 reader — a zero-dependency binary parser plus the model /
+//! GGUF v2/v3 reader — a zero-dependency binary parser plus the model /
 //! weight extractor that turns a `.gguf` file into a [`ModelGraph`] and
 //! dequantized tensors.
 //!
-//! The container format follows the GGUF v3 spec as implemented by
-//! llama.cpp:
+//! The container format follows the GGUF v2/v3 spec as implemented by
+//! llama.cpp (v2 and v3 share the layout below; v3 only changed the magic
+//! spelling and added an endianness check, v1 used 32-bit dims and is
+//! rejected):
 //!
 //! ```text
 //! magic        u32 = 0x4655_4747 ("GGUF" little-endian)
-//! version      u32 = 3
+//! version      u32 = 2 or 3
 //! tensor_count u64
 //! kv_count     u64
 //! metadata     kv_count key/value pairs (key: string, value: typed)
-//! tensor info  tensor_count descriptors (name, n_dims, dims, type, offset)
+//! tensor info  tensor_count descriptors (name, n_dims u32, dims u64 each,
+//!              type u32, offset u64)
 //! padding      to `general.alignment` (default 32) — tensor data alignment
 //! tensor data  the raw tensor bytes, each tensor at its `offset` from the
 //!              start of the data section
@@ -73,7 +76,10 @@ use crate::model::{LayerSpec, ModelGraph, Precision};
 
 /// The GGUF magic (little-endian u32 of the ASCII bytes `GGUF`).
 pub const GGUF_MAGIC: u32 = 0x4655_4747;
-/// The only supported GGUF version.
+/// The GGUF version this reader writes and the highest it accepts. v2 and
+/// v3 share the same layout (v3 changed the magic spelling to the literal
+/// `"GGUF"` bytes and added an endianness check); v1 stored tensor dims as
+/// u32 and is rejected (llama.cpp dropped v1 support as well).
 pub const GGUF_VERSION: u32 = 3;
 /// Default tensor-data alignment (overridable via `general.alignment`).
 pub const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
@@ -353,7 +359,7 @@ impl TensorInfo {
     }
 }
 
-/// A parsed GGUF v3 file: the metadata KV store, the tensor descriptors,
+/// A parsed GGUF v2/v3 file: the metadata KV store, the tensor descriptors,
 /// and the tensor-data blob.
 #[derive(Debug, Clone)]
 pub struct GgufFile {
@@ -373,7 +379,7 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
-    /// Parse a GGUF v3 binary.
+    /// Parse a GGUF v2/v3 binary.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes);
         let magic = r.u32()?;
@@ -382,9 +388,15 @@ impl GgufFile {
             "not a GGUF file (magic {magic:#010x}, expected {GGUF_MAGIC:#010x})"
         );
         let version = r.u32()?;
+        if version == 1 {
+            bail!(
+                "GGUF v1 is no longer supported (tensor dims are u64 since v2); \
+                 re-convert the model with a current gguf writer"
+            );
+        }
         ensure!(
-            version == GGUF_VERSION,
-            "unsupported GGUF version {version} (only v{GGUF_VERSION} is supported)"
+            (2..=GGUF_VERSION).contains(&version),
+            "unsupported GGUF version {version} (only v2 and v3 are supported)"
         );
         let tensor_count = r.u64()?;
         let kv_count = r.u64()?;
@@ -413,7 +425,14 @@ impl GgufFile {
             ensure!(n_dims <= 16, "tensor `{name}`: {n_dims} dims (> 16)");
             let mut dims = Vec::with_capacity(n_dims as usize);
             for _ in 0..n_dims {
-                dims.push(r.u32()?);
+                // Dims are u64 in GGUF v2+ (v1 used u32 and is rejected
+                // above); the reader stores them as u32, so range-check.
+                let d = r.u64()?;
+                ensure!(
+                    d <= u32::MAX as u64,
+                    "tensor `{name}`: dim {d} exceeds u32::MAX"
+                );
+                dims.push(d as u32);
             }
             let dtype = GgmlType::from_u32(r.u32()?);
             let offset = r.u64()?;
@@ -1739,7 +1758,8 @@ impl GgufBuilder {
             write_string(&mut out, &info.name);
             out.extend_from_slice(&(info.dims.len() as u32).to_le_bytes());
             for &d in &info.dims {
-                out.extend_from_slice(&d.to_le_bytes());
+                // Dims are u64 in the GGUF v2+ layout (see `parse`).
+                out.extend_from_slice(&(d as u64).to_le_bytes());
             }
             out.extend_from_slice(&info.dtype.to_u32().to_le_bytes());
             out.extend_from_slice(&info.offset.to_le_bytes());
