@@ -18,7 +18,8 @@
 //!
 //! The model: one block, d=16, 4 heads with GQA (`head_count_kv = 2`, so
 //! the K/V projections are the non-square 16x8), ffn=32, seq_len=8, with
-//! Q8_0 / Q4_0 / TQ2_0 / F16 tensors.
+//! Q8_0 / Q4_0 / TQ2_0 / F16 tensors — and, in the ternary test, the
+//! BitNet fork's type 36 (BitNetI2S) carrying every weight.
 
 use sdac_compiler::bundle::Bundle;
 use sdac_compiler::{Program, Tensor, build_plan, fill_ext, golden_run, golden_run_seeded};
@@ -65,6 +66,25 @@ fn weights(n: usize, salt: u32) -> Vec<f32> {
 /// representable after the round trip).
 fn tq2_values() -> Vec<f32> {
     (0..256).map(|i| (i % 5) as f32 - 2.0).collect()
+}
+
+/// BitNetI2S-friendly values: {-s, 0, +s}, multiples of the per-tensor
+/// absmax scale `s` (so the type-36 round trip is bit-exact and the
+/// Int8 requantize lands exactly on {0, ±127}).
+fn bitnet_ternary(n: usize, s: f32, salt: u32) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let h = (i as u32)
+                .wrapping_mul(2654435761)
+                .wrapping_add(salt)
+                .rotate_left(13);
+            match h % 3 {
+                0 => -s,
+                1 => 0.0,
+                _ => s,
+            }
+        })
+        .collect()
 }
 
 /// The metadata KV pairs of the synthetic one-block model.
@@ -125,6 +145,33 @@ fn synth_gguf() -> GgufFile {
         &weights(512, 5),
     )
     .expect("ffn_down");
+    GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses")
+}
+
+/// The same one-block model, but every weight matrix is the BitNet fork's
+/// ternary type 36 (BitNetI2S) with values in {-s, 0, +s}.
+fn synth_gguf_bitnet() -> GgufFile {
+    let s = 1.5f32;
+    let mut b = GgufBuilder::new();
+    set_meta(&mut b);
+    // dims = [in_features, out_features], in fastest (llama.cpp); every
+    // numel is a multiple of the type's 128-element group.
+    for (name, dims, n, salt) in [
+        ("blk.0.attn_q.weight", [16u32, 16], 256usize, 1u32),
+        ("blk.0.attn_k.weight", [16, 8], 128, 2),
+        ("blk.0.attn_v.weight", [16, 8], 128, 3),
+        ("blk.0.attn_output.weight", [16, 16], 256, 4),
+        ("blk.0.ffn_up.weight", [16, 32], 512, 5),
+        ("blk.0.ffn_down.weight", [32, 16], 512, 6),
+    ] {
+        b.add_tensor_quantized(
+            name,
+            &dims,
+            GgmlType::BitNetI2S,
+            &bitnet_ternary(n, s, salt),
+        )
+        .expect("tensor");
+    }
     GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses")
 }
 
@@ -274,6 +321,168 @@ fn gguf_weights_stage_bit_exact() {
         .expect("output");
     assert_eq!(out.len(), (out_t.rows * out_t.cols) as usize);
     // The staged weights actually changed the run (vs the seeded draws).
+    let seeded = golden_run_seeded(&bundle.program, &cfg()).expect("seeded golden");
+    assert_ne!(out, seeded, "the staged weights change the output");
+}
+
+/// The staged values must land exactly on the ternary set {0, ±127}:
+/// the type-36 scale is the tensor absmax, so {-s, 0, +s} requantizes to
+/// {-127, 0, +127} with no rounding loss.
+fn assert_ternary(name: &str, vals: &[i32]) {
+    let off: Vec<i32> = vals
+        .iter()
+        .copied()
+        .filter(|&v| v != 0 && v != 127 && v != -127)
+        .collect();
+    assert!(
+        off.is_empty(),
+        "{name}: staged values must be {{0, ±127}}, off-set values: {off:?}"
+    );
+}
+
+/// The staged bytes of one head-sliced weight tensor: block `h` is the
+/// per-head slice of the requantized program matrix (columns for the
+/// Q/K/V projections, rows for the output projection), packed
+/// independently at `block_addr(h * slice)`.
+#[allow(clippy::too_many_arguments)] // one per block-layout field; the alternative is a struct
+fn assert_sliced_staged(
+    bundle: &Bundle,
+    gguf: &GgufFile,
+    name: &str,
+    gguf_name: &str,
+    rows: u32,
+    cols: u32,
+    heads: u32,
+    slice: u32,
+    column_sliced: bool,
+) {
+    let vals = program_matrix(gguf, gguf_name, rows, cols);
+    assert_ternary(name, &vals);
+    let t = tensor(&bundle.program, name);
+    let region = bundle.plan.region(t.id).expect("region");
+    let (br, bc) = if column_sliced {
+        (rows, slice)
+    } else {
+        (slice, cols)
+    };
+    for h in 0..heads {
+        let mut block = vec![0i32; (br * bc) as usize];
+        for i in 0..br {
+            for j in 0..bc {
+                let (r, c) = if column_sliced {
+                    (i, h * slice + j)
+                } else {
+                    (h * slice + i, j)
+                };
+                block[i as usize * bc as usize + j as usize] =
+                    vals[r as usize * cols as usize + c as usize];
+            }
+        }
+        let want = packed(br, bc, &block);
+        let base = region.block_addr(h * slice) as usize;
+        assert_eq!(
+            &bundle.ext_image[base..base + want.len()],
+            &want[..],
+            "{name} head block {h}"
+        );
+    }
+}
+
+/// The staged bytes of one dense weight tensor: the whole requantized
+/// program matrix packed at the region's external address.
+fn assert_dense_staged(
+    bundle: &Bundle,
+    gguf: &GgufFile,
+    name: &str,
+    gguf_name: &str,
+    rows: u32,
+    cols: u32,
+) {
+    let vals = program_matrix(gguf, gguf_name, rows, cols);
+    assert_ternary(name, &vals);
+    let t = tensor(&bundle.program, name);
+    let region = bundle.plan.region(t.id).expect("region");
+    let want = packed(rows, cols, &vals);
+    let base = region.ext_addr as usize;
+    assert_eq!(
+        &bundle.ext_image[base..base + want.len()],
+        &want[..],
+        "{name}"
+    );
+}
+
+/// The BitNet fork's ternary type 36 stages through the same pipeline as
+/// the other quantized types: every tensor dequantizes to {-s, 0, +s},
+/// requantizes to exactly {0, ±127}, the staged bytes are the packed
+/// program-orientation matrices, and the image-backed golden runs on them.
+#[test]
+fn gguf_bitnet_i2_s_ternary_stages_bit_exact() {
+    let gguf = synth_gguf_bitnet();
+    let graph = gguf.extract_model_graph(8).expect("graph");
+    let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
+    assert_eq!(report.staged, 6, "all six weight tensors stage");
+    assert_eq!(report.total, 6);
+    assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+
+    // Head-sliced projections: Q/K/V column-sliced per head, the output
+    // projection row-sliced.
+    assert_sliced_staged(
+        &bundle,
+        &gguf,
+        "wq2",
+        "blk.0.attn_q.weight",
+        16,
+        16,
+        4,
+        4,
+        true,
+    );
+    assert_sliced_staged(
+        &bundle,
+        &gguf,
+        "wk2",
+        "blk.0.attn_k.weight",
+        16,
+        8,
+        2,
+        4,
+        true,
+    );
+    assert_sliced_staged(
+        &bundle,
+        &gguf,
+        "wv2",
+        "blk.0.attn_v.weight",
+        16,
+        8,
+        2,
+        4,
+        true,
+    );
+    assert_sliced_staged(
+        &bundle,
+        &gguf,
+        "wo2",
+        "blk.0.attn_output.weight",
+        16,
+        16,
+        4,
+        4,
+        false,
+    );
+    // Dense FFN projections.
+    assert_dense_staged(&bundle, &gguf, "wu6", "blk.0.ffn_up.weight", 16, 32);
+    assert_dense_staged(&bundle, &gguf, "wd6", "blk.0.ffn_down.weight", 32, 16);
+
+    // The image-backed golden runs on the staged image, and the staged
+    // ternary weights change the output (vs the seeded draws).
+    let mut img = bundle.ext_image.clone();
+    let out = golden_run(&bundle.program, &bundle.plan, &mut img, 0).expect("golden");
+    let out_t = bundle
+        .program
+        .tensor(bundle.program.output())
+        .expect("output");
+    assert_eq!(out.len(), (out_t.rows * out_t.cols) as usize);
     let seeded = golden_run_seeded(&bundle.program, &cfg()).expect("seeded golden");
     assert_ne!(out, seeded, "the staged weights change the output");
 }

@@ -14,6 +14,10 @@
 //!    real (in, out)-oriented quantized weights: the staged weights run
 //!    bit-exact on the harness and the serve loop answers with exactly the
 //!    image-backed golden's output.
+//! 5. `design` -> `compile` -> `verify` -> `serve` on a synthetic GGUF whose
+//!    every weight is the BitNet fork's ternary type 36 (BitNetI2S): the
+//!    same pipeline, with the ternary values requantizing to exactly
+//!    {0, ±127}.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -521,6 +525,171 @@ fn design_compile_verify_serve_gguf_real_weights() {
             g.as_i64(),
             Some(*w as i64),
             "serve output[{i}] != golden (the staged GGUF weights)"
+        );
+    }
+}
+
+/// A synthetic GGUF whose every weight matrix is the BitNet fork's ternary
+/// type 36 (BitNetI2S): one block, d=16, 4 heads with GQA
+/// (`head_count_kv = 2`), ffn=32, seq_len=8, values in {-s, 0, +s} (a
+/// multiple of the per-tensor absmax scale, so the type-36 round trip is
+/// bit-exact). The full pipeline must stage every tensor, run the staged
+/// weights bit-exact on the harness, and serve exactly the image-backed
+/// golden's output.
+#[test]
+fn design_compile_verify_serve_gguf_bitnet_ternary() {
+    use sdac_ir::gguf::{GgmlType, GgufBuilder, MetadataValue};
+
+    /// Ternary values {-s, 0, +s} for the type-36 quantizer.
+    fn ternary(n: usize, s: f32, salt: u32) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let h = (i as u32)
+                    .wrapping_mul(2654435761)
+                    .wrapping_add(salt)
+                    .rotate_left(13);
+                match h % 3 {
+                    0 => -s,
+                    1 => 0.0,
+                    _ => s,
+                }
+            })
+            .collect()
+    }
+
+    let dir = scratch("gguf_bitnet");
+    let mut b = GgufBuilder::new();
+    b.set_kv("general.architecture", MetadataValue::Str("llama".into()));
+    b.set_kv("llama.block_count", MetadataValue::U32(1));
+    b.set_kv("llama.embedding_length", MetadataValue::U32(16));
+    b.set_kv("llama.feed_forward_length", MetadataValue::U32(32));
+    b.set_kv("llama.attention.head_count", MetadataValue::U32(4));
+    b.set_kv("llama.attention.head_count_kv", MetadataValue::U32(2));
+    // dims = [in_features, out_features], in fastest (llama.cpp); every
+    // numel is a multiple of the type's 128-element group.
+    let s = 1.5f32;
+    for (name, dims, n, salt) in [
+        ("blk.0.attn_q.weight", [16u32, 16], 256usize, 1u32),
+        ("blk.0.attn_k.weight", [16, 8], 128, 2),
+        ("blk.0.attn_v.weight", [16, 8], 128, 3),
+        ("blk.0.attn_output.weight", [16, 16], 256, 4),
+        ("blk.0.ffn_up.weight", [16, 32], 512, 5),
+        ("blk.0.ffn_down.weight", [32, 16], 512, 6),
+    ] {
+        b.add_tensor_quantized(name, &dims, GgmlType::BitNetI2S, &ternary(n, s, salt))
+            .expect("tensor");
+    }
+    let gguf = dir.join("bitnet.gguf");
+    std::fs::write(&gguf, b.finish().expect("gguf bytes")).expect("writes bitnet.gguf");
+
+    let hw = dir.join("hw.toml");
+    let d = sdac()
+        .args([
+            "design",
+            "--model",
+            gguf.to_str().expect("utf-8 path"),
+            "--tech",
+            repo_file("tech.toml").to_str().expect("utf-8 path"),
+            "--out",
+            hw.to_str().expect("utf-8 path"),
+            "--seq-len",
+            "8",
+            "--pe-rows",
+            "8",
+            "--pe-cols",
+            "8",
+        ])
+        .output()
+        .expect("runs sdac design");
+    assert!(
+        d.status.success(),
+        "design failed: {}\n{}",
+        String::from_utf8_lossy(&d.stderr),
+        String::from_utf8_lossy(&d.stdout)
+    );
+
+    let bin = dir.join("bitnet.sdac-bin");
+    let c = sdac()
+        .args([
+            "compile",
+            "--model",
+            gguf.to_str().expect("utf-8 path"),
+            "--config",
+            hw.to_str().expect("utf-8 path"),
+            "--out",
+            bin.to_str().expect("utf-8 path"),
+            "--seq-len",
+            "8",
+        ])
+        .output()
+        .expect("runs sdac compile");
+    let cstdout = String::from_utf8_lossy(&c.stdout);
+    assert!(
+        c.status.success(),
+        "compile failed: {}\n{cstdout}",
+        String::from_utf8_lossy(&c.stderr)
+    );
+    assert!(
+        cstdout.contains("staged 6/6 weight tensors from the GGUF"),
+        "every ternary weight tensor stages: {cstdout}"
+    );
+
+    // verify: the harness run of the *staged* image is bit-exact against
+    // the image-backed golden.
+    let v = sdac()
+        .args(["verify", "--bundle", bin.to_str().expect("utf-8 path")])
+        .output()
+        .expect("runs sdac verify");
+    let vstdout = String::from_utf8_lossy(&v.stdout);
+    assert!(
+        v.status.success(),
+        "verify failed: {}\n{vstdout}",
+        String::from_utf8_lossy(&v.stderr)
+    );
+    assert!(
+        vstdout.contains("BIT-EXACT"),
+        "the staged BitNetI2S weights run bit-exact: {vstdout}"
+    );
+
+    // serve: the embeddings request answers with exactly the golden's
+    // output on the bundle's staged image.
+    let mut child = sdac()
+        .args(["serve", "--bundle", bin.to_str().expect("utf-8 path")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns sdac serve");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "{{}}").expect("writes the embeddings request");
+    }
+    let served = child.wait_with_output().expect("serve exits at EOF");
+    assert!(
+        served.status.success(),
+        "serve failed: {}\n{}",
+        String::from_utf8_lossy(&served.stderr),
+        String::from_utf8_lossy(&served.stdout)
+    );
+    let served_stdout = String::from_utf8_lossy(&served.stdout);
+    let line = served_stdout
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .expect("a response line");
+    let resp: serde_json::Value = serde_json::from_str(line).expect("response JSON");
+    let got = resp["output"].as_array().expect("output array");
+
+    // The in-process golden on the bundle's staged image.
+    let bundle = sdac_compiler::bundle::Bundle::from_file(&bin).expect("load bundle");
+    let mut img = bundle.ext_image.clone();
+    let golden =
+        sdac_compiler::golden_run(&bundle.program, &bundle.plan, &mut img, 0).expect("golden");
+    assert_eq!(got.len(), golden.len(), "output length");
+    for (i, (g, w)) in got.iter().zip(golden.iter()).enumerate() {
+        assert_eq!(
+            g.as_i64(),
+            Some(*w as i64),
+            "serve output[{i}] != golden (the staged BitNetI2S weights)"
         );
     }
 }
