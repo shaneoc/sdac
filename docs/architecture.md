@@ -1460,8 +1460,8 @@ evictions). In-place ops use `out == in1`. Lowerings:
   base `row_advance·cols`), `(g·R·d_h) % B_c == 0` (blk_k integral),
   both body matmuls single-tile (the a/w/c slice depths), `d_h < 256`
   (the FS uop's d_h field); a miss keeps the unrolled per-tile
-  expansion (Decision 3 fallback). Residuals: `heads·n_q·~4` Q-chain
-  ops + `kv_heads·n_kv·~9` KV-chain ops (+1 RoPE each where present);
+  expansion (Decision 3 fallback). Residuals: `heads·n_q·3` Q-chain
+  ops + `kv_heads·n_kv·9` KV-chain ops (+1 RoPE each where present);
   pass B is O(1) via Loop B (the pitch gate's miss falls back to the
   unrolled per-head Y matmuls). The flash `o8` lands in the fast
   path's fixed-point domain

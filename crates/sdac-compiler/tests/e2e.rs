@@ -718,6 +718,29 @@ fn e2e_flash_attention_bit_exact() -> Result<()> {
         "the rolled flash body is the q8g A-load + 2 W-loads + 2 computes \
          + 8 FS row uops"
     );
+    // The residual census (plan 7b-3): the top-level op composition pins
+    // the unrolled projections' residual — the KV chain (kv_heads*n_kv*9
+    // ops/tile: K mm + SS + Extend + Transpose + SS + ktr8g slice-store +
+    // V mm + SS + v8g slice-store) + the Q chain (heads*n_q*3 ops/tile:
+    // Q mm + SS + q8g slice-store) + the head loop + Loop B + the final
+    // SS. The looped part (head loop, KV loops, Loop B) is O(1) in
+    // heads/n_q/n_kv; the exact uop count is the ROM tripwire — any
+    // growth beyond the documented residual fails here.
+    let top_ops: Vec<&PrimOp> = p
+        .subroutines
+        .iter()
+        .flat_map(|sub| sub.ops.iter())
+        .collect();
+    assert_eq!(
+        top_ops.len(),
+        8 * 4 * 9 + 8 * 4 * 3 + 3,
+        "the top-level ops are the unrolled KV + Q chains + the two loops + the final SS"
+    );
+    assert_eq!(
+        s.uops.len(),
+        2856,
+        "the total uop count (the ROM tripwire: the looped part is          O(1) in heads; the residual is the unrolled projections)"
+    );
     let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
@@ -852,6 +875,24 @@ fn e2e_flash_attention_gqa_rope_bit_exact() -> Result<()> {
     }
     assert_eq!(s.uops[lbs[6]].len, 8, "Loop B runs over the heads");
     assert_eq!(s.uops[lbs[6]].ext_addr, 512, "Loop B delta = R*d_h");
+    // The residual census (plan 7b-3): the KV chain carries RoPE (10
+    // ops/tile) and the Q chain carries RoPE (4 ops/tile) under partial
+    // RoPE (rope_dim = 4); the looped part stays O(1) in heads.
+    let top_ops: Vec<&PrimOp> = p
+        .subroutines
+        .iter()
+        .flat_map(|sub| sub.ops.iter())
+        .collect();
+    assert_eq!(
+        top_ops.len(),
+        2 * 4 * 10 + 8 * 4 * 4 + 3,
+        "the top-level ops are the unrolled KV + Q chains + the two loops + the final SS"
+    );
+    assert_eq!(
+        s.uops.len(),
+        1578,
+        "the total uop count (the ROM tripwire: the looped part is          O(1) in heads; the residual is the unrolled projections)"
+    );
     let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
