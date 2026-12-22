@@ -1,7 +1,7 @@
-//! Unit tests for the GGUF v3 reader: synthetic binaries for every
+//! Unit tests for the GGUF v2/v3 reader: synthetic binaries for every
 //! supported tensor type (F32, F16, BF16, Q8_0, Q4_0, Q4_1, TQ1_0,
-//! TQ2_0, I2_S), container/KV parsing, model extraction, the tokenizer,
-//! and the requantization helpers.
+//! TQ2_0, I2_S, BitNetI2S), container/KV parsing, model extraction, the
+//! tokenizer, and the requantization helpers.
 
 use super::*;
 use crate::model::{LayerSpec, Precision, pack_weights};
@@ -183,7 +183,7 @@ fn tq2_0_hand_crafted() {
 #[test]
 fn synthetic_round_trip_all_types() {
     // (type, tolerance) for values in [-1, 1].
-    let cases: [(GgmlType, f32); 9] = [
+    let cases: [(GgmlType, f32); 10] = [
         (GgmlType::F32, 0.0),
         (GgmlType::F16, 1e-3),
         (GgmlType::BF16, 1e-2),
@@ -193,11 +193,17 @@ fn synthetic_round_trip_all_types() {
         (GgmlType::I2_S, 0.6),
         (GgmlType::TQ1_0, 0.6),
         (GgmlType::TQ2_0, 0.6),
+        // Ternary: round-to-nearest trit of x / absmax, so <= 0.5 error.
+        (GgmlType::BitNetI2S, 0.5),
     ];
     for (dtype, tol) in cases {
-        let n = match dtype.block() {
-            Some((block, _)) => 2 * block as usize,
-            None => 64,
+        let n = match dtype {
+            // BitNetI2S has no `block()` entry: its groups are 128 elements.
+            GgmlType::BitNetI2S => 256,
+            other => match other.block() {
+                Some((block, _)) => 2 * block as usize,
+                None => 64,
+            },
         };
         let x = vals(n);
         let bytes = quantize_gguf(&x, dtype).expect("quantize");
@@ -250,6 +256,105 @@ fn synthetic_multidim_tensor() {
         let xi = x[cols + i];
         assert!((g - xi).abs() <= 0.01 + 1e-6, "row 1 col {i}: {g} vs {xi}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// BitNetI2S (the BitNet fork's ternary type, ggml id 36)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bitnet_i2_s_plane_order_and_scale_tail() {
+    // Hand-built 128-element tensor: scale 1.5 as the first f32 of the
+    // 32-byte tail; byte 0 = 0b10_01_10_00 (plane p=0 code 2 -> +1.5 at
+    // element 0; p=1 code 1 -> 0 at element 32; p=2 code 2 -> +1.5 at
+    // element 64; p=3 code 0 -> -1.5 at element 96); every other byte is
+    // 0 (code 0 -> -1.5). The 4x32-plane ordering is pinned by elements
+    // 1..=31: a "4 consecutive elements per byte" reading would put
+    // 0/+1.5 at elements 1/2 instead of -1.5.
+    let scale = 1.5f32;
+    let mut data = vec![0u8; 128 / 4 + 32];
+    data[0] = 0b10_01_10_00;
+    data[32..36].copy_from_slice(&scale.to_le_bytes());
+    // Junk in the rest of the tail must be ignored.
+    for (i, b) in data[36..].iter_mut().enumerate() {
+        *b = 0xA5 ^ i as u8;
+    }
+    let mut b = GgufBuilder::new();
+    b.add_tensor("t.weight", &[128], GgmlType::BitNetI2S, data)
+        .expect("add");
+    let file = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let info = file.tensor("t.weight").expect("info");
+    let got = file.dequantize(info).expect("dequantize");
+    assert_eq!(got.len(), 128);
+    for (i, &g) in got.iter().enumerate() {
+        let expected = match i {
+            0 | 64 => scale,
+            32 => 0.0,
+            _ => -scale,
+        };
+        assert_eq!(g, expected, "element {i}");
+    }
+}
+
+#[test]
+fn bitnet_i2_s_ternary_round_trip() {
+    // Ternary values {-s, 0, +s} round-trip bit-exactly: the quantizer
+    // writes the absmax scale as the first f32 of the tail and codes the
+    // trits {-1, 0, +1} as {0, 1, 2}.
+    let s = 2.16316f32;
+    let x: Vec<f32> = (0..256)
+        .map(|i| match i % 3 {
+            0 => -s,
+            1 => 0.0,
+            _ => s,
+        })
+        .collect();
+    let bytes = quantize_bitnet_i2_s(&x).expect("quantize");
+    assert_eq!(bytes.len(), 256 / 4 + 32);
+    let mut scale_bytes = [0u8; 4];
+    scale_bytes.copy_from_slice(&bytes[256 / 4..256 / 4 + 4]);
+    assert_eq!(f32::from_le_bytes(scale_bytes), s);
+    assert!(
+        bytes[256 / 4 + 4..].iter().all(|&b| b == 0),
+        "tail padding must be zero"
+    );
+    let got = dequantize_bytes(GgmlType::BitNetI2S, &bytes, 256).expect("dequant");
+    assert_eq!(got, x);
+}
+
+#[test]
+fn bitnet_i2_s_size_rules() {
+    // Sizing follows the declared format: numel/4 + 32 bytes, numel a
+    // multiple of 4.
+    let info = TensorInfo {
+        name: "t".into(),
+        dims: vec![6],
+        dtype: GgmlType::BitNetI2S,
+        offset: 0,
+    };
+    let err = info.byte_len().expect_err("numel % 4 != 0").to_string();
+    assert!(err.contains("divisible by 4"), "{err}");
+    let info = TensorInfo {
+        name: "t".into(),
+        dims: vec![132],
+        dtype: GgmlType::BitNetI2S,
+        offset: 0,
+    };
+    assert_eq!(info.byte_len().expect("len"), 132 / 4 + 32);
+    // Dequantization, however, requires whole 128-element groups (the
+    // reference kernels process groups, not ragged tails).
+    let mut b = GgufBuilder::new();
+    b.add_tensor("t", &[132], GgmlType::BitNetI2S, vec![0u8; 132 / 4 + 32])
+        .expect("add");
+    let file = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let info = file.tensor("t").expect("info");
+    let err = file.dequantize(info).expect_err("ragged").to_string();
+    assert!(err.contains("128"), "{err}");
+    // The builder's quantizer rejects non-multiples of 128 too.
+    let err = quantize_bitnet_i2_s(&vec![0.0f32; 130])
+        .expect_err("ragged")
+        .to_string();
+    assert!(err.contains("128"), "{err}");
 }
 
 // ---------------------------------------------------------------------------

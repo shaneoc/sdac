@@ -42,6 +42,11 @@
 //! |         |    | code indexes an 8-entry table over {-1, 0, +1}          |
 //! | TQ2_0   | 35 | per 256-weight block: f16 scale `d`, 64 bytes of        |
 //! |         |    | 2-bit codes (LSB-first); `x = (code - 1) * d`           |
+//! | BitNetI2S | 36 | BitNet fork's ternary `I2_S` (fork type 36): `numel/4`  |
+//! |         |    | packed 2-bit codes + 32-byte tail whose first f32 is    |
+//! |         |    | the per-tensor scale; codes in 4x32 planes per          |
+//! |         |    | 128-weight group (byte `gp`, plane `p` -> element       |
+//! |         |    | `p*32+gp`, MSB-first), `0/1/2/3 -> -1/0/+1/0`           |
 //!
 //! The Q4_0/Q4_1/Q8_0/F16/BF16 layouts are the canonical llama.cpp ones.
 //! `I2_S` (ggml's slot 22), `TQ1_0` and `TQ2_0` are the BitNet-style
@@ -49,7 +54,10 @@
 //! sub-byte packing of TQ1_0/TQ2_0/I2_S is a documented reconstruction
 //! (the ggml public header fixes the type ids and bpw, not the nibble
 //! order); adjust the `dequant_*` / `quantize_*` pair below if a real
-//! file disagrees — the container parsing is unaffected.
+//! file disagrees — the container parsing is unaffected. `BitNetI2S`
+//! (id 36) is the exception: its layout is the BitNet fork's canonical
+//! one (the `dequantize_row_i2_s` / i2s GEMM kernels), not a
+//! reconstruction — verified against a real BitNet b1.58 GGUF.
 //!
 //! Quantized tensors must have a number of elements divisible by their
 //! block size (llama.cpp pads at quantization time); anything else is a
@@ -108,6 +116,12 @@ pub enum GgmlType {
     /// 2-bit signed integer with an f16 scale, block 256, 66 bytes/block
     /// (ggml's slot 22 — `IQ2_S` upstream; the sdac name is `I2_S`).
     I2_S,
+    /// The BitNet fork's ternary `I2_S` (fork ggml type 36 — distinct from
+    /// the id-22 `I2_S` above, which is upstream's `IQ2_S`): `numel/4`
+    /// packed 2-bit codes plus a 32-byte tail whose first f32 is the
+    /// per-tensor scale; codes live in 4x32 planes per 128-element group
+    /// (see [`dequant_bitnet_i2_s`]).
+    BitNetI2S,
     /// bfloat16 (the high half of an f32).
     BF16,
     /// 1.5625-bpwh ternary, block 256, 50 bytes/block (reconstructed
@@ -133,6 +147,7 @@ impl GgmlType {
             GgmlType::BF16 => 30,
             GgmlType::TQ1_0 => 34,
             GgmlType::TQ2_0 => 35,
+            GgmlType::BitNetI2S => 36,
             GgmlType::Unknown(id) => id,
         }
     }
@@ -149,6 +164,7 @@ impl GgmlType {
             30 => GgmlType::BF16,
             34 => GgmlType::TQ1_0,
             35 => GgmlType::TQ2_0,
+            36 => GgmlType::BitNetI2S,
             other => GgmlType::Unknown(other),
         }
     }
@@ -165,6 +181,7 @@ impl GgmlType {
             GgmlType::BF16 => "BF16",
             GgmlType::TQ1_0 => "TQ1_0",
             GgmlType::TQ2_0 => "TQ2_0",
+            GgmlType::BitNetI2S => "BitNetI2S",
             GgmlType::Unknown(_) => "Unknown",
         }
     }
@@ -339,6 +356,18 @@ impl TensorInfo {
                 self.dtype.name()
             );
             return Ok(numel / block * bytes);
+        }
+        if self.dtype == GgmlType::BitNetI2S {
+            // Not a block type: numel/4 packed 2-bit codes plus the 32-byte
+            // scale tail (dequant_bitnet_i2_s).
+            ensure!(
+                numel % 4 == 0,
+                "tensor `{}`: {} elements not divisible by 4 ({} packs 2 bits/weight)",
+                self.name,
+                numel,
+                self.dtype.name()
+            );
+            return Ok(numel / 4 + 32);
         }
         bail!(
             "tensor `{}`: unsupported tensor type {} (id {})",
@@ -1032,6 +1061,7 @@ fn dequantize_bytes(dtype: GgmlType, bytes: &[u8], numel: u64) -> Result<Vec<f32
         GgmlType::I2_S => Ok(dequant_i2_s(bytes)),
         GgmlType::TQ1_0 => Ok(dequant_tq1_0(bytes)),
         GgmlType::TQ2_0 => Ok(dequant_tq2_0(bytes)),
+        GgmlType::BitNetI2S => dequant_bitnet_i2_s(bytes, numel),
         other => bail!(
             "unsupported tensor type {} (id {})",
             other.name(),
@@ -1117,6 +1147,52 @@ pub fn dequant_i2_s(bytes: &[u8]) -> Vec<f32> {
         }
     }
     out
+}
+
+/// BitNetI2S: `numel/4` packed 2-bit codes plus a 32-byte tail whose
+/// first f32 is the per-tensor scale (the BitNet fork's runtime reads it
+/// as `*(const float *)(data + numel/4)`; the remaining 28 tail bytes are
+/// unused — real files carry writer junk there).
+///
+/// Codes are laid out in 4x32 planes per 128-element group, MSB-first:
+/// group byte `gp`, bit-pair `p` (shift `6 - 2p`) -> element `p*32 + gp`;
+/// the code map is `0 -> -1, 1 -> 0, 2 -> +1, 3 -> 0` (code 3 is never
+/// produced). This is the fork's canonical `dequantize_row_i2_s` / i2s
+/// GEMM layout — verified against a real BitNet b1.58 GGUF (the codes
+/// decode to a clean {-1, 0, +1} distribution). Elements must be a
+/// multiple of 128: the reference kernels process whole 128-element
+/// groups (a ragged tail is not runnable by them).
+pub fn dequant_bitnet_i2_s(bytes: &[u8], numel: u64) -> Result<Vec<f32>> {
+    ensure!(
+        numel % 128 == 0,
+        "BitNetI2S: {numel} elements not divisible by 128 (the reference \
+         kernels process whole 128-element groups)"
+    );
+    let packed_len = (numel / 4) as usize;
+    ensure!(
+        bytes.len() >= packed_len + 32,
+        "BitNetI2S: {} data bytes, expected at least {}",
+        bytes.len(),
+        packed_len + 32
+    );
+    let mut scale_bytes = [0u8; 4];
+    scale_bytes.copy_from_slice(&bytes[packed_len..packed_len + 4]);
+    let scale = f32::from_le_bytes(scale_bytes);
+    // map2bit: code -> {-1, 0, +1, 0}.
+    const MAP2BIT: [f32; 4] = [-1.0, 0.0, 1.0, 0.0];
+    let packed = &bytes[..packed_len];
+    let mut out = vec![0.0f32; numel as usize];
+    for (g, grp) in packed.chunks_exact(32).enumerate() {
+        let base = g as u64 * 128;
+        for (gp, &byte) in grp.iter().enumerate() {
+            for p in 0..4usize {
+                let code = ((byte >> (6 - 2 * p)) & 0x03) as usize;
+                let idx = (base + p as u64 * 32 + gp as u64) as usize;
+                out[idx] = MAP2BIT[code] * scale;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The TQ1_0 pair table: 3 bits per weight pair index into these eight
@@ -1341,6 +1417,44 @@ pub fn quantize_i2_s(values: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Quantize to BitNetI2S: the per-tensor absmax scale (1.0 for an
+/// all-zero tensor) is written as the first f32 of a 32-byte zero-padded
+/// tail; values round to the nearest trit of `x / scale` (clamped to
+/// {-1, 0, +1}), coded `{-1, 0, +1}` -> `{0, 1, 2}` and packed in the
+/// 4x32-plane layout (see [`dequant_bitnet_i2_s`]). Ternary inputs that
+/// are multiples of the scale round-trip bit-exactly.
+pub fn quantize_bitnet_i2_s(values: &[f32]) -> Result<Vec<u8>> {
+    ensure!(
+        values.len() % 128 == 0,
+        "BitNetI2S: {} values not divisible by 128",
+        values.len()
+    );
+    let amax = values.iter().fold(0.0f32, |m, &v| {
+        m.max(if v.is_finite() { v.abs() } else { 0.0 })
+    });
+    let scale = if amax > 0.0 { amax } else { 1.0 };
+    let mut packed = vec![0u8; values.len() / 4];
+    for (i, &v) in values.iter().enumerate() {
+        let q = if v.is_finite() {
+            (v / scale).round().clamp(-1.0, 1.0) as i32
+        } else {
+            0
+        };
+        let code = match q {
+            -1 => 0u8,
+            0 => 1,
+            _ => 2, // +1
+        };
+        // Plane layout: element i = plane p*32 + gp <- byte gp, bits 6-2p.
+        let (p, gp) = (i % 128 / 32, i % 32);
+        packed[i / 128 * 32 + gp] |= code << (6 - 2 * p);
+    }
+    let mut out = packed;
+    out.extend_from_slice(&scale.to_le_bytes());
+    out.extend_from_slice(&[0u8; 28]);
+    Ok(out)
+}
+
 /// Quantize to TQ1_0 (per 256-weight block: absmax scale, ternary
 /// threshold at `amax/2`, 3 bits per pair LSB-first). (Reconstructed
 /// packing — see the module doc; the `(-1, -1)` pair rounds to `(-1, 0)`.)
@@ -1430,6 +1544,7 @@ pub fn quantize_gguf(values: &[f32], dtype: GgmlType) -> Result<Vec<u8>> {
         GgmlType::I2_S => quantize_i2_s(values),
         GgmlType::TQ1_0 => quantize_tq1_0(values),
         GgmlType::TQ2_0 => quantize_tq2_0(values),
+        GgmlType::BitNetI2S => quantize_bitnet_i2_s(values)?,
         other => bail!(
             "unsupported tensor type {} (id {})",
             other.name(),
