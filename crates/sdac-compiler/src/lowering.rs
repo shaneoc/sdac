@@ -40,7 +40,7 @@ use anyhow::{Result, bail};
 
 use sdac_ir::fp;
 use sdac_ir::microcode::VecKind;
-use sdac_ir::model::LayerSpec;
+use sdac_ir::model::{LayerSpec, packed_row_bytes};
 use sdac_ir::rng::XorShift64;
 use sdac_ir::tiling::{attention_fast_path, attention_tiles, matmul_tiles};
 use sdac_ir::{HwConfig, ModelGraph, Precision};
@@ -1873,9 +1873,16 @@ fn lower_attention(
 ///   zero C-load: the first tile's alpha = 0 rescale zeroes the bank; the
 ///   per-visit freshness comes from the recurrence itself — RESET clears the
 ///   pipe's row state and the previous visit's FN dropped the golden's).
-/// - Pass B stays the unrolled per-head Y matmuls (reading o8g at the
-///   static head-block `a_off = h*R`; the Loop B Y-strip RMW body lands
-///   with Phase 7b-2).
+/// - Pass B (plan Phase 7b-2) — **Loop B** (count = heads, delta = R*d_h,
+///   stream = o8g at `row_advance` R, `weight_off_step` = d_h): the body is
+///   the single wide-C RMW resident matmul `Y += o8g_h · Wo[:, h]`
+///   (`zero_acc = false`, n = d > pe_cols) — the per-(m, n)-tile strip
+///   C-load / RMW-add / C-store pattern over the zero-staged y region (the
+///   top-level `c_accum` off-chip RMW, per iteration; no one-shot). The Wo
+///   HeadSliced pitch must equal the frame delta: the plan pads it to
+///   `max(R*d_h, d_h*prb(d, weight))`, so the gate requires
+///   `prb(d, weight) <= R` (a miss keeps the unrolled per-head Y matmuls,
+///   reading o8g at the static `a_off = h*R`).
 ///
 /// The gate (exact tiles, beat-aligned regions, single-tile body matmuls,
 /// integral blk_k) lives at the call site; a miss keeps the unrolled form.
@@ -2297,25 +2304,64 @@ fn lower_attention_flash_loops(
         });
     }
 
-    // ---- pass B (7b-1: the unrolled per-head Y matmuls) ----------------------
-    // Y += O8g_h * Wo[:, h]  (m, d, k=d_h) per head, accumulated in one C
-    // tensor — the A operand reads the head's packed o8g block at the static
-    // `a_off = h*r_pad` (the live window is m rows; the R-padding's dead
-    // rows are never read). Loop B (the Y-strip RMW body) lands with 7b-2.
-    for h in 0..heads {
-        ops.push(PrimOp::MatMul(MatMul {
-            a: o8g,
-            b: wo,
-            c: y,
-            m,
-            n: d,
-            k: d_h,
-            a_off: h * r_pad,
-            b_off: h * d_h,
-            c_off: 0,
-            weight,
-            zero_acc: true,
-        }));
+    // ---- pass B (7b-2: Loop B — the Y-strip RMW body) -----------------------
+    // Y += o8g_h · Wo[:, h]  (m, d, k=d_h) per head, as ONE top-level loop
+    // (the 6a Loop-B pattern; the head loop's frame is long closed — a
+    // nested second frame over o8g would double-step it). The body is the
+    // wide-C RMW resident matmul (plan Phase 7b-2): n = d > pe_cols, so the
+    // C bank cannot hold a region row-wide — the scheduler's strip pattern
+    // C-loads the running-sum strip per (m, n) tile, RMW-adds the head's
+    // contribution, and C-stores it back (the top-level `c_accum` off-chip
+    // RMW, per iteration). The y region is zero-staged at bundle build:
+    // iteration 0's C-loads read zeros (the golden reads the unproduced
+    // `data[y]` as zero — element-wise identical). Wo's HeadSliced pitch
+    // must equal the frame delta R*d_h: the plan pads it to
+    // `max(R*d_h, d_h*prb(d, weight))` — the gate below. A miss keeps the
+    // unrolled per-head Y matmuls (the 7b-1 form).
+    if packed_row_bytes(d, weight) <= r_pad {
+        ops.push(PrimOp::Loop {
+            count: heads,
+            streams: vec![StreamSpec {
+                tensor: o8g,
+                row_advance: r_pad,
+                col_advance: 0,
+            }],
+            weight_off_step: d_h,
+            body: vec![PrimOp::MatMul(MatMul {
+                a: o8g,
+                b: wo,
+                c: y,
+                m,
+                n: d,
+                k: d_h,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight,
+                zero_acc: false,
+            })],
+        });
+    } else {
+        // The unrolled fallback: Y += o8g_h · Wo[:, h] per head,
+        // accumulated in one C tensor (the top-level `c_accum` pattern) —
+        // the A operand reads the head's packed o8g block at the static
+        // `a_off = h*r_pad` (the live window is m rows; the R-padding's
+        // dead rows are never read).
+        for h in 0..heads {
+            ops.push(PrimOp::MatMul(MatMul {
+                a: o8g,
+                b: wo,
+                c: y,
+                m,
+                n: d,
+                k: d_h,
+                a_off: h * r_pad,
+                b_off: h * d_h,
+                c_off: 0,
+                weight,
+                zero_acc: true,
+            }));
+        }
     }
 
     // Final quantization of the accumulated Y (Int32 -> Int8 output).

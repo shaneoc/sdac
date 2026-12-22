@@ -2165,7 +2165,14 @@ impl<'a> Ctx<'a> {
     ///   iteration; a resident accumulator (`zero_acc = false`, plan
     ///   Phase 5d-2) instead carries — its C tenant is pre-placed by the
     ///   level-0 one-shot zero C-load below and the compute's zero-acc
-    ///   flag clears. A nested level or a multi-matmul body bails);
+    ///   flag clears. The **wide-C RMW form** (plan Phase 7b-2 — the
+    ///   looped flash's Loop B): a resident accumulator whose C is wide
+    ///   (`n > pe_cols`) cannot pre-place a bank tenant — the body is the
+    ///   per-(m, n)-tile strip pattern (C-load the running-sum strip,
+    ///   RMW-add, C-store back; the top-level `c_accum` off-chip RMW, per
+    ///   iteration) over the zero-staged CSlot region, with NO one-shot;
+    ///   its A must be a stream and its B a W-domain weight, k single-tile,
+    ///   level 0 only. A nested level or a multi-matmul body bails);
     /// - `Vec`: single-shot in-bank `ScaleShift` (C in -> A8 out; a stream
     ///   out is A-stored per iteration — one region row, or the whole-block
     ///   write-back (plan Phase 5d-3), `m` whole rows in one A-store; an
@@ -2186,7 +2193,9 @@ impl<'a> Ctx<'a> {
     /// The resident accumulator (`zero_acc = false`, plan Phase 5d-2) adds
     /// a third one-shot: a pre-frame C-load zero-initializes its C tenant
     /// from the zero-staged CSlot region (the compute then carries across
-    /// iterations; the golden's c_reset excludes it, doc §5.1).
+    /// iterations; the golden's c_reset excludes it, doc §5.1) — except
+    /// the wide-C RMW form (plan Phase 7b-2), whose strip C-loads read the
+    /// zero staging per iteration instead (no one-shot).
     /// The body is emitted once with the iteration-0 addresses into a
     /// [`Body`]; for `count >= 2`
     /// every body DMA riding this level's frame must step by the same
@@ -2351,6 +2360,20 @@ impl<'a> Ctx<'a> {
                          dual-bank form) — a second body matmul would \
                          clobber the accumulator's C tenant"
                     );
+                    // The wide-C RMW form (plan Phase 7b-2 — the looped
+                    // flash's Loop B): a `zero_acc = false` resident
+                    // accumulator whose C is WIDE (n > pe_cols — the C bank
+                    // cannot hold a region row-wide). The running sum lives
+                    // in the zero-staged CSlot region; the body's per-strip
+                    // C-load / RMW-add / C-store pattern (the top-level
+                    // `c_accum` off-chip RMW, doc §4.2 — per iteration)
+                    // carries it. No one-shot (iteration 0's strip C-loads
+                    // read the zero staging), and the single-tile rule
+                    // relaxes to the k-tiles only — the m/n tiling IS the
+                    // strip pattern. Level 0 only (the level check above):
+                    // the region carry only matches the golden's resident
+                    // carry at the program's top level.
+                    let rmw = !mm.zero_acc && mm.n > self.cfg.pe_cols;
                     if !mm.zero_acc && !flash_consumer {
                         let acc_name = self.program.tensor(mm.c)?.name.clone();
                         let rc = self.plan.region(mm.c).ok_or_else(|| {
@@ -2363,20 +2386,33 @@ impl<'a> Ctx<'a> {
                         ensure!(
                             matches!(rc.layout, RegionLayout::CSlot),
                             "op {i}.{j}: the resident accumulator `{}` needs a \
-                             zeroed CSlot region for the pre-frame C-load",
+                             zeroed CSlot region (the pre-frame C-load's source, or \
+                             the wide-C RMW body's strip C-loads/C-stores)",
                             acc_name
                         );
                     }
                     mm_c.push(mm.c);
                     let t = matmul_tiles(mm.m, mm.n, mm.k, self.cfg)?;
-                    ensure!(
-                        t.m_tiles == 1 && t.n_tiles == 1 && t.k_tiles == 1,
-                        "op {i}.{j}: the loop body matmul ({},{},{}) must be a single \
-                         tile — a tiled body op would need re-staging inside the frame",
-                        mm.m,
-                        mm.n,
-                        mm.k
-                    );
+                    if rmw {
+                        ensure!(
+                            t.k_tiles == 1,
+                            "op {i}.{j}: the wide-C RMW body matmul ({},{},{}) must be a \
+                             single k-tile — the strip pattern re-stages the C strip per \
+                             (m, n) tile only",
+                            mm.m,
+                            mm.n,
+                            mm.k
+                        );
+                    } else {
+                        ensure!(
+                            t.m_tiles == 1 && t.n_tiles == 1 && t.k_tiles == 1,
+                            "op {i}.{j}: the loop body matmul ({},{},{}) must be a single \
+                             tile — a tiled body op would need re-staging inside the frame",
+                            mm.m,
+                            mm.n,
+                            mm.k
+                        );
+                    }
                     // A stream A of THIS level or an enclosing one (plan
                     // Phase 7b — the looped flash's packed `q8`: the S
                     // matmul's A rides the head frame and reads the query
@@ -2388,6 +2424,24 @@ impl<'a> Ctx<'a> {
                         || all_frames
                             .iter()
                             .any(|f| f.streams.iter().any(|s| s.tensor == mm.a));
+                    if rmw {
+                        // The RMW arm's per-m-tile A-loads ride the stream's
+                        // frames (the per-head A sub-tiles step with the head
+                        // frame); a non-stream A would load iteration-
+                        // invariant addresses. The B operand is the head
+                        // block's weight region (the stepping frame carries
+                        // the block).
+                        ensure!(
+                            a_stream,
+                            "op {i}.{j}: the wide-C RMW body matmul's A operand must be a \
+                             stream (the per-head A sub-tiles ride the frame)"
+                        );
+                        ensure!(
+                            self.program.tensor(mm.b)?.domain == Domain::W,
+                            "op {i}.{j}: the wide-C RMW body matmul's B operand must be a \
+                             W-domain weight (the per-head block rides the stepping frame)"
+                        );
+                    }
                     if !a_stream {
                         ensure!(
                             mm.a_off == 0 && mm.c_off == 0,
@@ -2406,13 +2460,16 @@ impl<'a> Ctx<'a> {
                         "op {i}.{j}: a body matmul's C output cannot be a stream (the C \
                          write addresses bank (0,0) and cannot advance per iteration)"
                     );
-                    ensure!(
-                        mm.n <= self.cfg.pe_cols,
-                        "op {i}.{j}: a body matmul's C output must be narrow (n={} > \
-                         pe_cols={}) — a wide C would need strip regions inside the frame",
-                        mm.n,
-                        self.cfg.pe_cols
-                    );
+                    if !rmw {
+                        ensure!(
+                            mm.n <= self.cfg.pe_cols,
+                            "op {i}.{j}: a body matmul's C output must be narrow (n={} > \
+                             pe_cols={}) — a wide C would need strip regions inside the \
+                             frame (the wide-C RMW form requires zero_acc = false)",
+                            mm.n,
+                            self.cfg.pe_cols
+                        );
+                    }
                     ensure!(
                         self.program.tensor(mm.c)?.domain == Domain::C,
                         "op {i}.{j}: a body matmul's C output must be C-domain"
@@ -3277,6 +3334,15 @@ impl<'a> Ctx<'a> {
                 PrimOp::MatMul(mm) => mm,
                 _ => unreachable!("validated above"),
             };
+            // The wide-C RMW form (plan Phase 7b-2 — the looped flash's
+            // Loop B): no one-shot — the running sum lives in the
+            // zero-staged CSlot region; the body's per-iteration strip
+            // C-loads read it (iteration 0 reads the zero staging), and
+            // the strip C-stores write it back. A full-region C-load could
+            // not fit the C bank anyway (n > pe_cols).
+            if !mm.zero_acc && mm.n > self.cfg.pe_cols {
+                continue;
+            }
             // The flash pattern (plan Phase 7a): a body FlashSoftmax
             // consumes this accumulator — the RESET-derived one-shot. No
             // zero C-load: the first tile's alpha = 0 rescale zeroes the
@@ -3544,6 +3610,12 @@ impl<'a> Ctx<'a> {
         streams: &[StreamSpec],
         frames: &[FrameCtx],
     ) -> Result<()> {
+        // The wide-C RMW form (plan Phase 7b-2 — the looped flash's Loop B):
+        // the strip C-load / RMW-add / C-store pattern over the zero-staged
+        // CSlot region (validated in `loop_body`).
+        if !mm.zero_acc && mm.n > self.cfg.pe_cols {
+            return self.body_matmul_rmw(i, j, mm, body, frames);
+        }
         let a_t = self.program.tensor(mm.a)?;
         let a_name = a_t.name.clone();
         // A stream of THIS level or an enclosing one (plan Phase 7b — the
@@ -3783,6 +3855,199 @@ impl<'a> Ctx<'a> {
                 rows: mm.m,
             });
         }
+        Ok(())
+    }
+
+    /// The wide-C RMW body matmul (plan Phase 7b-2 — the looped flash's
+    /// Loop B): a `zero_acc = false` resident accumulator whose C is WIDE
+    /// (`n > pe_cols` — the C bank cannot hold a region row-wide). The
+    /// running sum lives off-chip in the CSlot region (zero-staged at
+    /// bundle build); per (m-tile, n-tile) strip the body C-loads the
+    /// strip into the C bank, RMW-adds the head's A·B contribution (the
+    /// compute's zero-acc flag clears — the C bank's RMW-add branch
+    /// accumulates), and C-stores the strip back: the top-level `c_accum`
+    /// off-chip RMW pattern (doc §4.2/§5.2), per iteration. No one-shot —
+    /// iteration 0's strip C-loads read the zero staging, and the golden's
+    /// resident carry (`data[c]` unproduced -> zero) agrees element-wise.
+    ///
+    /// The A operand is a **stream** (the packed `o8g` riding Loop B's
+    /// frame — validated in `loop_body`): the per-m-tile A-loads read the
+    /// frame-stepped block's rows `[a_off + m_off, +m_rows)` at bank row 0
+    /// — the same classification the whole-row stream-A arm uses (`k =
+    /// cols`, beat-aligned, window fits). The W operand is the head block's
+    /// weight region: the per-(m-tile, n-tile) W sub-tile loads ride the
+    /// stepping frame at the region's block pitch ([`classify_w_load`]).
+    /// The strip C-loads/C-stores are iteration-invariant (y is no frame's
+    /// stream — mask `DMA_FRAME_STEP_NONE`).
+    fn body_matmul_rmw(
+        &mut self,
+        i: usize,
+        j: usize,
+        mm: &MatMul,
+        body: &mut Body,
+        frames: &[FrameCtx],
+    ) -> Result<()> {
+        let a_name = self.program.tensor(mm.a)?.name.clone();
+        let a_region = self.plan.region(mm.a).ok_or_else(|| {
+            anyhow!(
+                "op {i}.{j}: the RMW body matmul's stream A `{}` has no region",
+                a_name
+            )
+        })?;
+        let a_bank = self.stream_a_bank(mm.a, mm.m)?;
+        let (w_bank, c_bank) = if a_bank == BANK_A1 {
+            (BANK_W1, BANK_C1)
+        } else {
+            (BANK_W0, BANK_C0)
+        };
+        // No pre-placed C tenant (no one-shot — the region is the carry):
+        // clear the C bank's dead tenants and the W bank.
+        self.evict_c(c_bank, i)?;
+        self.evict_w(w_bank)?;
+        let c_name = self.program.tensor(mm.c)?.name.clone();
+        let c_region = self
+            .plan
+            .region(mm.c)
+            .ok_or_else(|| anyhow!("op {i}.{j}: the RMW accumulator `{}` has no region", c_name))?;
+        ensure!(
+            matches!(c_region.layout, RegionLayout::CSlot),
+            "op {i}.{j}: the RMW accumulator `{}` needs a CSlot region for the \
+             strip C-loads/C-stores",
+            c_name
+        );
+        let b_region = self
+            .plan
+            .region(mm.b)
+            .ok_or_else(|| anyhow!("op {i}.{j}: body B tensor {} has no region", mm.b))?;
+        ensure!(
+            matches!(
+                b_region.layout,
+                RegionLayout::HeadSliced { .. } | RegionLayout::Dense
+            ),
+            "op {i}.{j}: the RMW body matmul's B tensor `{}` has no loadable weight \
+             region",
+            self.program.tensor(mm.b)?.name
+        );
+        let t = matmul_tiles(mm.m, mm.n, mm.k, self.cfg)?;
+        ensure!(
+            t.k_tiles == 1,
+            "op {i}.{j}: the wide-C RMW body matmul ({},{},{}) must be a single k-tile",
+            mm.m,
+            mm.n,
+            mm.k
+        );
+        // ---- the strip loop: per m-tile the A sub-tile loads once at bank
+        // row 0 (the compute reads A at (0,0) — the sub-tile persists across
+        // the n-tiles), per (m-tile, n-tile) the C strip RMW-adds and
+        // stores. ----
+        for mt in 0..t.m_tiles {
+            let m_off = mt * t.m_t;
+            let m_rows = (mm.m - m_off).min(t.m_t);
+            // The A sub-tile (m_rows x k) at (a_off + m_off, 0) of the
+            // frame-stepped block (k_off = 0 — single k-tile): the
+            // classification steps it with the stream's frames (the golden's
+            // row base agrees — cols == stride).
+            let addr = a_region.ext_addr + (mm.a_off + m_off) * a_region.stride;
+            let (mask, rides) = classify_dma(frames, mm.a, a_region.stride);
+            body.dma(
+                MicroOp::dma_load_shape(
+                    a_bank,
+                    addr,
+                    m_rows as u16,
+                    mm.k as u16,
+                    a_region.stride as u16,
+                )
+                .with_row_off_a(0),
+                mask,
+                rides,
+            );
+            for nt in 0..t.n_tiles {
+                let n_off = nt * t.n_t;
+                let n_cols = (mm.n - n_off).min(t.n_t);
+                // C-load the running-sum strip at (m_off, n_off) —
+                // iteration-invariant (y is no frame's stream).
+                let c_addr = c_region.elem_off(self.cfg, m_off, n_off);
+                body.dma(
+                    MicroOp::dma_load_shape(
+                        c_bank,
+                        c_addr,
+                        m_rows as u16,
+                        n_cols as u16,
+                        c_region.stride as u16,
+                    ),
+                    0xf,
+                    Vec::new(),
+                );
+                // W-load the (k x n_cols) sub-tile at (0, n_off) of the
+                // head's block (the packed load unpacks at the layer's
+                // weight precision; the classification steps the block with
+                // the stepping frame at the region's block pitch).
+                let base = match b_region.layout {
+                    RegionLayout::Dense => b_region.ext_addr,
+                    RegionLayout::HeadSliced { .. } => b_region.block_addr(mm.b_off),
+                    _ => unreachable!("validated above"),
+                };
+                let col_off = packed_col_byte_off(n_off, mm.weight)?;
+                let (wmask, wrides) = classify_w_load(frames, b_region)?;
+                body.dma(
+                    MicroOp::dma_load_shape_packed(
+                        w_bank,
+                        base + col_off,
+                        mm.k as u16,
+                        n_cols as u16,
+                        b_region.stride as u16,
+                        mm.weight.dma_pack_flag(),
+                    ),
+                    wmask,
+                    wrides,
+                );
+                // The compute: the RMW-add onto the loaded strip (the
+                // zero-acc flag clears — the accumulator carries).
+                body.vec(MicroOp::compute(
+                    c_bank,
+                    false,
+                    0,
+                    0,
+                    0,
+                    m_rows as u8,
+                    n_cols as u8,
+                    mm.k as u16,
+                ));
+                // C-store the strip back to its slot.
+                body.dma(
+                    MicroOp::dma_store_shape(
+                        c_bank,
+                        c_addr,
+                        m_rows as u16,
+                        n_cols as u16,
+                        c_region.stride as u16,
+                    ),
+                    0xf,
+                    Vec::new(),
+                );
+            }
+        }
+        // ---- tenants ----
+        // The A bank holds the last m-tile's sub-tile at row 0 (partial —
+        // the region is canonical: a partial tenant is never lazily
+        // re-stored (`evict_a*` stores full tenants only), and a frame-
+        // stepped stream's A-store could not be addressed post-frame). The
+        // W bank holds the last block sub-tile. The C bank holds the last
+        // strip (the region is the canonical store — like the top-level
+        // accumulating matmul's post-loop tenant).
+        let m_rows_last = (mm.m - (t.m_tiles - 1) * t.m_t).min(t.m_t);
+        self.upsert_a_tenant(a_bank, mm.a, false, 0, m_rows_last);
+        self.banks[w_bank as usize].push(Tenant::W {
+            t: mm.b,
+            off: mm.b_off,
+            row_off: 0,
+            rows: mm.k,
+        });
+        self.banks[c_bank as usize].push(Tenant::C {
+            t: mm.c,
+            row_off: 0,
+            rows: m_rows_last,
+        });
         Ok(())
     }
 

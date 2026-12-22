@@ -541,12 +541,14 @@ fn e2e_gqa_attention_bit_exact() -> Result<()> {
 fn e2e_flash_attention_bit_exact() -> Result<()> {
     let (h, p, s) = run_model(vec![attn(32, 64, 8, None, None)])?;
     // The looped flash structure (plan Phase 7b): the head loop wraps the
-    // query x KV tile loops. MHA (g = 1) merges the group level into the
-    // head loop — one frame, count = heads = 8, delta = R*d_h = 512 (the
-    // packed q8g/o8g/ktr8g/v8g streams all step R = 64 rows at pitch 8);
-    // each query tile's KV loop (count = n_kv = 4, delta = d_h*b_c = 64)
-    // frames inside its head-loop body. 5 frames total; the flash resident
-    // one-shot's RESET uop precedes each KV frame.
+    // query x KV tile loops, and Loop B (7b-2) rolls the pass-B head
+    // matmuls into one top-level wide-C RMW loop. MHA (g = 1) merges the
+    // group level into the head loop — one frame, count = heads = 8, delta
+    // = R*d_h = 512 (the packed q8g/o8g/ktr8g/v8g streams all step R = 64
+    // rows at pitch 8); each query tile's KV loop (count = n_kv = 4, delta
+    // = d_h*b_c = 64) frames inside its head-loop body. 6 frames total
+    // (head + 4 KV + Loop B); the flash resident one-shot's RESET uop
+    // precedes each KV frame.
     let top_loops: Vec<&PrimOp> = p
         .subroutines
         .iter()
@@ -555,8 +557,8 @@ fn e2e_flash_attention_bit_exact() -> Result<()> {
         .collect();
     assert_eq!(
         top_loops.len(),
-        1,
-        "the head loop is the only top-level loop"
+        2,
+        "the head loop + Loop B are the top-level loops"
     );
     match top_loops[0] {
         PrimOp::Loop {
@@ -616,13 +618,50 @@ fn e2e_flash_attention_bit_exact() -> Result<()> {
         }
         _ => unreachable!("filtered above"),
     }
+    // Loop B (plan Phase 7b-2): the pass-B head loop — count = heads, the
+    // packed o8g stream at row_advance R, Wo stepping d_h; the body is the
+    // single wide-C RMW resident matmul (zero_acc = false).
+    match top_loops[1] {
+        PrimOp::Loop {
+            count,
+            streams,
+            weight_off_step,
+            body,
+            ..
+        } => {
+            assert_eq!(*count, 8, "Loop B runs over the heads");
+            assert_eq!(streams.len(), 1, "Loop B streams the packed o8g");
+            assert_eq!(
+                streams[0].row_advance, 64,
+                "o8g advances R = 64 rows per head"
+            );
+            assert_eq!(*weight_off_step, 8, "Wo steps d_h rows per head");
+            assert_eq!(body.len(), 1, "Loop B's body is the single RMW matmul");
+            match &body[0] {
+                PrimOp::MatMul(mm) => {
+                    assert!(
+                        !mm.zero_acc,
+                        "the RMW matmul accumulates into the resident y"
+                    );
+                    assert_eq!((mm.m, mm.n, mm.k), (32, 64, 8), "Y += o8g_h * Wo[:, h]");
+                    assert_eq!(
+                        (mm.a_off, mm.b_off, mm.c_off),
+                        (0, 0, 0),
+                        "the frames carry the head offsets"
+                    );
+                }
+                _ => unreachable!("filtered above"),
+            }
+        }
+        _ => unreachable!("filtered above"),
+    }
     let lbs: Vec<usize> = (0..s.uops.len())
         .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
         .collect();
-    assert_eq!(lbs.len(), 5, "one frame per loop");
+    assert_eq!(lbs.len(), 6, "one frame per loop (head + 4 KV + Loop B)");
     assert_eq!(s.uops[lbs[0]].len, 8, "the head loop runs over the heads");
     assert_eq!(s.uops[lbs[0]].ext_addr, 512, "delta = R*d_h");
-    for &lb in &lbs[1..] {
+    for &lb in &lbs[1..5] {
         assert_eq!(s.uops[lb].len, 4, "the KV loop runs over the KV tiles");
         assert_eq!(s.uops[lb].ext_addr, 64, "delta = d_h*b_c");
         let prev = s.uops[lb - 1];
@@ -632,6 +671,32 @@ fn e2e_flash_attention_bit_exact() -> Result<()> {
             "the one-shot RESET uop precedes the KV frame"
         );
     }
+    assert_eq!(s.uops[lbs[5]].len, 8, "Loop B runs over the heads");
+    assert_eq!(s.uops[lbs[5]].ext_addr, 512, "Loop B delta = R*d_h");
+    // The rolled Loop B body: 4 per-m-tile A-loads + 32 strips x (C-load +
+    // W-load + RMW compute + C-store) = 68 loads + 32 stores + 32 computes.
+    let le_b = lbs[5]
+        + s.uops[lbs[5]..]
+            .iter()
+            .position(|u| u.kind == UopKind::LoopEnd)
+            .expect("the Loop B frame closes");
+    let body_b = &s.uops[lbs[5] + 1..le_b];
+    assert_eq!(
+        (
+            body_b.iter().filter(|u| u.kind == UopKind::DmaLoad).count(),
+            body_b
+                .iter()
+                .filter(|u| u.kind == UopKind::DmaStore)
+                .count(),
+            body_b
+                .iter()
+                .filter(|u| u.kind == UopKind::ComputeTile)
+                .count(),
+        ),
+        (68, 32, 32),
+        "the Loop B body is 4 A-loads + 32x (C-load + W-load + compute + \
+         C-store)"
+    );
     // The rolled KV body (the first KV frame): the q8g A-load + 2 stream
     // W-loads + 2 computes (S, O) + b_r = 8 per-row FlashSoftmax uops.
     let le = lbs[1]
@@ -671,7 +736,9 @@ fn e2e_flash_attention_gqa_rope_bit_exact() -> Result<()> {
     // frames the head-in-group loop (count = g = 4, delta = R*d_h = 512 —
     // the packed q8g/o8g only; the KV regions never ride the head frame,
     // Decision 7), each wrapping the per-tile KV loops (count = 4, delta =
-    // d_h*b_c = 64). 6 frames; the RESET uop precedes each KV frame.
+    // d_h*b_c = 64); Loop B (7b-2) rolls the pass-B head matmuls into one
+    // top-level wide-C RMW loop. 7 frames (group + head + 4 KV + Loop B);
+    // the RESET uop precedes each KV frame.
     let top_loops: Vec<&PrimOp> = p
         .subroutines
         .iter()
@@ -680,8 +747,8 @@ fn e2e_flash_attention_gqa_rope_bit_exact() -> Result<()> {
         .collect();
     assert_eq!(
         top_loops.len(),
-        1,
-        "the group loop is the only top-level loop"
+        2,
+        "the group loop + Loop B are the top-level loops"
     );
     match top_loops[0] {
         PrimOp::Loop {
@@ -729,15 +796,51 @@ fn e2e_flash_attention_gqa_rope_bit_exact() -> Result<()> {
         }
         _ => unreachable!("filtered above"),
     }
+    // Loop B (plan Phase 7b-2): the pass-B head loop — top-level, after the
+    // head loop's frame has closed (a nested second frame over o8g would
+    // double-step it). The body is the single wide-C RMW resident matmul.
+    match top_loops[1] {
+        PrimOp::Loop {
+            count,
+            streams,
+            weight_off_step,
+            body,
+            ..
+        } => {
+            assert_eq!(*count, 8, "Loop B runs over the heads");
+            assert_eq!(streams.len(), 1, "Loop B streams the packed o8g");
+            assert_eq!(
+                streams[0].row_advance, 64,
+                "o8g advances R = 64 rows per head"
+            );
+            assert_eq!(*weight_off_step, 8, "Wo steps d_h rows per head");
+            assert_eq!(body.len(), 1, "Loop B's body is the single RMW matmul");
+            match &body[0] {
+                PrimOp::MatMul(mm) => {
+                    assert!(
+                        !mm.zero_acc,
+                        "the RMW matmul accumulates into the resident y"
+                    );
+                    assert_eq!((mm.m, mm.n, mm.k), (32, 64, 8), "Y += o8g_h * Wo[:, h]");
+                }
+                _ => unreachable!("filtered above"),
+            }
+        }
+        _ => unreachable!("filtered above"),
+    }
     let lbs: Vec<usize> = (0..s.uops.len())
         .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
         .collect();
-    assert_eq!(lbs.len(), 6, "one frame per loop");
+    assert_eq!(
+        lbs.len(),
+        7,
+        "one frame per loop (group + head + 4 KV + Loop B)"
+    );
     assert_eq!(s.uops[lbs[0]].len, 2, "the group loop runs over the groups");
     assert_eq!(s.uops[lbs[0]].ext_addr, 2048, "delta = g*R*d_h");
     assert_eq!(s.uops[lbs[1]].len, 4, "the head loop runs over g heads");
     assert_eq!(s.uops[lbs[1]].ext_addr, 512, "delta = R*d_h");
-    for &lb in &lbs[2..] {
+    for &lb in &lbs[2..6] {
         assert_eq!(s.uops[lb].len, 4, "the KV loop runs over the KV tiles");
         assert_eq!(s.uops[lb].ext_addr, 64, "delta = d_h*b_c");
         let prev = s.uops[lb - 1];
@@ -747,6 +850,8 @@ fn e2e_flash_attention_gqa_rope_bit_exact() -> Result<()> {
             "the one-shot RESET uop precedes the KV frame"
         );
     }
+    assert_eq!(s.uops[lbs[6]].len, 8, "Loop B runs over the heads");
+    assert_eq!(s.uops[lbs[6]].ext_addr, 512, "Loop B delta = R*d_h");
     let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }

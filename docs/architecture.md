@@ -1439,9 +1439,21 @@ evictions). In-place ops use `out == in1`. Lowerings:
   l_i)`) writes the query tile's o8 rows into the packed `o8g`
   `(heads·R, d_h)` stream at the head block's static `pos = r·B_r`
   window (the whole-block write-back rides the head frame; the partial
-  A tenant is A-stored + dropped per visit). Pass B stays the unrolled
-  per-head Y matmuls — the A operand reads o8g at the static `a_off =
-  h·R` (Loop B lands with Phase 7b-2). The looped gate: `m % B_r == 0
+  A tenant is A-stored + dropped per visit). Pass B (plan Phase 7b-2)
+  is **Loop B** — one top-level loop (count = heads, delta = R·d_h,
+  stream = o8g at `row_advance` R, `weight_off_step` = d_h) whose body
+  is the single **wide-C RMW resident matmul** `Y += o8g_h·Wo[:,h]`
+  (`zero_acc = false`, n = d > pe_cols — the C bank cannot hold a
+  region row-wide): the per-(m, n)-tile strip pattern C-loads the
+  running-sum strip from the zero-staged y region, RMW-adds the head's
+  contribution, and C-stores it back (the top-level `c_accum` off-chip
+  RMW, per iteration — no one-shot: iteration 0's C-loads read the zero
+  staging, and the golden reads the unproduced `data[y]` as zero). Wo's
+  HeadSliced pitch must equal the frame delta — the plan pads it to
+  `max(R·d_h, d_h·prb(d, weight))`, so the gate requires
+  `prb(d, weight) ≤ R`; a miss keeps the unrolled per-head Y matmuls
+  (the A operand at the static `a_off = h·R`). The looped gate:
+  `m % B_r == 0
   && m % B_c == 0` (exact tiles — the body shape is uniform), `B_c %
   beat == 0 && d_h % beat == 0` (the packed regions' strides
   beat-aligned: the frame step `row_advance·stride` = the golden's row
@@ -1449,8 +1461,9 @@ evictions). In-place ops use `out == in1`. Lowerings:
   both body matmuls single-tile (the a/w/c slice depths), `d_h < 256`
   (the FS uop's d_h field); a miss keeps the unrolled per-tile
   expansion (Decision 3 fallback). Residuals: `heads·n_q·~4` Q-chain
-  ops + `kv_heads·n_kv·~9` KV-chain ops (+1 RoPE each where present) +
-  the unrolled pass B per layer. The flash `o8` lands in the fast
+  ops + `kv_heads·n_kv·~9` KV-chain ops (+1 RoPE each where present);
+  pass B is O(1) via Loop B (the pitch gate's miss falls back to the
+  unrolled per-head Y matmuls). The flash `o8` lands in the fast
   path's fixed-point domain
   (`o_shift = shift_to_bits(m, 8)` over the **full** sequence length, doc
   §2.2); the two differ only by the quantization order (P8 vs
@@ -1988,7 +2001,8 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    enclosing body, up to `LOOP_DEPTH` frames; the golden executes them the
    same way). **Body class:** every body op is single-tile and
    in-bank — a body `MatMul` is one m/n/k tile at zero offsets with a
-   C-domain `c` that is **narrow** (`n ≤ pe_cols`), non-stream, and unique
+   C-domain `c` that is **narrow** (`n ≤ pe_cols` — the exception is
+   the wide-C RMW form below), non-stream, and unique
    per body matmul (a fresh-C matmul zero-accumulates every iteration —
    zero_acc = true; cross-matmul C accumulation is inexpressible between
    iterations. A zero_acc = false resident accumulator (the in-loop
@@ -1996,8 +2010,17 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
    excludes it, it carries across iterations) is schedulable at level 0
    — the plan gives it a zeroed CSlot region and a pre-frame one-shot
    C-load zero-initializes its bank tenant, the compute's zero-acc flag
-   clears so the C bank's RMW-add branch carries (plan Phase 5d-2); a
-   nested level bails — the exception is the flash dual-bank form below
+   clears so the C bank's RMW-add branch carries (plan Phase 5d-2).
+   The **wide-C RMW form** (plan Phase 7b-2 — the looped flash's Loop
+   B: n > pe_cols, the C bank cannot hold a region row-wide) skips the
+   one-shot: the body is the per-(m, n)-tile strip pattern (C-load the
+   running-sum strip from the zero-staged region, RMW-add, C-store back
+   — the top-level `c_accum` off-chip RMW, per iteration), its A must
+   be a stream (the per-m-tile A sub-tiles ride the frame at their
+   static row window) and its B a W-domain weight (the head block rides
+   the stepping frame at the region's block pitch), k single-tile,
+   level 0 only. A nested level bails — the exception is the flash
+   dual-bank form below
    (plan Phase 7b: its RESET-derived one-shot needs no C-load and is
    nestable). A **multi-matmul body** is allowed only in the flash
    dual-bank form (plan Phase 7a): a body FlashSoftmax consumes the
