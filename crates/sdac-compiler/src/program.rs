@@ -1,8 +1,19 @@
 //! `Program` — the single semantic source for the golden interpreter, the
 //! tiler, and the uop scheduler (doc §5.1). Lowering maps `ModelGraph`
-//! layers to a flat list of primitive ops over named tensors; every
-//! consumer (golden, tiler, scheduler) walks the same list, so they cannot
-//! disagree about the dataflow.
+//! layers to primitive ops over named tensors; every consumer (golden,
+//! tiler, scheduler) walks the same op tree, so they cannot disagree about
+//! the dataflow.
+//!
+//! An op is a [`PrimOp`]: a [`PrimOp::MatMul`], a [`PrimOp::Vec`], or a
+//! [`PrimOp::Loop`] — a hardware `LOOP_BEGIN`/`LOOP_END` frame that runs its
+//! `body` `count` times while stepping A8 stream tensors ([`StreamSpec`]) and
+//! the body matmuls' weight block (`weight_off_step`). Loop bodies nest (up
+//! to the hardware `LOOP_DEPTH`), so the op structure is a tree, not a flat
+//! list: the looped lowering folds the per-head / per-group / per-tile work
+//! into O(1) frames per graph layer — the uop-ROM invariant, doc §5.1 —
+//! while the unrolled lowering emits a flat per-head op list. The golden and
+//! the scheduler both execute the tree recursively, threading each level's
+//! stream bases and weight offset into the inner frames (doc §5.2).
 
 use sdac_ir::Precision;
 use sdac_ir::microcode::VecKind;

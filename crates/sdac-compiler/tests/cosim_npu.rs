@@ -602,3 +602,241 @@ fn cosim_attention_head_loops_32x32_bit_exact() {
     }
     cosim_cfgd("attn32", &g, &cfg);
 }
+
+/// The looped Flash Attention (plan Phase 7b) through the emitted RTL on the
+/// 8x8 geometry — the FIRST co-sim of the tiled online-softmax path: the head
+/// loop (count = heads = 8, the packed q8g/o8g/ktr8g/v8g streams) wraps the
+/// four per-query-tile KV loops (count = n_kv = 4, the resident O accumulator
+/// carrying the per-row state across the `FlashSoftmax` uops) + the per-tile
+/// `FlashNormalize`, and Loop B (7b-2) rolls the pass-B head matmuls into one
+/// top-level wide-C RMW frame. None of the existing co-sims reach it: the flash
+/// path needs `m > min(pe_rows, pe_cols)` and `d > pe_cols`, and the 8x8/32x32
+/// model co-sims' attentions all take the fast path (their `m` is not > the
+/// array min, or `d <= pe_cols`). This is the RTL validation of the flash frame
+/// shapes — the same model+config the Rust e2e gate
+/// (`e2e_flash_attention_bit_exact`) runs, now through the Verilator RTL.
+#[test]
+fn cosim_flash_attention_8x8_bit_exact() {
+    use sdac_compiler::PrimOp;
+    use sdac_ir::microcode::VecKind;
+    use sdac_ir::model::LayerSpec;
+    let g = ModelGraph {
+        name: "flash_loops".into(),
+        max_seq_len: None,
+        seed: 7,
+        layers: vec![LayerSpec::FusedAttention {
+            m: 32,
+            d: 64,
+            heads: 8,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+            kv_heads: None,
+            rope_dim: None,
+        }],
+    };
+    let cfg = cosim_cfg8(&g.name);
+    // Structural pre-check: the co-sim must validate the LOOPED flash (a gate
+    // regression would silently fall back to the unrolled per-head expansion
+    // and still co-sim bit-exact). The shape: the head loop (count = heads) +
+    // Loop B (count = heads, the single wide-C RMW matmul) are the top-level
+    // loops; the head body carries the four per-query-tile KV loops (each the
+    // S mm + FlashSoftmax + resident O mm) + four FlashNormalize.
+    let p = lower(&g, &cfg).expect("lowers");
+    let top: Vec<&PrimOp> = p
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, PrimOp::Loop { .. }))
+        .collect();
+    assert_eq!(
+        top.len(),
+        2,
+        "the head loop + Loop B are the top-level loops: {top:?}"
+    );
+    let (head_body, b_body) = match (&top[0], &top[1]) {
+        (
+            PrimOp::Loop {
+                count: c1,
+                streams: s1,
+                body: b1,
+                ..
+            },
+            PrimOp::Loop {
+                count: c2,
+                body: b2,
+                ..
+            },
+        ) => {
+            assert_eq!(*c1, 8, "the head loop runs over the heads");
+            assert_eq!(
+                s1.len(),
+                4,
+                "the packed q8g/o8g/ktr8g/v8g streams step the head frame"
+            );
+            assert_eq!(*c2, 8, "Loop B runs over the heads");
+            (b1, b2)
+        }
+        _ => unreachable!(),
+    };
+    let kv_loops: Vec<&PrimOp> = head_body
+        .iter()
+        .filter(|b| matches!(b, PrimOp::Loop { .. }))
+        .collect();
+    assert_eq!(kv_loops.len(), 4, "one KV loop per query tile");
+    assert_eq!(
+        head_body
+            .iter()
+            .filter(|b| matches!(b, PrimOp::Vec(v) if v.kind == VecKind::FlashNormalize))
+            .count(),
+        4,
+        "one FlashNormalize per query tile"
+    );
+    for kv in kv_loops {
+        if let PrimOp::Loop { count, body, .. } = kv {
+            assert_eq!(*count, 4, "the KV loop runs over the KV tiles");
+            assert_eq!(
+                body.iter()
+                    .filter(|b| matches!(b, PrimOp::MatMul(_)))
+                    .count(),
+                2,
+                "the KV body is the S mm + the resident O mm"
+            );
+            assert!(
+                matches!(&body[2], PrimOp::MatMul(mm) if !mm.zero_acc),
+                "the O mm is the resident accumulator"
+            );
+        }
+    }
+    match &b_body[0] {
+        PrimOp::MatMul(mm) => {
+            assert!(
+                !mm.zero_acc,
+                "Loop B's Y accumulates across head iterations"
+            )
+        }
+        _ => panic!("Loop B's body must be the single wide-C RMW matmul"),
+    }
+    cosim_cfgd("flash8", &g, &cfg);
+}
+
+/// The looped Flash Attention under GQA + partial RoPE through the emitted
+/// RTL on the 8x8 geometry — the DEEPEST looped frame nesting the compiler
+/// emits (LOOP_DEPTH 4's rationale, doc §4.4): the group loop (count =
+/// kv_heads = 2) frames the head-in-group loop (count = g = 4), each wrapping
+/// the four per-query-tile KV loops (depth 3), with the per-group K^T re-pack
+/// chain (RoPE at the KV tile's position base) shared by the group's query
+/// heads. The MHA flash co-sim above only reaches depth 2 (g = 1 merges the
+/// group level into the head loop) and carries no RoPE; this is the RTL
+/// validation of the depth-3 stacking + the flash RoPE — the same model+config
+/// the Rust e2e gate (`e2e_flash_attention_gqa_rope_bit_exact`) runs.
+#[test]
+fn cosim_flash_attention_gqa_rope_8x8_bit_exact() {
+    use sdac_compiler::PrimOp;
+    use sdac_ir::microcode::VecKind;
+    use sdac_ir::model::LayerSpec;
+    let g = ModelGraph {
+        name: "flash_gqa_loops".into(),
+        max_seq_len: None,
+        seed: 7,
+        layers: vec![LayerSpec::FusedAttention {
+            m: 32,
+            d: 64,
+            heads: 8,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+            kv_heads: Some(2),
+            rope_dim: Some(4),
+        }],
+    };
+    let cfg = cosim_cfg8(&g.name);
+    // Structural pre-check: the group loop (count = kv_heads) + Loop B are the
+    // top-level loops; the group body is the head-in-group loop (count = g),
+    // whose body carries the four KV loops + four FlashNormalize; Loop B is the
+    // single wide-C RMW matmul. (A gate regression to the unrolled form would
+    // still co-sim bit-exact, so the form is pinned here.)
+    let p = lower(&g, &cfg).expect("lowers");
+    let top: Vec<&PrimOp> = p
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, PrimOp::Loop { .. }))
+        .collect();
+    assert_eq!(
+        top.len(),
+        2,
+        "the group loop + Loop B are the top-level loops: {top:?}"
+    );
+    // top[0] = the group loop (count = kv_heads), top[1] = Loop B.
+    let (group_body, b_body) = match (&top[0], &top[1]) {
+        (
+            PrimOp::Loop {
+                count: cg,
+                streams: sg,
+                body: bg,
+                ..
+            },
+            PrimOp::Loop {
+                count: cb,
+                streams: sb,
+                body: bb,
+                ..
+            },
+        ) => {
+            assert_eq!(*cg, 2, "the group loop runs over the KV groups");
+            assert_eq!(sg.len(), 4, "the packed group + q8g/o8g streams");
+            assert_eq!(bg.len(), 1, "the group body is the head-in-group loop");
+            assert_eq!(*cb, 8, "Loop B runs over the heads");
+            assert_eq!(sb.len(), 1, "Loop B streams the packed o8g");
+            (bg, bb)
+        }
+        _ => unreachable!(),
+    };
+    // The head-in-group loop is the group body's single op (count = g).
+    let head_body = match &group_body[0] {
+        PrimOp::Loop {
+            count,
+            streams,
+            body,
+            ..
+        } => {
+            assert_eq!(*count, 4, "the head loop runs over the g heads");
+            assert_eq!(
+                streams.len(),
+                2,
+                "only the packed q8g/o8g ride the head frame (Decision 7)"
+            );
+            body
+        }
+        _ => unreachable!(),
+    };
+    let kv_loops: Vec<&PrimOp> = head_body
+        .iter()
+        .filter(|b| matches!(b, PrimOp::Loop { .. }))
+        .collect();
+    assert_eq!(kv_loops.len(), 4, "one KV loop per query tile");
+    assert_eq!(
+        head_body
+            .iter()
+            .filter(|b| matches!(b, PrimOp::Vec(v) if v.kind == VecKind::FlashNormalize))
+            .count(),
+        4,
+        "one FlashNormalize per query tile"
+    );
+    for kv in kv_loops {
+        if let PrimOp::Loop { count, body, .. } = kv {
+            assert_eq!(*count, 4, "the KV loop runs over the KV tiles");
+            assert!(
+                matches!(&body[2], PrimOp::MatMul(mm) if !mm.zero_acc),
+                "the O mm is the resident accumulator"
+            );
+        }
+    }
+    match &b_body[0] {
+        PrimOp::MatMul(mm) => {
+            assert!(
+                !mm.zero_acc,
+                "Loop B's Y accumulates across head iterations"
+            )
+        }
+        _ => panic!("Loop B's body must be the single wide-C RMW matmul"),
+    }
+    cosim_cfgd("flashgqa8", &g, &cfg);
+}
