@@ -1856,20 +1856,34 @@ mod tests {
         // Input is 8x8 (the gate/up matmuls reduce over k=2n=8); the gate
         // and up regions are 8x4.
         let x = input_draws(&p, 8, 8);
-        // Ops: 0 mm(g32, wg), 1 SS, 2 Extend, 3 Silu, 4 mm(u32, wu), 5 SS,
-        // 6 SwiGLU.
+        // Ops: 0 mm(g32, wg), 1 Silu (in place, the lane's input rescale),
+        // 2 mm(u32, wu), 3 SS (up), 4 SwiGLU.
         let wg = weight_draw(&p, 0, 8, 4, Precision::Int8);
-        let wu = weight_draw(&p, 4, 8, 4, Precision::Int8);
+        let wu = weight_draw(&p, 2, 8, 4, Precision::Int8);
         let g32 = naive_mm(&x, 8, &wg, 8, 4, 8);
         let u32 = naive_mm(&x, 8, &wu, 8, 4, 8);
-        let shift = fp::shift_to_bits(8, 8);
+        // The canonical calibration: the gate accumulator rescales into
+        // the SiLU domain by the uop's signed exponent; the up
+        // accumulator quantizes to the statistical u8 target.
+        let gate_a = fp::shift_to_silu(8, Precision::Int8);
+        let up_shift =
+            fp::shift_to_bits_stat(8, fp::STAT_ACT_RMS, Precision::Int8, fp::STAT_TARGET_U8);
         let mut want = vec![0i32; 32];
+        let mut live = 0;
         for idx in 0..32 {
-            let g16 = fp::silu16(fp::scale_shift(g32[idx], shift, 0, 8));
-            let u8 = fp::scale_shift(u32[idx], shift, 0, 8);
-            want[idx] = fp::swiglu(g16, u8);
+            let g16 = fp::silu16_scaled(g32[idx], gate_a);
+            let u8 = fp::scale_shift(u32[idx], up_shift, 0, 8);
+            let h = fp::swiglu(g16, u8);
+            want[idx] = h;
+            live += (h != 0) as usize;
         }
         assert_eq!(got, want);
+        // The calibrated chain is alive: the hidden is no longer the
+        // all-zero product of the old worst-case quantization.
+        assert!(
+            live >= 8,
+            "the hidden must be non-degenerate (live = {live}/32)"
+        );
     }
 
     /// The `BitNetFFN` layer composes the SwiGLU chain, the optional
@@ -1897,21 +1911,25 @@ mod tests {
         .expect("lowers");
         let got = run_seeded(&p, &cfg()).expect("runs");
         let x = input_draws(&p, 8, 8);
-        // Ops: 0 mm(gate, wg), 1 SS, 2 Extend, 3 Silu, 4 mm(up, wu), 5 SS,
-        // 6 SwiGLU, 7 Extend, 8 RmsNorm, 9 Conv1D(ws), 10 SS, 11 mm(down,
-        // wd), 12 SS.
+        // Ops: 0 mm(gate, wg), 1 Silu (in place, the lane's input rescale),
+        // 2 mm(up, wu), 3 SS (up), 4 SwiGLU, 5 Extend, 6 RmsNorm, 7
+        // Conv1D(ws), 8 SS, 9 mm(down, wd), 10 SS.
         let wg = weight_draw(&p, 0, 8, 16, Precision::Int8);
-        let wu = weight_draw(&p, 4, 8, 16, Precision::Int8);
-        let ws = weight_draw(&p, 9, 1, 16, Precision::Int8);
-        let wd = weight_draw(&p, 11, 16, 8, Precision::Int8);
-        // The gate/up chain (k = d): quantize, SiLU, SwiGLU.
-        let shift = fp::shift_to_bits(8, 8);
+        let wu = weight_draw(&p, 2, 8, 16, Precision::Int8);
+        let ws = weight_draw(&p, 7, 1, 16, Precision::Int8);
+        let wd = weight_draw(&p, 9, 16, 8, Precision::Int8);
+        // The canonical calibration (the gate/up chain, k = d): the gate
+        // accumulator rescales into the SiLU domain by the signed exponent;
+        // the up quantizes to the statistical u8 target.
+        let gate_a = fp::shift_to_silu(8, Precision::Int8);
+        let up_shift =
+            fp::shift_to_bits_stat(8, fp::STAT_ACT_RMS, Precision::Int8, fp::STAT_TARGET_U8);
         let g32 = naive_mm(&x, 8, &wg, 8, 16, 8);
         let u32 = naive_mm(&x, 8, &wu, 8, 16, 8);
         let mut h8 = vec![0i32; 8 * 16];
         for idx in 0..8 * 16 {
-            let g16 = fp::silu16(fp::scale_shift(g32[idx], shift, 0, 8));
-            let u8 = fp::scale_shift(u32[idx], shift, 0, 8);
+            let g16 = fp::silu16_scaled(g32[idx], gate_a);
+            let u8 = fp::scale_shift(u32[idx], up_shift, 0, 8);
             h8[idx] = fp::swiglu(g16, u8);
         }
         // ffn_sub_norm: the per-row RMS norm, then the learned per-channel
@@ -1919,17 +1937,26 @@ mod tests {
         // the Int8 clamp — the identity for in-range values.
         let normed: Vec<i32> = h8.chunks(16).flat_map(fp::rmsnorm_row).collect();
         let hidden = fp::conv1d(&normed, 8, 16, &ws, 1);
-        // Y = hidden·W_down (m x d x ffn), quantized (k = ffn).
+        // Y = hidden·W_down (m x d x ffn), quantized (k = ffn) to the
+        // statistical y8 target — the sub-norm path's hidden is the
+        // post-norm magnitude.
         let y32 = naive_mm(&hidden, 16, &wd, 8, 8, 16);
-        let shift_d = fp::shift_to_bits(16, 8);
+        let shift_sub = fp::shift_to_bits_stat(
+            16,
+            fp::SUBNORM_HIDDEN_RMS,
+            Precision::Int8,
+            fp::STAT_TARGET_Y8,
+        );
         let want: Vec<i32> = y32
             .iter()
-            .map(|&v| fp::scale_shift(v, shift_d, 0, 8))
+            .map(|&v| fp::scale_shift(v, shift_sub, 0, 8))
             .collect();
         assert_eq!(got, want);
 
         // Without the sub-norm the down matmul reads the SwiGLU product
-        // directly (ops: 0-6 as above, then 7 mm(down, wd), 8 SS).
+        // directly (ops: 0-4 as above, then 5 mm(down, wd), 6 SS). The raw
+        // path's hidden is the SwiGLU product itself, so its down shift
+        // calibrates against the raw hidden magnitude.
         let p2 = lower(
             &graph(vec![LayerSpec::BitNetFFN {
                 m: 8,
@@ -1943,21 +1970,148 @@ mod tests {
         )
         .expect("lowers");
         let got2 = run_seeded(&p2, &cfg()).expect("runs");
-        let wd2 = weight_draw(&p2, 7, 16, 8, Precision::Int8);
+        let wd2 = weight_draw(&p2, 5, 16, 8, Precision::Int8);
         let y32b = naive_mm(&h8, 16, &wd2, 8, 8, 16);
+        let shift_raw =
+            fp::shift_to_bits_stat(16, fp::RAW_HIDDEN_RMS, Precision::Int8, fp::STAT_TARGET_Y8);
         let want2: Vec<i32> = y32b
             .iter()
-            .map(|&v| fp::scale_shift(v, shift_d, 0, 8))
+            .map(|&v| fp::scale_shift(v, shift_raw, 0, 8))
             .collect();
         assert_eq!(got2, want2);
-        // Note: under the current SwiGLU fixed-point convention the hidden
-        // quantizes to zero for every Int8-range gate/up pair (the gate's
-        // Int8 round trip keeps |silu16| <= 65, so |gate·up| < 2^14 and the
-        // product's rounding term dominates — `swiglu_matches_naive` runs
-        // zero as well). The two compositions above are the independent
-        // check of the op order, the in-place aliasing, and the
-        // quantization shifts; they start exercising real values as soon as
-        // the gate/up scale convention lands.
+        // The calibrated chain is alive end to end: both compositions
+        // carry real values (the old worst-case quantization zeroed the
+        // hidden for every Int8-range gate/up pair).
+        for (name, out) in [("sub-norm", &want), ("raw", &want2)] {
+            let rms =
+                (out.iter().map(|&v| f64::from(v * v)).sum::<f64>() / out.len() as f64).sqrt();
+            let live = out.iter().filter(|&&v| v != 0).count();
+            assert!(rms >= 1.0, "{name} output rms {rms}");
+            assert!(live >= out.len() / 4, "{name} live {live}/{}", out.len());
+        }
+    }
+
+    /// Float-vs-fixed-point regression for the calibrated FFN convention
+    /// (the BitNet regime: ternary weights): the fixed chain must stay
+    /// close to a high-precision reference over the same requantized
+    /// weights and input draws. The reference mirrors the chain's
+    /// quantization structure — the same gate exponent, the same up/down
+    /// shifts, the same clamp domains — but computes SiLU, the SwiGLU
+    /// product, and the quantization rounding in f64, so the measured gap
+    /// is the fixed-point error the convention accepts (the SiLU LUT
+    /// quantization, the truncating shifts, the Int8 rounding) rather than
+    /// a convention mismatch. The liveness guards catch the dead-chain
+    /// regression the convention fixes (a dead chain scores ~zero
+    /// correlation).
+    #[test]
+    fn bitnet_ffn_tracks_float_reference() {
+        let p = lower(
+            &graph(vec![LayerSpec::BitNetFFN {
+                m: 8,
+                d: 64,
+                ffn: 128,
+                weight: Precision::Ternary,
+                act: Precision::Int8,
+                sub_norm: false,
+            }]),
+            &cfg(),
+        )
+        .expect("lowers");
+        let got = run_seeded(&p, &cfg()).expect("runs");
+        let x = input_draws(&p, 8, 64);
+        // Ops: 0 mm(gate, wg), 1 Silu, 2 mm(up, wu), 3 SS (up), 4 SwiGLU,
+        // 5 mm(down, wd), 6 SS.
+        let wg = weight_draw(&p, 0, 64, 128, Precision::Ternary);
+        let wu = weight_draw(&p, 2, 64, 128, Precision::Ternary);
+        let wd = weight_draw(&p, 5, 128, 64, Precision::Ternary);
+        let gate_a = fp::shift_to_silu(64, Precision::Ternary);
+        let up_shift =
+            fp::shift_to_bits_stat(64, fp::STAT_ACT_RMS, Precision::Ternary, fp::STAT_TARGET_U8);
+        let down_shift = fp::shift_to_bits_stat(
+            128,
+            fp::RAW_HIDDEN_RMS,
+            Precision::Ternary,
+            fp::STAT_TARGET_Y8,
+        );
+        // The fixed composition (the exact integer chain the lowering
+        // emits): a first sanity check that the interpreter, the staged
+        // weights, and the reference's weight draws agree.
+        let g32 = naive_mm(&x, 64, &wg, 8, 128, 64);
+        let u32 = naive_mm(&x, 64, &wu, 8, 128, 64);
+        let h8: Vec<i32> = (0..8 * 128)
+            .map(|idx| {
+                fp::swiglu(
+                    fp::silu16_scaled(g32[idx], gate_a),
+                    fp::scale_shift(u32[idx], up_shift, 0, 8),
+                )
+            })
+            .collect();
+        let y32 = naive_mm(&h8, 128, &wd, 8, 64, 128);
+        let fixed_ref: Vec<i32> = y32
+            .iter()
+            .map(|&v| fp::scale_shift(v, down_shift, 0, 8))
+            .collect();
+        assert_eq!(got, fixed_ref);
+
+        // The float reference: the same weights, inputs, and shifts; the
+        // SiLU, the SwiGLU product, and the quantization rounding in f64.
+        let sig = |v: f64| 1.0 / (1.0 + (-v).exp());
+        let scale_up = (1u32 << up_shift) as f64;
+        let scale_down = (1u32 << down_shift) as f64;
+        let mut y_ref = vec![0f64; 8 * 64];
+        let mut h_ref = vec![0f64; 8 * 128];
+        for r in 0..8 {
+            for j in 0..128 {
+                let idx = r * 128 + j;
+                // The gate: the same 23-bit pre-clamp and exponent rescale
+                // (exact integer steps), then ideal SiLU in the Q10.2
+                // domain.
+                let gc = (g32[idx] as i64).clamp(-(1i64 << 22), (1i64 << 22) - 1);
+                let xs = if gate_a >= 0 {
+                    gc << (gate_a as u32)
+                } else {
+                    gc >> ((-gate_a) as u32)
+                };
+                let x16 = xs.clamp(-32768, 32767) as f64;
+                let g16 = 1024.0 * (x16 / 1024.0) * sig(x16 / 1024.0);
+                // The up: round-to-nearest quantization at the same shift.
+                let u = (u32[idx] as f64 / scale_up).round().clamp(-128.0, 127.0);
+                // The SwiGLU product: round-to-nearest at the same 2^15
+                // scale, clamped to the Int8 domain.
+                h_ref[idx] = (g16 * u / 32768.0).round().clamp(-128.0, 127.0);
+            }
+            for c in 0..64 {
+                let acc: f64 = (0..128)
+                    .map(|j| h_ref[r * 128 + j] * f64::from(wd[j * 64 + c]))
+                    .sum();
+                y_ref[r * 64 + c] = (acc / scale_down).round().clamp(-128.0, 127.0);
+            }
+        }
+
+        // Metrics: Pearson correlation and relative L2 over the output.
+        assert_eq!(got.len(), y_ref.len());
+        let n = got.len();
+        let mean_g = got.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64;
+        let mean_r = y_ref.iter().sum::<f64>() / n as f64;
+        let (mut cov, mut vg, mut vr, mut rel2) = (0.0, 0.0, 0.0, 0.0);
+        for i in 0..n {
+            let dg = f64::from(got[i]) - mean_g;
+            let dr = y_ref[i] - mean_r;
+            cov += dg * dr;
+            vg += dg * dg;
+            vr += dr * dr;
+            rel2 += (f64::from(got[i]) - y_ref[i]) * (f64::from(got[i]) - y_ref[i]);
+        }
+        let corr = cov / (vg.sqrt() * vr.sqrt());
+        let rel_l2 = (rel2 / y_ref.iter().map(|v| v * v).sum::<f64>()).sqrt();
+        let live = got.iter().filter(|&&v| v != 0).count();
+        // Pinned from the measured values (corr 0.9997, rel_l2 0.024,
+        // live 505/512 on the reference toolchain); the margins absorb
+        // libm-level sigmoid variation while still catching a broken
+        // rescale, a swapped domain, or a dead chain.
+        assert!(corr >= 0.99, "corr {corr}");
+        assert!(rel_l2 <= 0.1, "rel_l2 {rel_l2}");
+        assert!(live >= n / 2, "live {live}/{n}");
     }
 
     use crate::program::{MatMul, NO_TENSOR, Tensor, VecOp};

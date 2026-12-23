@@ -506,8 +506,9 @@ the flash ops carry their quantization shifts (`smx_shift`/`o_shift`,
 Scale factor `u` and the SiLU input rescale exponent `a` (signed two's
 complement, −31..=+8) ride `w5[23:16]` (`scale_u`).
 For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
-SwiGLU reads the `src` C bank (silued gate, Int16-in-C domain) and the
-`dst` A bank (up, Int8 domain); the result overwrites the `dst` A bank.
+SwiGLU reads the `src` C bank (the silued gate: an Int32 word holding an
+Int16-domain Q10.2 value) and the `dst` A bank (up, Int8 domain); the
+result overwrites the `dst` A bank.
 Extend reads the `src` bank (Int8 domain) and writes the `dst` C bank
 (sign-extended words). Relu2 is in place on C (`src == dst`), the Int8
 value of the C word is the input. RmsNorm/L2Norm are C-bank ops: they
@@ -1383,13 +1384,17 @@ evictions). In-place ops use `out == in1`. Lowerings:
 - `Softmax{m,n}` -> `Vec Softmax(shift=14)` reading the **Int32 C row
   directly** (no pre-scale op) and writing Int8 bytes straight into the
   A bank.
-- `SwiGLU{m,n}` (k2 = 2n) -> 7 ops: `G32 = X·Wg` (m×n×k2),
-  `ScaleShift(G32, shift_to_bits(k2,8))` -> Int8 `g8`, `Extend(g8)` ->
-  Int16-in-C `g16`, `SiLU(g16)` in place, `U32 = X·Wu`,
-  `ScaleShift(U32, shift_to_bits(k2,8))` -> Int8 `u8`,
-  `SwiGLU(g16, u8)` -> Int8 (overwrites `u8`). There is **no Int16 matmul
-  output**: the gate is quantized to Int8, sign-extended into a C word,
-  and SiLU runs in Q10.2 on that word.
+- `SwiGLU{m,n}` (k2 = 2n) -> 5 ops: `G32 = X·Wg` (m×n×k2), `SiLU(G32)` in
+  place — the gate accumulator stays Int32-in-C and rescales into the
+  SiLU Int16 domain inside the lane by the canonical exponent
+  `shift_to_silu(k2, weight)` (§2.2) — `U32 = X·Wu`,
+  `ScaleShift(U32, shift_to_bits_stat(k2, STAT_ACT_RMS, weight,
+  STAT_TARGET_U8))` -> Int8 `u8`, `SwiGLU(g32, u8)` -> Int8 (overwrites
+  `u8`). There is **no Int16 intermediate tensor**: the gate quantization
+  round trip that used to starve the SwiGLU product is gone, and both
+  quantization shifts are the statistical calibration of §2.2 (the
+  worst-case `shift_to_bits` over-shifts a k-deep accumulator by ~an order
+  of magnitude and lands the result near zero).
 - `FusedAttention{m,d,heads,kv_heads?,rope_dim?}` (d_h = d/heads) -> a
   **two-pass, per-head** expansion. **Pass A** (per head `h`, no live Y):
   `Q_h = X·Wq[:, h·d_h..]`, `K_h = X·Wk[...]`, `V_h = X·Wv[...]` (each
@@ -1666,18 +1671,20 @@ evictions). In-place ops use `out == in1`. Lowerings:
   `ScaleShift(shift_to_bits(n,8))` -> the m×k `y8` output (the
   residual-friendly m×k shape).
 - `BitNetFFN{m,d,ffn,sub_norm}` (gated SiLU FFN; in: m×d, out: m×d) ->
-  the `SwiGLU` layer's 7-op gate/up chain (`G32 = X·W_gate`,
-  `ScaleShift` -> Int8 `g8`, `Extend` g8 -> Int16-in-C `g16`, in-place
-  `Silu`, `U32 = X·W_up`, `ScaleShift` -> Int8 `h8`, `SwiGLU(g16, h8)`
-  overwriting `h8`), then — with `sub_norm` — the `ffn_sub_norm` chain
-  (`Extend` h8 -> Int8-in-C `h8c`, in-place `RmsNorm`, in-place
-  `Conv1D(K=1)` with the `1 x ffn` raw-Int8 weight `ws{li}` (shift 1),
-  `ScaleShift(0)` back to the A bank `h8d`), then the down projection
-  `Y32 = down_in·W_down` (m×d×ffn) and the final quantizing
-  `ScaleShift(shift_to_bits(ffn,8))` -> the m×d `y8` output. Without
-  `sub_norm` the down matmul reads the SwiGLU product `h8` directly
-  (9 ops, no `ws{li}` tensor). The gate/up/down weights are
-  `wg{li}`/`wu{li}`/`wd{li}`.
+  the `SwiGLU` layer's 5-op gate/up chain (`G32 = X·W_gate`, in-place
+  `Silu` with the canonical gate exponent, `U32 = X·W_up`,
+  `ScaleShift` -> Int8 `h8`, `SwiGLU(g32, h8)` overwriting `h8`), then —
+  with `sub_norm` — the `ffn_sub_norm` chain (`Extend` h8 -> Int8-in-C
+  `h8c`, in-place `RmsNorm`, in-place `Conv1D(K=1)` with the `1 x ffn`
+  raw-Int8 weight `ws{li}` (shift 1), `ScaleShift(0)` back to the A bank
+  `h8d`), then the down projection `Y32 = down_in·W_down` (m×d×ffn) and
+  the final quantizing `ScaleShift` with the canonical down shift
+  `shift_to_bits_stat(ffn, hidden_rms, weight, STAT_TARGET_Y8)` —
+  `hidden_rms` is the sub-norm path's post-norm magnitude
+  (`SUBNORM_HIDDEN_RMS`) or the raw SwiGLU product's (`RAW_HIDDEN_RMS`) —
+  -> the m×d `y8` output. Without `sub_norm` the down matmul reads the
+  SwiGLU product `h8` directly (7 ops, no `ws{li}` tensor; 11 ops with it).
+  The gate/up/down weights are `wg{li}`/`wu{li}`/`wd{li}`.
 - `RoPE{m,d,heads,rope_dim,pos_offset}` (standalone; in: m×d A8) ->
   **one head loop** (`Loop { count: heads, streams: [(a, row_advance 0,
   col_advance d_h), weight_off_step: 0, body ]`): the body is a single
@@ -2546,11 +2553,11 @@ as the fast path — the per-row FS/FN expansion is the scheduler's and
 its cost rides the compute term: `3` per query row per KV tile for
 FlashSoftmax, `34` per query row for FlashNormalize); Relu2FFN:
 `3·sub_u + 3·sub_d + 5` (the two matmuls + the Relu2/SS chain);
-BitNetFFN: `6·sub_u + 3·sub_d + 5` (+ `4` with `sub_norm`) — `sub_u` the
+BitNetFFN: `6·sub_u + 3·sub_d + 3` (+ `4` with `sub_norm`) — `sub_u` the
 gate/up tile count and `sub_d` the down tile count (the two input
 projections + the down projection at `3·sub` each), the SwiGLU pipe
-chain (quantize/Extend/SiLU/quantize/SwiGLU + the final SS), and the
-sub-norm chain (Extend/RmsNorm/Conv1D/SS = `4`);
+chain (SiLU/quantize/SwiGLU + the final SS), and the sub-norm chain
+(Extend/RmsNorm/Conv1D/SS = `4`);
 GatedDeltaNet: `heads·(9·psub + 6 + 4 + 16·m + 2 + 3·wsub) + y_c_nops + 1`
 (the three projection matmuls at `3·psub` each — `9·psub`, the six
 quantization/normalization chain uops, the loop prelude: three stream

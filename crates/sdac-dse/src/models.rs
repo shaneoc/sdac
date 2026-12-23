@@ -646,10 +646,11 @@ pub fn layer_row(
             let sub_u = tg.m_tiles * tg.n_tiles * tg.k_tiles;
             let sub_d = td.m_tiles * td.n_tiles * td.k_tiles;
             // The two input projections + the down projection (each a 3D
-            // matmul), then the SwiGLU pipe chain (quantize, Extend, SiLU,
-            // quantize, SwiGLU) and — with the sub-norm — the norm chain
-            // (Extend, RmsNorm, Conv1D, quantize; the RmsNorm pass carries
-            // the division + isqrt like the RmsNormW row).
+            // matmul), then the SwiGLU pipe chain (SiLU — the gate
+            // accumulator rescales inside the lane — quantize, SwiGLU)
+            // and — with the sub-norm — the norm chain (Extend, RmsNorm,
+            // Conv1D, quantize; the RmsNorm pass carries the division +
+            // isqrt like the RmsNormW row).
             let mut compute = 2 * sum_tiles(*m, *d, &tg, cfg)
                 + sum_tiles(*m, *ffn, &td, cfg)
                 + u64::from(*m) * chunks(*ffn, lanes);
@@ -667,7 +668,7 @@ pub fn layer_row(
             if *sub_norm {
                 bytes += u64::from(*ffn); // the 1 x ffn raw-Int8 sub-norm weight
             }
-            let mut nops = 6 * sub_u + 3 * sub_d + 5;
+            let mut nops = 6 * sub_u + 3 * sub_d + 3;
             if *sub_norm {
                 nops += 4;
             }
@@ -1126,14 +1127,15 @@ mod tests {
         //         Ternary) = 16·2 = 32 + Y 8·8 = 64 + sub-norm ffn = 16,
         //         total 64 + 64 + 32 + 64 + 16 = 240.
         assert_eq!(r.dma_bytes, 240);
-        // nops = 6·2 [gate+up] + 3·2 [down] + 5 [SwiGLU chain] + 4 [sub-norm
-        //        chain: Extend/RmsNorm/Conv1D/SS] = 12 + 6 + 5 + 4 = 27.
-        assert_eq!(r.nops, 27);
+        // nops = 6·2 [gate+up] + 3·2 [down] + 3 [SwiGLU chain: SiLU/
+        //        quantize/SwiGLU] + 4 [sub-norm chain:
+        //        Extend/RmsNorm/Conv1D/SS] = 12 + 6 + 3 + 4 = 25.
+        assert_eq!(r.nops, 25);
         // dma = max(ceil(240/16), ceil(240/5)) = max(15, 48) = 48 (the
         //       off-chip bandwidth, 4 GB/s at 100 MHz = 5 B/cycle, binds).
         assert_eq!(r.dma_cycles, 48);
-        // cycles = max(944, 48) + 2·27 = 998.
-        assert_eq!(r.cycles, 998);
+        // cycles = max(944, 48) + 2·25 = 994.
+        assert_eq!(r.cycles, 994);
     }
 
     #[test]

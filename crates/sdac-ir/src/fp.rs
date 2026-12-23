@@ -10,6 +10,8 @@
 
 use std::sync::OnceLock;
 
+use crate::model::Precision;
+
 /// LUT for SiLU in the Int16 domain (Q10.2: `x16` represents `x/1024`).
 ///
 /// `SILU_LUT[i] = round(32768 * sigmoid(i/16 - 32))`, i in 0..1024.
@@ -472,6 +474,103 @@ pub fn shift_to_bits(k: u32, out_bits: u32) -> u32 {
     bits.saturating_sub(out_bits).min(31)
 }
 
+// ---- Canonical FFN scale calibration (doc §2.2) ----
+//
+// The worst-case [`shift_to_bits`] quantization over-shifts the FFN
+// projections: a k-deep accumulator's *statistical* rms is
+// √k·in_rms·W_rms (independent zero-mean draws), typically an order of
+// magnitude below the worst case k·127², so the worst-case shift lands the
+// result near zero and the downstream ops (the SwiGLU product, the
+// residual add) starve. The convention calibrates the three FFN shifts to
+// statistical targets instead:
+//
+// - the gate accumulator rescales into the SiLU Int16 domain by the signed
+//   exponent [`shift_to_silu`] (the SiLU lane's `scale_u` input rescale,
+//   [`silu16_scaled`]), targeting a g16 rms of `STAT_TARGET_SILU16` — the
+//   centre of the LUT's high-resolution zone (|G| = |x16/1024| ≲ 8) with
+//   headroom below the Int16 clamp;
+// - the up projection quantizes to Int8 with a statistical target rms of
+//   `STAT_TARGET_U8` (the SwiGLU product's resolution/underflow balance);
+// - the down projection quantizes to Int8 with a statistical target rms of
+//   `STAT_TARGET_Y8` (the residual-add domain).
+//
+// All three round the log2 of the statistical accumulator rms against the
+// target; the measured plateaus are flat (±1 shift changes little), so the
+// rounded integer is all that matters. The constants are the convention's
+// assumed magnitudes: `STAT_ACT_RMS` is the full-range Int8
+// activation/weight rms (127/√3; the discrete draw's rms is 73.6, a 0.4%
+// difference — far below the shift's rounding granularity), and the hidden
+// rms constants are the measured SwiGLU-product / post-sub-norm magnitudes
+// (stable across d/ffn/precision).
+
+/// Statistical rms of a full-range Int8 activation/weight draw (127/√3 =
+/// 73.31652): the convention's assumed magnitude for the FFN input and the
+/// Int8 weights.
+pub const STAT_ACT_RMS: f64 = 73.31652;
+
+/// Statistical rms of a ternary weight draw ({-1, 0, +1}: √(2/3)).
+pub const STAT_W_RMS_TERNARY: f64 = 0.8164966;
+
+/// Statistical rms of an Int4 weight draw ({-7..=7}: √(56/3)).
+pub const STAT_W_RMS_INT4: f64 = 4.3204938;
+
+/// The gate's SiLU-domain target rms (Int16 domain; ≈ 5.9 in the Q10.2
+/// float domain — the centre of the LUT's high-resolution zone).
+pub const STAT_TARGET_SILU16: f64 = 6000.0;
+
+/// The up projection's Int8 target rms (the SwiGLU product's
+/// resolution/underflow balance).
+pub const STAT_TARGET_U8: f64 = 64.0;
+
+/// The down projection's Int8 target rms (the residual-add domain).
+pub const STAT_TARGET_Y8: f64 = 32.0;
+
+/// The sub-norm path's hidden rms: the SwiGLU product row-normed to unit
+/// rms and scaled by the learned per-channel Int8 weight (the Conv1D K=1
+/// clamp included; measured 47-52 across d/ffn/precision).
+pub const SUBNORM_HIDDEN_RMS: f64 = 50.0;
+
+/// The raw path's hidden rms: the SwiGLU product itself (measured 8-10,
+/// stable across d/ffn/precision).
+pub const RAW_HIDDEN_RMS: f64 = 9.5;
+
+/// The statistical rms of a `weight`-precision draw.
+pub fn weight_stat_rms(weight: Precision) -> f64 {
+    match weight {
+        Precision::Ternary => STAT_W_RMS_TERNARY,
+        Precision::Int4 => STAT_W_RMS_INT4,
+        Precision::Int8 => STAT_ACT_RMS,
+    }
+}
+
+/// The statistical rms of a k-deep accumulator over `in_rms` activations
+/// and `weight`-precision weights: √k · in_rms · W_rms.
+pub fn stat_acc_rms(k: u32, in_rms: f64, weight: Precision) -> f64 {
+    (k as f64).sqrt() * in_rms * weight_stat_rms(weight)
+}
+
+/// The canonical gate rescale exponent into the SiLU Int16 domain: the
+/// k-deep accumulator's statistical rms is rescaled to
+/// `STAT_TARGET_SILU16`, clamped into the decode-legal exponent range
+/// [-31, +8]. The exponent rides the Silu uop's `scale_u` slot (two's
+/// complement; see [`silu16_scaled`]).
+pub fn shift_to_silu(k: u32, weight: Precision) -> i8 {
+    let acc = stat_acc_rms(k, STAT_ACT_RMS, weight);
+    let a = (STAT_TARGET_SILU16.log2() - acc.log2()).round();
+    a.clamp(-31.0, 8.0) as i8
+}
+
+/// The canonical quantization shift of a k-deep accumulator (input rms
+/// `in_rms`, `weight`-precision weights) into an Int8 domain with
+/// statistical target rms `target`: `round(log2(√k·in_rms·W_rms) −
+/// log2(target))`, clamped into [0, 31] (a negative shift would left-shift
+/// the accumulator — the target is already reachable without one).
+pub fn shift_to_bits_stat(k: u32, in_rms: f64, weight: Precision, target: f64) -> u32 {
+    let acc = stat_acc_rms(k, in_rms, weight);
+    let s = (acc.log2() - target.log2()).round();
+    if s <= 0.0 { 0 } else { (s as u32).min(31) }
+}
+
 // ---- Flash Attention: the tiled online-softmax recurrence (doc §2.2/§5.1) ----
 //
 // The flash path computes the same attention as the fast path (full-row
@@ -778,6 +877,96 @@ mod tests {
         assert_eq!(silu16_scaled(1 << 30, 8), 32767);
         assert_eq!(silu16_scaled(i32::MIN, 8), 0);
         assert_eq!(silu16_scaled(-(1i64 << 30) as i32, -31), 0);
+    }
+
+    #[test]
+    fn shift_to_silu_calibrates_to_the_silu_zone() {
+        // The formula's pinned values (the measured plateaus are flat: the
+        // rounded integer is all that matters; the Int8 k=2560 case sits
+        // 0.002 from the -5.5 rounding boundary, but the f64 log2 margin is
+        // ~1e-15, so the pinned value is platform-stable).
+        let cases: &[(u32, Precision, i8)] = &[
+            (8, Precision::Ternary, 5),
+            (32, Precision::Ternary, 4),
+            (64, Precision::Ternary, 4),
+            (128, Precision::Ternary, 3),
+            (2560, Precision::Ternary, 1),
+            (8, Precision::Int8, -1),
+            (32, Precision::Int8, -2),
+            (64, Precision::Int8, -3),
+            (128, Precision::Int8, -3),
+            (2560, Precision::Int8, -6),
+            (8, Precision::Int4, 3),
+            (32, Precision::Int4, 2),
+            (128, Precision::Int4, 1),
+            (2560, Precision::Int4, -1),
+        ];
+        for &(k, w, want) in cases {
+            assert_eq!(shift_to_silu(k, w), want, "k={k} {w:?}");
+        }
+    }
+
+    #[test]
+    fn stat_shifts_calibrate_to_the_int8_targets() {
+        // Up: the statistical accumulator (full-range Int8 input) to the
+        // u8 target rms 64.
+        let up: &[(u32, Precision, u32)] = &[
+            (8, Precision::Ternary, 1),
+            (32, Precision::Ternary, 2),
+            (64, Precision::Ternary, 3),
+            (128, Precision::Ternary, 3),
+            (2560, Precision::Ternary, 6),
+            (8, Precision::Int8, 8),
+            (32, Precision::Int8, 9),
+            (64, Precision::Int8, 9),
+            (128, Precision::Int8, 10),
+            (2560, Precision::Int8, 12),
+            (8, Precision::Int4, 4),
+            (32, Precision::Int4, 5),
+            (128, Precision::Int4, 6),
+            (2560, Precision::Int4, 8),
+        ];
+        for &(k, w, want) in up {
+            assert_eq!(
+                shift_to_bits_stat(k, STAT_ACT_RMS, w, STAT_TARGET_U8),
+                want,
+                "up k={k} {w:?}"
+            );
+        }
+        // Down, sub-norm path (hidden rms 50) to the y8 target rms 32.
+        let down_sub: &[(u32, Precision, u32)] = &[
+            (16, Precision::Ternary, 2),
+            (64, Precision::Ternary, 3),
+            (512, Precision::Ternary, 5),
+            (6912, Precision::Ternary, 7),
+            (16, Precision::Int8, 9),
+            (64, Precision::Int8, 10),
+            (512, Precision::Int8, 11),
+        ];
+        for &(k, w, want) in down_sub {
+            assert_eq!(
+                shift_to_bits_stat(k, SUBNORM_HIDDEN_RMS, w, STAT_TARGET_Y8),
+                want,
+                "down-sub k={k} {w:?}"
+            );
+        }
+        // Down, raw path (hidden rms 9.5): the small accumulator clamps at
+        // shift 0 (a negative shift would left-shift it).
+        let down_raw: &[(u32, Precision, u32)] = &[
+            (16, Precision::Ternary, 0),
+            (64, Precision::Ternary, 1),
+            (512, Precision::Ternary, 2),
+            (16, Precision::Int8, 6),
+            (64, Precision::Int8, 7),
+            (512, Precision::Int8, 9),
+        ];
+        for &(k, w, want) in down_raw {
+            assert_eq!(
+                shift_to_bits_stat(k, RAW_HIDDEN_RMS, w, STAT_TARGET_Y8),
+                want,
+                "down-raw k={k} {w:?}"
+            );
+        }
     }
 
     #[test]
