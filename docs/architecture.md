@@ -2376,7 +2376,12 @@ requantized per-tensor (absmax), transposed from the GGUF's
 `[in_features, out_features]` orientation into the program's
 `(rows = k, cols = n)` row-major layout, and packed at the plan's block
 addresses (HeadSliced tensors split into their per-head blocks); tensors
-absent from the file keep their seeded draws. The container format is
+absent from the file keep their seeded draws. (The one exception is an
+`RmsNormW` layer's `1 x n` norm weight: the GGUF stores it as the 1-D
+`[n]` vector, which stages into the `1 x n` `Conv1D(K=1)` operand
+as-is — a single row needs no transpose. The graph carries `RmsNormW`
+only for the norm sites whose `*_norm.weight` the file has, so a model
+without norm weights compiles exactly as before.) The container format is
 unchanged. The `Program` is **not** stored (it is a pure function of the
 graph): the
 loader recomputes it via `lowering::lower_dispatch` — the single-pass

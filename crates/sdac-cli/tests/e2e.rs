@@ -579,6 +579,26 @@ fn design_compile_verify_serve_gguf_bitnet_ternary() {
         b.add_tensor_quantized(name, &dims, GgmlType::BitNetI2S, &ternary(n, s, salt))
             .expect("tensor");
     }
+    // The learned per-channel norm weights (F32, the 1-D [n_embd] convention
+    // the reference engines use): the extracted graph carries RmsNormW for
+    // both, and they stage as the raw-Int8 operands of the Conv1D(K=1)
+    // per-channel scale.
+    for (name, salt) in [
+        ("blk.0.attn_norm.weight", 11u32),
+        ("blk.0.ffn_norm.weight", 12u32),
+    ] {
+        let vals: Vec<f32> = (0..16)
+            .map(|i| {
+                let h = (i as u32)
+                    .wrapping_mul(2654435761)
+                    .wrapping_add(salt)
+                    .rotate_left(13);
+                ((h % 251) as f32 - 125.0) / 64.0
+            })
+            .collect();
+        b.add_tensor_quantized(name, &[16], GgmlType::F32, &vals)
+            .expect("norm tensor");
+    }
     let gguf = dir.join("bitnet.gguf");
     std::fs::write(&gguf, b.finish().expect("gguf bytes")).expect("writes bitnet.gguf");
 
@@ -630,8 +650,8 @@ fn design_compile_verify_serve_gguf_bitnet_ternary() {
         String::from_utf8_lossy(&c.stderr)
     );
     assert!(
-        cstdout.contains("staged 6/6 weight tensors from the GGUF"),
-        "every ternary weight tensor stages: {cstdout}"
+        cstdout.contains("staged 8/8 weight tensors from the GGUF"),
+        "every ternary weight tensor + norm weight stages: {cstdout}"
     );
 
     // verify: the harness run of the *staged* image is bit-exact against

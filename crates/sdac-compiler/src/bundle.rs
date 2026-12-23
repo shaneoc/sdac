@@ -405,6 +405,12 @@ enum GgufSource {
         /// The KV width `kv_d = kv_heads * d_head`.
         kv_d: u32,
     },
+    /// A 1-D vector weight — an RMSNorm's learned per-channel scale. The GGUF
+    /// stores it as `[n]` (the norm-weight convention; the `[1, n]` / `[n, 1]`
+    /// spellings are accepted too), staged into the `1 x n` program tensor
+    /// as-is: a single row needs no transpose, and the values stay in channel
+    /// order for every accepted shape.
+    Vec { name: String },
 }
 
 /// One program weight tensor and the GGUF sources to try, in priority
@@ -435,7 +441,9 @@ struct GgufWeights {
 /// and `attn_out.weight` fallbacks); each Relu2FFN's `wu{li}` <-
 /// `ffn_up.weight` (fallback `ffn_gate.weight`) and `wd{li}` <-
 /// `ffn_down.weight`; each SwiGLU's `wg{li}` <- `ffn_gate.weight` and
-/// `wu{li}` <- `ffn_up.weight`. The block index `i` counts attention and
+/// `wu{li}` <- `ffn_up.weight`; each RmsNormW's `wn{li}` <- the preceding
+/// layer's block norm (`attn_norm.weight` before an attention, `ffn_norm.weight`
+/// before an FFN). The block index `i` counts attention and
 /// FFN weight layers in graph order (in the reference block layouts both
 /// equal the `blk.{i}.*` block index).
 fn gguf_weight_mapping(graph: &ModelGraph, program: &Program) -> Result<Vec<StageSpec>> {
@@ -513,6 +521,34 @@ fn gguf_weight_mapping(graph: &ModelGraph, program: &Program) -> Result<Vec<Stag
                     candidates: vec![GgufSource::Plain(format!("blk.{b}.ffn_up.weight"))],
                 });
                 i_ffn += 1;
+            }
+            LayerSpec::RmsNormW { .. } => {
+                // The norm weight belongs to the block of the weight layer it
+                // precedes: a norm before an attention (or GDN) is `attn_norm`,
+                // a norm before an FFN is `ffn_norm`. The block index is the
+                // counter the following weight layer will use (the norm itself
+                // does not advance it).
+                let next_is_attn = graph.layers[li + 1..].iter().find_map(|l| match l {
+                    LayerSpec::FusedAttention { .. } | LayerSpec::GatedDeltaNet { .. } => {
+                        Some(true)
+                    }
+                    LayerSpec::Relu2FFN { .. } | LayerSpec::SwiGLU { .. } => Some(false),
+                    _ => None,
+                });
+                let (b, suffix) = match next_is_attn {
+                    Some(true) => (i_attn, "attn_norm"),
+                    Some(false) => (i_ffn, "ffn_norm"),
+                    None => bail!(
+                        "RmsNormW at layer {li}: no following attention/FFN weight layer to \
+                         bind its block index"
+                    ),
+                };
+                out.push(StageSpec {
+                    tensor: find(&format!("wn{li}"))?,
+                    candidates: vec![GgufSource::Vec {
+                        name: format!("blk.{b}.{suffix}.weight"),
+                    }],
+                });
             }
             // The remaining layers carry no weight tensors.
             _ => {}
@@ -622,6 +658,43 @@ fn resolve_gguf_tensor(
                     rows: *d,
                     cols: width,
                     vals,
+                }));
+            }
+            GgufSource::Vec { name } => {
+                let Some(info) = gguf.tensor(name) else {
+                    continue;
+                };
+                let v = gguf.dequantize(info)?;
+                ensure!(
+                    t.rows == 1,
+                    "weight tensor `{}` is {}x{} — a norm weight stages into a \
+                     1 x n tensor",
+                    t.name,
+                    t.rows,
+                    t.cols
+                );
+                let n = t.cols;
+                let dims_ok = match info.dims.as_slice() {
+                    [d] => *d == n,
+                    [1, d] | [d, 1] => *d == n,
+                    _ => false,
+                };
+                ensure!(
+                    dims_ok,
+                    "GGUF norm tensor `{name}` has dims {:?}, expected a [{n}] vector \
+                     (the 1-D norm-weight convention; [1, {n}] or [{n}, 1] also accepted)",
+                    info.dims
+                );
+                // Every accepted shape stores the `n` values in channel order
+                // (a single row / column has no fastest-axis ambiguity), so the
+                // requantized values drop straight into the `1 x n` program
+                // tensor — no transpose.
+                let q = requantize(&v, precision);
+                return Ok(Some(GgufWeights {
+                    source: name.clone(),
+                    rows: 1,
+                    cols: n,
+                    vals: q,
                 }));
             }
         }

@@ -715,10 +715,26 @@ impl GgufFile {
         // clamp to None instead.
         let rope_dim = rope_dim.filter(|&rd| rd > 0);
 
+        // The RMS norm is weighted (`RmsNormW`, carrying the learned
+        // per-channel scale) when the GGUF carries that block's norm tensor,
+        // and the weightless `RmsNorm` otherwise: a model without norm weights
+        // still compiles exactly as before, and a model with them (e.g.
+        // BitNet) gets its norms staged instead of dropped.
+        let norm = |i: u32, suffix: &str| -> LayerSpec {
+            if self.tensor(&format!("blk.{i}.{suffix}.weight")).is_some() {
+                LayerSpec::RmsNormW {
+                    m: seq_len,
+                    n: d,
+                    weight: Precision::Int8,
+                }
+            } else {
+                LayerSpec::RmsNorm { m: seq_len, n: d }
+            }
+        };
         let mut layers = Vec::with_capacity((block_count as usize) * 8);
-        for _ in 0..block_count {
+        for i in 0..block_count {
             layers.push(LayerSpec::ResidualSave { slot: 0 });
-            layers.push(LayerSpec::RmsNorm { m: seq_len, n: d });
+            layers.push(norm(i, "attn_norm"));
             layers.push(LayerSpec::FusedAttention {
                 m: seq_len,
                 d,
@@ -730,7 +746,7 @@ impl GgufFile {
             });
             layers.push(LayerSpec::ResidualAdd { slot: 0 });
             layers.push(LayerSpec::ResidualSave { slot: 1 });
-            layers.push(LayerSpec::RmsNorm { m: seq_len, n: d });
+            layers.push(norm(i, "ffn_norm"));
             match ffn {
                 None => layers.push(LayerSpec::GatedDeltaNet {
                     m: seq_len,

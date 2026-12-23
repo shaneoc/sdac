@@ -97,11 +97,10 @@ fn set_meta(b: &mut GgufBuilder) {
     b.set_kv("llama.attention.head_count_kv", MetadataValue::U32(2));
 }
 
-/// The synthetic GGUF with real (in, out)-oriented weights: d=16, 4 heads,
-/// kv_heads=2 (attn_k/v are the non-square [16, 8]), ffn=32.
-fn synth_gguf() -> GgufFile {
-    let mut b = GgufBuilder::new();
-    set_meta(&mut b);
+/// The six projection weights of the synthetic one-block model
+/// (d=16, 4 heads, kv_heads=2, ffn=32), in the real (in, out)-oriented
+/// llama.cpp layout.
+fn add_synth_proj_tensors(b: &mut GgufBuilder) {
     // dims = [in_features, out_features], in fastest (llama.cpp).
     b.add_tensor_quantized(
         "blk.0.attn_q.weight",
@@ -145,6 +144,39 @@ fn synth_gguf() -> GgufFile {
         &weights(512, 5),
     )
     .expect("ffn_down");
+}
+
+/// The synthetic GGUF with real (in, out)-oriented weights: d=16, 4 heads,
+/// kv_heads=2 (attn_k/v are the non-square [16, 8]), ffn=32.
+fn synth_gguf() -> GgufFile {
+    let mut b = GgufBuilder::new();
+    set_meta(&mut b);
+    add_synth_proj_tensors(&mut b);
+    GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses")
+}
+
+/// The synthetic model plus the two learned RMSNorm weights (F32, the 1-D
+/// `[n_embd]` convention the reference engines use): the extracted graph
+/// carries `RmsNormW` for both norms, and they stage as the raw-Int8
+/// operands of the `Conv1D(K=1)` per-channel scale.
+fn synth_gguf_with_norms() -> GgufFile {
+    let mut b = GgufBuilder::new();
+    set_meta(&mut b);
+    add_synth_proj_tensors(&mut b);
+    b.add_tensor_quantized(
+        "blk.0.attn_norm.weight",
+        &[16],
+        GgmlType::F32,
+        &weights(16, 11),
+    )
+    .expect("attn_norm");
+    b.add_tensor_quantized(
+        "blk.0.ffn_norm.weight",
+        &[16],
+        GgmlType::F32,
+        &weights(16, 12),
+    )
+    .expect("ffn_norm");
     GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses")
 }
 
@@ -323,6 +355,62 @@ fn gguf_weights_stage_bit_exact() {
     // The staged weights actually changed the run (vs the seeded draws).
     let seeded = golden_run_seeded(&bundle.program, &cfg()).expect("seeded golden");
     assert_ne!(out, seeded, "the staged weights change the output");
+}
+
+/// The learned per-channel norm weights stage through the same pipeline as
+/// the projections: each 1-D `[n]` GGUF norm tensor requantizes to Int8 and
+/// lands as the raw bytes of the `1 x n` `Conv1D(K=1)` weight operand (a
+/// Dense region, no transpose). Because the tensors are present, the
+/// extracted graph carries `RmsNormW` for both norms (not the weightless
+/// `RmsNorm`), and the image-backed golden runs on the staged image.
+#[test]
+fn gguf_norm_weights_stage_bit_exact() {
+    let gguf = synth_gguf_with_norms();
+    let graph = gguf.extract_model_graph(8).expect("graph");
+    // Both norms are in the file, so the graph emits the weighted layer.
+    let weighted = graph
+        .layers
+        .iter()
+        .filter(|l| matches!(l, sdac_ir::model::LayerSpec::RmsNormW { .. }))
+        .count();
+    assert_eq!(weighted, 2, "attn_norm + ffn_norm are weighted");
+
+    let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
+    assert_eq!(report.staged, 8, "6 projections + 2 norm weights stage");
+    assert_eq!(report.total, 8);
+    assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+
+    // wn1 = attn_norm (the norm before the attention), wn5 = ffn_norm (the
+    // norm before the FFN): each is a 1 x d Dense region holding the
+    // requantized norm values as raw Int8 bytes.
+    for (name, gguf_name) in [
+        ("wn1", "blk.0.attn_norm.weight"),
+        ("wn5", "blk.0.ffn_norm.weight"),
+    ] {
+        let t = tensor(&bundle.program, name);
+        assert_eq!((t.rows, t.cols), (1, 16), "{name} is a 1 x d norm weight");
+        let region = bundle.plan.region(t.id).expect("region");
+        let deq = gguf
+            .dequantize_named(gguf_name)
+            .expect("dequantizes")
+            .expect("tensor present");
+        let want = packed(1, 16, &requantize(&deq, Precision::Int8));
+        let base = region.ext_addr as usize;
+        assert_eq!(
+            &bundle.ext_image[base..base + want.len()],
+            &want[..],
+            "{name} <- {gguf_name}"
+        );
+    }
+
+    // The image-backed golden runs on the staged image.
+    let mut img = bundle.ext_image.clone();
+    let out = golden_run(&bundle.program, &bundle.plan, &mut img, 0).expect("golden");
+    let out_t = bundle
+        .program
+        .tensor(bundle.program.output())
+        .expect("output");
+    assert_eq!(out.len(), (out_t.rows * out_t.cols) as usize);
 }
 
 /// The staged values must land exactly on the ternary set {0, ±127}:
