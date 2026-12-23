@@ -237,6 +237,45 @@ fn lower_layer_sequence(
                 })));
                 (in1, None)
             }
+            LayerSpec::RmsNormW { m, n, weight: _ } => {
+                let m = m_override.unwrap_or(*m);
+                let in1 = ensure_int8_c(&mut tensors, &mut ops, cur, cur_k, &format!("rnin{li}"))?;
+                // The RMS norm in place on the C bank (Int8 -> Int8)...
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::RmsNorm,
+                    in1,
+                    out: in1,
+                    m,
+                    n: *n,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 8,
+                })));
+                // ...then the learned per-channel scale, a Conv1D(K=1) pass
+                // (`y[m][c] = clamp8(w[0][c] * x[m][c])`) with the `1 x n`
+                // Int8 weight preloaded into the A bank, in place on the same
+                // C region (the weight is applied to the activations, so the
+                // norm weight never touches a matmul's packed weights).
+                let w = intern_weight(&mut tensors, &format!("wn{li}"), 1, *n);
+                ops.push(PrimOp::Vec(VecOp {
+                    kind: VecKind::Conv1D,
+                    in1,
+                    in2: w,
+                    out: in1,
+                    m,
+                    n: *n,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
+                    shift: 1, // K = 1: a pure per-column scale
+                    in1_bits: 8,
+                    in2_bits: 8,
+                    out_bits: 8,
+                    pos: 0,
+                    kv_mask: false,
+                }));
+                (in1, None)
+            }
             LayerSpec::L2Norm { m, n } => {
                 let m = m_override.unwrap_or(*m);
                 let in1 = ensure_int8_c(&mut tensors, &mut ops, cur, cur_k, &format!("l2in{li}"))?;
@@ -3766,6 +3805,127 @@ mod tests {
         match p.ops()[0] {
             PrimOp::Vec(v) => assert_eq!(v.in1, 0, "input is the Extend source"),
             _ => panic!(),
+        }
+    }
+
+    /// `RmsNormW` lowers to the plain `RmsNorm` pass plus a `Conv1D(K=1)`
+    /// per-channel scale carrying a `1 x n` raw-Int8 weight tensor. On an
+    /// A8 input the Extend comes first: Extend, RmsNorm, Conv1D.
+    #[test]
+    fn rmsnormw_on_input_extends_then_norm_then_conv1d() {
+        let p = lower(
+            &graph(vec![LayerSpec::RmsNormW {
+                m: 8,
+                n: 8,
+                weight: Precision::Int8,
+            }]),
+            &cfg(),
+        )
+        .expect("lowers");
+        assert_eq!(p.ops().len(), 3, "Extend, RmsNorm, Conv1D");
+        assert_eq!(vec_kind(&p, 0), VecKind::Extend);
+        assert_eq!(vec_kind(&p, 1), VecKind::RmsNorm);
+        assert_eq!(vec_kind(&p, 2), VecKind::Conv1D);
+        // The Extend produces the C region that the norm + scale act on.
+        let c = match p.ops()[0] {
+            PrimOp::Vec(v) => v.out,
+            _ => panic!(),
+        };
+        match p.ops()[1] {
+            PrimOp::Vec(v) => {
+                assert_eq!(v.in1, c);
+                assert_eq!(v.out, c, "RmsNorm is in place");
+            }
+            _ => panic!(),
+        }
+        // The Conv1D is in place on the same C region, K = 1, and its weight
+        // is the interned `1 x n` Int8 W tensor.
+        let conv = match p.ops()[2] {
+            PrimOp::Vec(v) => v,
+            _ => panic!(),
+        };
+        assert_eq!(conv.in1, c, "Conv1D reads the normalized C region");
+        assert_eq!(conv.out, c, "Conv1D is in place");
+        assert_eq!(conv.shift, 1, "K = 1: a pure per-column scale");
+        let w = &p.tensors[conv.in2 as usize];
+        assert_eq!(w.domain, Domain::W);
+        assert_eq!((w.rows, w.cols), (1, 8), "the norm weight is 1 x n");
+        assert_eq!(w.bits, 8, "the Conv1D weight path is raw Int8");
+        assert_eq!(w.name, "wn0", "the norm weight is interned as wn{{li}}");
+        // The output is the normalized+scaled C region (the weight tensor is
+        // interned after it, so the output is not the last tensor).
+        assert_eq!(p.output(), c);
+    }
+
+    /// After an Int32-C matmul, `RmsNormW` adds the quantize + Extend +
+    /// RmsNorm + Conv1D ops on top of the matmul: mm, SS, Extend, RmsNorm,
+    /// Conv1D.
+    #[test]
+    fn rmsnormw_after_matmul_inserts_extend_and_conv1d() {
+        let p = lower(
+            &graph(vec![
+                int8_mm(8, 8, 8),
+                LayerSpec::RmsNormW {
+                    m: 8,
+                    n: 8,
+                    weight: Precision::Int8,
+                },
+            ]),
+            &cfg(),
+        )
+        .expect("lowers");
+        assert_eq!(p.ops().len(), 5, "mm, SS, Extend, RmsNorm, Conv1D");
+        assert_eq!(vec_kind(&p, 2), VecKind::Extend);
+        assert_eq!(vec_kind(&p, 3), VecKind::RmsNorm);
+        assert_eq!(vec_kind(&p, 4), VecKind::Conv1D);
+        // The output is the C region the Extend produced (the weight tensor
+        // `wn1` is interned after it, so the output is not the last tensor).
+        let c = match p.ops()[2] {
+            PrimOp::Vec(v) => v.out,
+            _ => panic!(),
+        };
+        assert_eq!(p.output(), c);
+    }
+
+    /// Golden value test: the lowered `RmsNormW` program computes, per row,
+    /// `y = clamp8(w * rmsnorm(x))` — the RMS norm followed by the learned
+    /// per-channel scale (the `Conv1D(K=1)` pass). The reference composes the
+    /// same tested primitives the golden interpreter uses (`rmsnorm_row` per
+    /// row, then `conv1d` K=1) over the seeded input and the staged weight
+    /// draw, so an axis swap, a wrong op order, or a broken in-place alias
+    /// would mismatch.
+    #[test]
+    fn rmsnormw_golden_value() {
+        let m = 8u32;
+        let n = 8u32;
+        let p = lower(
+            &graph(vec![LayerSpec::RmsNormW {
+                m,
+                n,
+                weight: Precision::Int8,
+            }]),
+            &cfg(),
+        )
+        .expect("lowers");
+        let got = crate::golden::run_seeded(&p, &cfg()).expect("golden run");
+
+        // Reference: seeded input -> per-row RMS norm -> per-column scale.
+        let x = crate::golden::input_values(&p).expect("input values");
+        let normed: Vec<i32> = x.chunks(n as usize).flat_map(fp::rmsnorm_row).collect();
+        // The Conv1D weight (1 x n), drawn from the seed of its consumer op —
+        // the same draw `fill_ext` stages into the image (the golden reads
+        // those bytes back for the K=1 multiply).
+        let conv_idx = p
+            .ops()
+            .iter()
+            .position(|op| matches!(op, PrimOp::Vec(v) if v.kind == VecKind::Conv1D))
+            .expect("a Conv1D op");
+        let w = crate::golden::weight_draw(&p, conv_idx, 1, n, Precision::Int8);
+        let expected = fp::conv1d(&normed, m, n, &w, 1);
+
+        assert_eq!(got.len(), expected.len());
+        for (i, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(g, e, "output[{i}]");
         }
     }
 

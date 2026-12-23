@@ -93,6 +93,15 @@ pub enum LayerSpec {
     // S (the Gated Delta Rule), then an output projection (doc §5.1).
     GatedDeltaNet { m: u32, d: u32, heads: u32, weight: Precision, act: Precision },
     RmsNorm { m: u32, n: u32 },
+    // Weighted row-wise RMS normalization (in: m x n, out: m x n, Int8
+    // domain): h = rmsnorm(x) followed by the learned per-channel scale
+    // h_i *= w_i (the reference engines' `*_norm.weight`). Lowers to the
+    // RmsNorm vec op plus a Conv1D(K=1) vec op carrying the 1 x n Int8
+    // weight — a per-column activation multiply, so the weight is applied to
+    // the activations and any sub-8-bit weight precision elsewhere is kept
+    // intact. `weight` must be Int8 (the Conv1D weight path stages raw Int8
+    // bytes); it is a vec-consumed operand, never the PE-array precision.
+    RmsNormW { m: u32, n: u32, weight: Precision },
     // Row-wise L2 normalization (in: m x n, out: m x n, Int8 domain):
     // each row scaled to unit L2 length (the coarse Int8 image of x / ||x||).
     L2Norm { m: u32, n: u32 },
@@ -330,7 +339,10 @@ Rust and the vector pipe implements the same algorithms in RTL):
   below row 0 (rows `m−j < 0` contribute 0). Each column is independent;
   `w` is the `K×n` weight region (row-major). All values are clamped to the
   Int8 domain first; `|acc| ≤ 4·127² < 2^31`. In place is legal for every
-  `K` (each row's C read latches before the previous row's C write).
+  `K` (each row's C read latches before the previous row's C write). `K = 1`
+  degenerates to a per-channel activation scale `y[m][c] = clamp8(w[0][c] ·
+  x[m][c])` — what the `RmsNormW` layer uses to apply its learned norm
+  weight.
 - **RoPE** (in: Int8, out: Int8, in place on A; parameters the head pair
   frequency class, `rope_dim`, and position `pos`): rotate each adjacent
   pair (2i, 2i+1) with `2i < rope_dim` of the `head_dim`-wide row by the
@@ -1336,6 +1348,14 @@ evictions). In-place ops use `out == in1`. Lowerings:
   L2Norm` on an Int8-in-C region (`ensure_int8_c` inserts an `Extend` for an
   A8 producer, `ScaleShift` + `Extend` for an Int32 producer); the pipe
   latches each row before overwriting it.
+- `RmsNormW{m,n}` -> the `RmsNorm{m,n}` lowering (same `ensure_int8_c`
+  domain moves + **in-place** `Vec RmsNorm`) followed by one **in-place**
+  `Vec Conv1D(K=1)` on the same C region carrying a `1 x n` Int8 weight
+  (`wn{li}`, DMA'd into the A bank): `y[m][c] = clamp8(w[0][c] · x[m][c])`,
+  the learned per-channel scale applied to the normalized activations. The
+  weight is a vec-consumed raw-Int8 operand (not a matmul B operand), so it
+  never sets the PE-array precision and never disturbs a sub-8-bit weight
+  elsewhere.
 - `Softmax{m,n}` -> `Vec Softmax(shift=14)` reading the **Int32 C row
   directly** (no pre-scale op) and writing Int8 bytes straight into the
   A bank.

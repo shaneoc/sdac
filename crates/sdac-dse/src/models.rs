@@ -33,6 +33,9 @@ pub fn model_precision(model: &ModelGraph) -> Precision {
             | LayerSpec::SwiGLU { weight, .. }
             | LayerSpec::Relu2FFN { weight, .. } => *weight,
             LayerSpec::RmsNorm { .. }
+            // RmsNormW's weight is a vec-consumed raw-Int8 Conv1D operand,
+            // not an array weight: it never sets the PE array precision.
+            | LayerSpec::RmsNormW { .. }
             | LayerSpec::L2Norm { .. }
             | LayerSpec::Softmax { .. }
             | LayerSpec::RoPE { .. }
@@ -260,6 +263,24 @@ pub fn layer_row(
             let compute =
                 u64::from(*m) * (2 * chunks(*n, lanes) + u64::from(VEC_DIV_STEPS + VEC_ISQ_STEPS));
             Ok(row("RmsNorm", format!("{}x{}", m, n), compute, 0, 2))
+        }
+        LayerSpec::RmsNormW { m, n, weight: _ } => {
+            vec_fit(VecKind::RmsNorm, *m, *n, cfg)?;
+            vec_fit(VecKind::Conv1D, *m, *n, cfg)?;
+            // The RmsNorm pass (two chunk passes + the 54-bit division + the
+            // 32-step isqrt) followed by the Conv1D(K=1) per-column scale (one
+            // chunk pass). The `1 x n` raw-Int8 weight is DMA'd into the A bank
+            // (n bytes); the C traffic is not counted (documented approximation,
+            // as RmsNorm).
+            let compute =
+                u64::from(*m) * (3 * chunks(*n, lanes) + u64::from(VEC_DIV_STEPS + VEC_ISQ_STEPS));
+            Ok(row(
+                "RmsNormW",
+                format!("{}x{}", m, n),
+                compute,
+                u64::from(*n),
+                3,
+            ))
         }
         LayerSpec::L2Norm { m, n } => {
             vec_fit(VecKind::L2Norm, *m, *n, cfg)?;

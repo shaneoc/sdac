@@ -208,6 +208,15 @@ pub enum LayerSpec {
     },
     /// Row-wise RMS normalization (input = output = m×n, Int8 domain).
     RmsNorm { m: u32, n: u32 },
+    /// Weighted row-wise RMS normalization: `h = rmsnorm(x)` followed by the
+    /// learned per-channel scale `h_i *= w_i` (the `*_norm.weight` of the
+    /// reference engines). Lowers to the [`LayerSpec::RmsNorm`] vec op plus a
+    /// `Conv1D(K=1)` vec op carrying the `1 x n` Int8 weight — a per-column
+    /// activation multiply, so the weight is applied to the activations and a
+    /// sub-8-bit weight precision elsewhere stays intact. `weight` must be
+    /// `Int8` (the Conv1D weight path stages raw Int8 bytes). Input = output =
+    /// m×n, Int8 domain.
+    RmsNormW { m: u32, n: u32, weight: Precision },
     /// Row-wise L2 normalization (input = output = m×n, Int8 domain):
     /// each row is scaled to unit L2 length in the `ir::fp::l2norm_row`
     /// fixed point (the coarse Int8 image of `x / ||x||`).
@@ -283,6 +292,7 @@ impl LayerSpec {
             LayerSpec::FusedAttention { m, d, .. } => (*m, *d),
             LayerSpec::GatedDeltaNet { m, d, .. } => (*m, *d),
             LayerSpec::RmsNorm { m, n } | LayerSpec::L2Norm { m, n } => (*m, *n),
+            LayerSpec::RmsNormW { m, n, .. } => (*m, *n),
             LayerSpec::SwiGLU { m, n, .. } => (*m, 2 * n),
             LayerSpec::Softmax { m, n } => (*m, *n),
             LayerSpec::Relu2FFN { m, k, .. } => (*m, *k),
@@ -299,6 +309,7 @@ impl LayerSpec {
             LayerSpec::FusedAttention { m, d, .. } => (*m, *d),
             LayerSpec::GatedDeltaNet { m, d, .. } => (*m, *d),
             LayerSpec::RmsNorm { m, n } | LayerSpec::L2Norm { m, n } => (*m, *n),
+            LayerSpec::RmsNormW { m, n, .. } => (*m, *n),
             LayerSpec::SwiGLU { m, n, .. } => (*m, *n),
             LayerSpec::Softmax { m, n } => (*m, *n),
             LayerSpec::Relu2FFN { m, k, .. } => (*m, *k),
@@ -427,6 +438,17 @@ impl LayerSpec {
                 check("n", *n)?;
                 Ok(())
             }
+            LayerSpec::RmsNormW { m, n, weight } => {
+                check("m", *m)?;
+                check("n", *n)?;
+                if *weight != Precision::Int8 {
+                    bail!(
+                        "RmsNormW: the Conv1D weight path stages raw Int8 bytes; got {}",
+                        weight.name()
+                    );
+                }
+                Ok(())
+            }
             LayerSpec::SwiGLU { m, n, act, .. } => {
                 check("m", *m)?;
                 check("n", *n)?;
@@ -474,6 +496,7 @@ impl LayerSpec {
             LayerSpec::FusedAttention { .. } => "FusedAttention",
             LayerSpec::GatedDeltaNet { .. } => "GatedDeltaNet",
             LayerSpec::RmsNorm { .. } => "RmsNorm",
+            LayerSpec::RmsNormW { .. } => "RmsNormW",
             LayerSpec::L2Norm { .. } => "L2Norm",
             LayerSpec::SwiGLU { .. } => "SwiGLU",
             LayerSpec::Softmax { .. } => "Softmax",
@@ -1092,6 +1115,27 @@ seed = 1
             heads: 4,
             rope_dim: 20,
             pos_offset: 5,
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn rmsnormw_layer() {
+        let l = LayerSpec::RmsNormW {
+            m: 32,
+            n: 64,
+            weight: Precision::Int8,
+        };
+        l.validate().expect("valid");
+        assert_eq!(l.input_shape(), (32, 64));
+        assert_eq!(l.output_shape(), (32, 64));
+        // A vec op: no matmul MACs.
+        assert_eq!(l.mac_count(), 0);
+        // The Conv1D weight path is raw Int8; a lower precision is rejected.
+        let bad = LayerSpec::RmsNormW {
+            m: 32,
+            n: 64,
+            weight: Precision::Ternary,
         };
         assert!(bad.validate().is_err());
     }
