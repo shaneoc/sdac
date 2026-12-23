@@ -5320,11 +5320,13 @@ impl<'a> Ctx<'a> {
     }
 
     /// The `VEC_POST` uop for the in-place C family (`Silu`/`Relu2`/
-    /// `Scale`): `Scale` carries its factor on `scale_u` (the uop's
-    /// `shift` slot is reserved-zero and checked at decode); the others
-    /// carry `v.shift` directly.
+    /// `Scale`): `Scale` carries its factor and `Silu` its signed input
+    /// rescale exponent (two's complement) on `scale_u` — the uop's `shift`
+    /// slot is reserved-zero for both and checked at decode; the others
+    /// carry `v.shift` directly. Legacy `Silu` ops (`v.shift = 0`) encode
+    /// identically to the plain form (`scale_u = 0`).
     fn vec_c_uop(v: &VecOp, dst: u8, src: u8, m: u32, n: u32) -> MicroOp {
-        if v.kind == VecKind::Scale {
+        if v.kind == VecKind::Scale || v.kind == VecKind::Silu {
             MicroOp::vec_post(dst, src, v.kind, 0, m as u16, n as u16).with_scale_u(v.shift)
         } else {
             MicroOp::vec_post(dst, src, v.kind, v.shift, m as u16, n as u16)

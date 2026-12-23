@@ -290,7 +290,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // =====================================================================
     // Vector post pipe (doc §4.3): per-row ops over the C/A banks
     // =====================================================================
-    // vec_op: 0 = ScaleShift (C->A), 1 = SiLU (C->C), 2 = RmsNorm (C->C),
+    // vec_op: 0 = ScaleShift (C->A), 1 = SiLU (C->C, the vec_scale_u
+    //         signed exponent rescales the input into the Int16 domain;
+    //         0 = the legacy plain SiLU), 2 = RmsNorm (C->C),
     //         3 = Softmax (C->A), 4 = Transpose (C->C, disjoint banks),
     //         5 = SwiGLU (gate = C row, up = A row -> A),
     //         6 = Extend (A->C sign-extend, no math: C row = sext(A row)),
@@ -387,7 +389,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // Shape/control latches (launch edge only)
     let h_vop = b.reg_new("v_op", Word::from_u64(0, 4), Some(vec_launch))?;
     let h_vsh = b.reg_new("v_shift", Word::from_u64(0, 5), Some(vec_launch))?;
-    // Scale factor u (0 for every op but Scale; conv's shift carries K).
+    // Scale factor u / SiLU input rescale exponent a (0 for every op but
+    // Scale/Silu; conv's shift carries K).
     let h_vsu = b.reg_new("v_su", Word::from_u64(0, 8), Some(vec_launch))?;
     let h_vm = b.reg_new("v_m", Word::from_u64(0, 16), Some(vec_launch))?;
     let h_vn = b.reg_new("v_n", Word::from_u64(0, 16), Some(vec_launch))?;
@@ -975,6 +978,15 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // tree) and the FlashNormalize output (the normalized Int8, as Int32).
     let mut p8_32 = Vec::with_capacity(lanes as usize);
     let mut y_fn = Vec::with_capacity(lanes as usize);
+    // SiLU input rescale (the latched `v_su`, signed two's-complement
+    // exponent a; fp::silu16_scaled): the sign flag (a < 0), the left
+    // amount a[4:0], and the right amount (-a)[4:0]. a = 0 — every op but
+    // the FFN-gate Silu — makes the lane's input stage the identity.
+    let su_zero = b.const_("v_sresz", Word::from_u64(0, 8))?;
+    let su_neg = b.neg("v_sresn", &v_su)?;
+    let su_amt_l = slc(&mut b, "v_sresl", &v_su, 0, 5)?;
+    let su_amt_r = slc(&mut b, "v_sresr", &su_neg, 0, 5)?;
+    let su_negf = b.lt("v_sresf", &v_su, &su_zero)?;
     for l in 0..lanes {
         let lc = b.const_(&format!("v_lc{l}"), Word::from_u64(u64::from(l), 16))?;
         let t205 = b.shl(&format!("v_jsh{l}"), &v_ch, &c_log2l)?;
@@ -997,9 +1009,21 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let t266 = clamp_signed(&mut b, &format!("v_ssb{l}"), &ss1, 8)?;
         y_ss.push(t266);
 
-        // SiLU (C dst): idx = (clamp16(x) + 32768) >> 6;
+        // SiLU (C dst): the input stage rescales the C word into the
+        // SiLU Int16 domain (fp::silu16_scaled) — pre-clamp to the signed
+        // 23-bit range (bounds the left-shifted product below 2^30), then
+        // the signed scale_u exponent a (left << a, arithmetic right
+        // >>> -a), then the 16-bit clamp. a = 0 — every op but the
+        // FFN-gate Silu — is bit-identical to the plain clamp16 (the
+        // 23-bit pre-clamp is invisible to the stricter 16-bit clamp),
+        // which is what the SwiGLU lane below also consumes.
+        //               idx = (x16c + 32768) >> 6;
         //               y16 = clamp16((se32(x16) * LUT[idx] + 2^14) >> 15)
-        let x16c = clamp_signed(&mut b, &format!("v_sx16{l}"), &x, 16)?;
+        let x23 = clamp_signed(&mut b, &format!("v_sx23{l}"), &x, 23)?;
+        let xsl = b.shl(&format!("v_sxsl{l}"), &x23, &su_amt_l)?;
+        let xsr = b.ashr(&format!("v_sxsr{l}"), &x23, &su_amt_r)?;
+        let xs = b.mux(&format!("v_sxm{l}"), &su_negf, &xsr, &xsl)?;
+        let x16c = clamp_signed(&mut b, &format!("v_sx16{l}"), &xs, 16)?;
         let t204 = slc(&mut b, &format!("v_sx16l{l}"), &x16c, 0, 16)?;
         let x16e = b.sign_ext(&format!("v_sx16e{l}"), &t204, 17)?;
         let x16p = b.add_u(&format!("v_sx16p{l}"), &x16e, &c32768_17)?;
@@ -3733,6 +3757,66 @@ mod tests {
                     fp::silu16(c[i as usize][j as usize]),
                     "silu C[{i}][{j}]"
                 );
+            }
+        }
+    }
+
+    /// SiLU with the signed input rescale (the `scale_u` exponent `a`): the
+    /// lane's input stage pre-clamps to the signed 23-bit range, shifts
+    /// (left `a` / arithmetic right `-a`), clamps to 16 bits, and runs the
+    /// LUT math — bit-exact vs `fp::silu16_scaled`. The pattern spans the
+    /// Int8, 16-bit-edge, and 23-bit pre-clamp boundaries; `a = 0` re-checks
+    /// the legacy identity (the plain path is `core_vec_silu`).
+    #[test]
+    fn core_vec_silu_scaled() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        v_reset(&mut sim, &mut ext, bus);
+        // Int8-range values, 16-bit-edge values, and words beyond the
+        // 23-bit pre-clamp (both signs).
+        let pat: [i32; 16] = [
+            -(1 << 23),
+            -(1 << 22),
+            -40000,
+            -32769,
+            -32768,
+            -1000,
+            -128,
+            -1,
+            0,
+            1,
+            127,
+            1000,
+            32768,
+            40000,
+            1 << 22,
+            1 << 23,
+        ];
+        let words: Vec<i32> = (0..64u32).map(|idx| pat[idx as usize % 16]).collect();
+        // op 1 = SiLU, C0 in place, 8x8; the exponents ride the 8-bit
+        // scale_u field as two's complement (+4, -3, +8, 0).
+        for a in [4i8, -3, 8, 0] {
+            // Re-seed: the run overwrites C0 with its output.
+            for i in 0..8u32 {
+                let row: [i32; 8] = words[i as usize * 8..(i as usize + 1) * 8]
+                    .try_into()
+                    .expect("row");
+                v_c_write_row(&mut sim, &mut ext, bus, 0, i as u64, &row);
+            }
+            sim.set_input_u64("vec_scale_u", a as u8 as u64)
+                .expect("vec_scale_u");
+            v_run_vec(&mut sim, &mut ext, bus, 1, 0, 8, 8, 4, 4);
+            for i in 0..8u32 {
+                let row = v_c_row(&mut sim, &mut ext, bus, 0, i as u64);
+                for j in 0..8u32 {
+                    let want = fp::silu16_scaled(words[(i * 8 + j) as usize], a);
+                    assert_eq!(row[j as usize], want, "silu a={a} C[{i}][{j}]");
+                }
             }
         }
     }

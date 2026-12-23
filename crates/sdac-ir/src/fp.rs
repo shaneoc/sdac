@@ -170,6 +170,35 @@ pub fn silu16(x: i32) -> i32 {
     clamp_to(v as i32, 16)
 }
 
+/// SiLU with a signed input rescale into the Int16 domain (the FFN gate
+/// convention, doc §2.2): the accumulator word is pre-clamped to the signed
+/// 23-bit range, shifted by the two's-complement exponent `a` (`a >= 0`:
+/// left by `a`; `a < 0`: arithmetic right by `-a`), clamped to 16 bits, and
+/// run through the [`silu16`] LUT math.
+///
+/// The 23-bit pre-clamp bounds the left-shifted product below `2^30` (the
+/// lane's 32-bit datapath) while staying invisible to the stricter 16-bit
+/// clamp — so `a == 0` is bit-identical to [`silu16`] for every input, and
+/// the legacy plain-SiLU uops (`scale_u = 0`) are unchanged. The legal
+/// exponent range is `a ∈ [-31, +8]` (the microcode decode check; the
+/// clamp below degrades an out-of-range value gracefully instead of
+/// panicking on the shift): with the pre-clamp, `2^22 · 2^8 = 2^30` fits
+/// the signed 32-bit domain.
+///
+/// The RTL SiLU lane mirrors this exactly: the input stage computes
+/// `clamp16(mux(a < 0, ashr(clamp_to(x, 23), -a), shl(clamp_to(x, 23), a)))`
+/// and feeds the existing LUT math.
+pub fn silu16_scaled(x: i32, a: i8) -> i32 {
+    let a = a.clamp(-31, 8);
+    let xp = clamp_to(x, 23) as i64;
+    let xs = if a >= 0 {
+        xp << (a as u32)
+    } else {
+        xp >> ((-a) as u32)
+    };
+    silu16(xs as i32)
+}
+
 /// Row-wise RMS norm, Int8 in / Int8 out.
 ///
 /// `ss = max(Σ x², n)` (64-bit), `r = isqrt(n * 2^40 / ss)` (≤ 2^20),
@@ -694,6 +723,61 @@ mod tests {
             assert!((y - fp).unsigned_abs() <= tol, "silu16({x}) = {y}, fp {fp}");
         }
         assert_eq!(silu16(0), 0);
+    }
+
+    #[test]
+    fn silu16_scaled_identity_and_shifts() {
+        // a = 0 is bit-identical to silu16 for every input (the 23-bit
+        // pre-clamp is invisible to the stricter 16-bit clamp) — the legacy
+        // plain-SiLU uops are unchanged.
+        for &x in &[
+            i32::MIN,
+            -(1 << 30),
+            -1_000_000,
+            -32769,
+            -32768,
+            -128,
+            -1,
+            0,
+            1,
+            127,
+            32767,
+            32768,
+            1_000_000,
+            1 << 30,
+            i32::MAX,
+        ] {
+            assert_eq!(silu16_scaled(x, 0), silu16(x), "a=0 identity at {x}");
+        }
+        // Left shift: the pre-clamped product feeds the same LUT math (the
+        // test magnitudes keep x << a exact, so the reference is direct).
+        for &a in &[1i8, 2, 3, 4, 5, 6, 7, 8] {
+            for &x in &[-1000i32, -128, -7, 0, 7, 128, 1000, 100_000] {
+                let prod = (x as i64) * (1i64 << a);
+                assert_eq!(
+                    silu16_scaled(x, a),
+                    silu16(clamp_to(prod as i32, 16)),
+                    "left a={a} x={x}"
+                );
+            }
+        }
+        // Right shift: arithmetic (toward -inf) on the pre-clamped word.
+        for &a in &[-1i8, -2, -3, -8, -16, -31] {
+            for &x in &[-1_000_000i32, -32768, -1000, -1, 0, 1, 1000, 1_000_000] {
+                let shifted = (clamp_to(x, 23) as i64) >> ((-a) as u32);
+                assert_eq!(
+                    silu16_scaled(x, a),
+                    silu16(shifted as i32),
+                    "right a={a} x={x}"
+                );
+            }
+        }
+        // The 23-bit pre-clamp binds the extremes before the shift: the
+        // largest in-range word left by the legal max exponent saturates the
+        // 16-bit clamp (and the raw product would overflow 32 bits).
+        assert_eq!(silu16_scaled(1 << 30, 8), 32767);
+        assert_eq!(silu16_scaled(i32::MIN, 8), 0);
+        assert_eq!(silu16_scaled(-(1i64 << 30) as i32, -31), 0);
     }
 
     #[test]

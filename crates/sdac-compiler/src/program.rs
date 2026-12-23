@@ -121,7 +121,10 @@ pub struct MatMul {
 /// One vector-post op (doc §4.3/§5.1). `in1`/`in2` are sub-viewed by
 /// `off1`/`off2` (row 0, column offset); the result lands in `out` at
 /// `off_out`. `shift` parameterizes `ScaleShift`/`Softmax` (and the
-/// round-half-up of `Relu2`). `in2` is `NO_TENSOR` for single-input ops.
+/// round-half-up of `Relu2`); `Scale` carries its factor `u` and `Silu`
+/// its signed input rescale exponent (two's complement, −31..=+8 — the
+/// scheduler moves both onto the uop's `scale_u` field) on it. `in2` is
+/// `NO_TENSOR` for single-input ops.
 ///
 /// Field reuse for `RoPE` (all other values carry the generic meaning):
 /// the region is one head's `d_h` columns at `off1` (`off2` carries

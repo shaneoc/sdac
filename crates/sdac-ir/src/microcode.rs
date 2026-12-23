@@ -199,6 +199,11 @@ impl UopKind {
 #[repr(u8)]
 pub enum VecKind {
     ScaleShift = 0,
+    /// SiLU, in place on the C bank (`src == dst`): the Int16-domain LUT
+    /// math (see `ir::fp::silu16`). The `scale_u` field carries the signed
+    /// input rescale exponent `a` (two's complement, −31..=+8): the lane
+    /// computes `silu16(clamp16(scale(clamp_to(x, 23), a)))` (see
+    /// `ir::fp::silu16_scaled`); `a = 0` is the legacy plain SiLU.
     Silu = 1,
     RmsNorm = 2,
     Softmax = 3,
@@ -401,8 +406,9 @@ pub struct MicroOp {
     /// Shift parameter (ScaleShift / Softmax), 5 bits (0..=31). Carries the
     /// `Conv1D` tap count `K` (1..=4) on that op.
     pub shift: u8,
-    /// `Scale` factor `u` (unsigned 8-bit, value `u/128` in [0, 2)); 0 for
-    /// every other op (rides `w5[23:16]` on non-RoPE VEC_POST).
+    /// `Scale` factor `u` (unsigned 8-bit, value `u/128` in [0, 2)) or the
+    /// `Silu` input rescale exponent (signed two's complement, −31..=+8);
+    /// 0 for every other op (rides `w5[23:16]` on non-RoPE VEC_POST).
     pub scale_u: u8,
     /// Byte length (DMA ops) or trip count (LOOP_BEGIN).
     pub len: u32,
@@ -839,8 +845,23 @@ impl MicroOp {
                      (non-RoPE VEC_POST w5[31:24]; got vec_op {vec_op})"
                 );
             }
-            if scale_u != 0 && vec_op != VecKind::Scale as u8 {
-                bail!("uop scale_u {scale_u} is only legal on the Scale op (got vec_op {vec_op})");
+            if scale_u != 0 && vec_op != VecKind::Scale as u8 && vec_op != VecKind::Silu as u8 {
+                bail!(
+                    "uop scale_u {scale_u} is only legal on the Scale/Silu ops \
+                     (got vec_op {vec_op})"
+                );
+            }
+            if vec_op == VecKind::Silu as u8 {
+                // The SiLU input rescale exponent (signed two's complement):
+                // the lane's 23-bit pre-clamp bounds the left-shifted
+                // product below 2^30 for a <= +8 (see ir::fp::silu16_scaled).
+                let a = scale_u as i8;
+                if !(-31..=8).contains(&a) {
+                    bail!(
+                        "uop Silu scale_u {scale_u} ({a}) is outside the legal \
+                         exponent range -31..=+8"
+                    );
+                }
             }
         }
         let _ = vec_op; // validated by the consumer (VecKind::from_u8 at decode time)
@@ -1191,10 +1212,25 @@ mod tests {
         let mut w = v.to_words();
         w[5] |= 1 << 24;
         assert!(MicroOp::from_words(w).is_err());
-        // A nonzero u is only legal on the Scale op.
+        // A nonzero u/exponent is only legal on the Scale/Silu ops.
         let mut w = MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::RmsNorm, 0, 8, 8).to_words();
         w[5] |= 200u32 << 16;
         assert!(MicroOp::from_words(w).is_err());
+        // The Silu exponent round-trips as two's complement (the legal
+        // range is -31..=+8: u8 0..=8 and 225..=255).
+        for u in [0u8, 4, 8, 225, 255] {
+            let s = MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Silu, 0, 8, 8).with_scale_u(u);
+            assert_eq!(
+                MicroOp::from_words(s.to_words()).expect("decodes"),
+                s,
+                "u = {u}"
+            );
+        }
+        for u in [9u8, 64, 127, 128, 224] {
+            let mut w = MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Silu, 0, 8, 8).to_words();
+            w[5] |= u32::from(u) << 16;
+            assert!(MicroOp::from_words(w).is_err(), "u = {u} must reject");
+        }
         // RoPE may use the full 32-bit ext_addr (the position offset).
         let mut rope = MicroOp::vec_post(BANK_A0, BANK_A0, VecKind::RoPE, 0, 8, 8);
         rope.ext_addr = 1 << 20;

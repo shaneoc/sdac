@@ -633,10 +633,15 @@ fn vec_compute(
                             in1[(r + v.pos) as usize * v.n as usize + j as usize];
                     }
                 }
+                // SiLU with the signed input rescale: `shift` carries the
+                // two's-complement exponent `a` (the FFN gate convention;
+                // a = 0 is the legacy plain SiLU, fp::silu16_scaled).
                 VecKind::Silu => {
                     for j in 0..v.n {
-                        o[r as usize * v.n as usize + j as usize] =
-                            fp::silu16(in1[r as usize * v.n as usize + j as usize]);
+                        o[r as usize * v.n as usize + j as usize] = fp::silu16_scaled(
+                            in1[r as usize * v.n as usize + j as usize],
+                            v.shift as i8,
+                        );
                     }
                 }
                 VecKind::RmsNorm => {

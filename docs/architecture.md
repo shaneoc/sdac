@@ -261,9 +261,19 @@ Rust and the vector pipe implements the same algorithms in RTL):
 
 - **ScaleShift** (in: Int32, out: Int8 or Int16):
   `y = clamp((x >> shift) + add)` (arithmetic shift; shift in 0..31).
-- **SiLU** (in: Int16, out: Int16; Q10.2, i.e. `x16` represents `x/1024`):
-  `idx = clamp((x + 32768) >> 6, 0, 1023)`
-  `y = clamp16((x * SILU_LUT[idx] + (1<<14)) >> 15)`
+- **SiLU** (in: accumulator word, out: Int16; Q10.2, i.e. `x16` represents
+  `x/1024`; parameter `a` — the signed input rescale exponent, two's
+  complement in −31..=+8, carried on the uop's `scale_u` slot): the input
+  word is first rescaled into the Int16 domain — pre-clamped to the signed
+  23-bit range (`xs = clamp_to(x, 23)`), then shifted by the exponent
+  (`a >= 0`: `xs << a`; `a < 0`: `xs >> -a`, arithmetic) and clamped to 16
+  bits (`x' = clamp16(xs)`) — and the LUT math runs on `x'`:
+  `idx = clamp((x' + 32768) >> 6, 0, 1023)`
+  `y = clamp16((x' * SILU_LUT[idx] + (1<<14)) >> 15)`
+  The 23-bit pre-clamp bounds the shifted product below 2^30 (the lane's
+  32-bit datapath) while staying invisible to the stricter 16-bit clamp, so
+  `a = 0` — every op but the FFN-gate SiLU — is bit-identical to the plain
+  SiLU of the input word (`ir::fp::silu16_scaled`).
 - **RmsNorm** (in: Int8, out: Int8), per row of `n`:
   `ss = max(Σ x_i², n)`  (64-bit)
   `r  = isqrt(n * 2^40 / ss)`  (≤ 2^20)
@@ -493,15 +503,20 @@ Bank ids are in the **microcode space and unified across every unit** (DMA,
 ScaleShift/Softmax/Relu2 and carries the Conv1D tap count `K` (1..=4);
 the flash ops carry their quantization shifts (`smx_shift`/`o_shift`,
 §2.2); the
-Scale factor `u` rides `w5[23:16]` (`scale_u`).
+Scale factor `u` and the SiLU input rescale exponent `a` (signed two's
+complement, −31..=+8) ride `w5[23:16]` (`scale_u`).
 For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
 SwiGLU reads the `src` C bank (silued gate, Int16-in-C domain) and the
 `dst` A bank (up, Int8 domain); the result overwrites the `dst` A bank.
 Extend reads the `src` bank (Int8 domain) and writes the `dst` C bank
 (sign-extended words). Relu2 is in place on C (`src == dst`), the Int8
-value of the C word is the input. RmsNorm/L2Norm/SiLU are C-bank ops: they
+value of the C word is the input. RmsNorm/L2Norm are C-bank ops: they
 read the Int8 value of the C word from the `src` C bank and write the
 resulting Int8 word to the `dst` C bank (in place when `src == dst`).
+SiLU is a C-bank op too: it rescales the C word into the Int16 domain by
+the `scale_u` exponent (§2.2) and writes the Int16-domain result to the
+`dst` C bank (in place when `src == dst`; `scale_u = 0` is the plain
+SiLU).
 Add reads the `src` A bank (in1) and the
 `dst` A bank (in2) and overwrites the `dst` A bank. Sub is the Add mirror
 (`in1 − in2`, same banks). Scale is a C-bank op: it reads the Int8 value
