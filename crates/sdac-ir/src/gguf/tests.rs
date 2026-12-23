@@ -587,12 +587,14 @@ fn extract_dense_block_graph() {
         LayerSpec::ResidualAdd { slot: 0 },
         LayerSpec::ResidualSave { slot: 1 },
         LayerSpec::RmsNorm { m: 16, n: 64 },
-        LayerSpec::Relu2FFN {
+        // No `ffn_sub_norm.weight` in the file: the plain gated FFN.
+        LayerSpec::BitNetFFN {
             m: 16,
-            n: 128,
-            k: 64,
+            d: 64,
+            ffn: 128,
             weight: Precision::Int8,
             act: Precision::Int8,
+            sub_norm: false,
         },
         LayerSpec::ResidualAdd { slot: 1 },
     ];
@@ -604,6 +606,37 @@ fn extract_dense_block_graph() {
     // The graph must chain: input (16, 64), output (16, 64).
     assert_eq!(g.input_shape(), (16, 64));
     assert_eq!(g.output_shape(), (16, 64));
+}
+
+#[test]
+fn extract_ffn_sub_norm_detection() {
+    // The same dense model, but the block carries the learned
+    // `ffn_sub_norm.weight` (the BitNet convention): the FFN carries the
+    // sub-norm (the hidden is normalized between the gate product and the
+    // down projection).
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    b.add_tensor_quantized(
+        "blk.0.ffn_sub_norm.weight",
+        &[128],
+        GgmlType::F32,
+        &vec![0.5f32; 128],
+    )
+    .expect("ffn_sub_norm");
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let g = f.extract_model_graph(16).expect("extract");
+    let sub_norms = g
+        .layers
+        .iter()
+        .filter_map(|l| match l {
+            LayerSpec::BitNetFFN { sub_norm, .. } => Some(*sub_norm),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    // Detection is per block (as the norm weights'): block 0 carries the
+    // tensor, block 1 does not.
+    assert_eq!(sub_norms, vec![true, false]);
+    g.validate().expect("valid graph");
 }
 
 #[test]

@@ -644,14 +644,16 @@ impl GgufFile {
     /// ResidualSave(1), RmsNorm, <FFN or GatedDeltaNet>, ResidualAdd(1)
     /// ```
     ///
-    /// The dense FFN is a [`LayerSpec::Relu2FFN`] with `n =
-    /// feed_forward_length`, `k = d`: the IR's [`LayerSpec::SwiGLU`] pins
-    /// its hidden width to half the flow width (`in = m x 2n` must match
-    /// the residual), so it cannot express an arbitrary
-    /// `feed_forward_length`, while `Relu2FFN{m, n = ffn, k = d}` chains
-    /// for any `(d, ffn)` and its weight shapes (`W_up: d x ffn`,
+    /// The dense FFN is a [`LayerSpec::BitNetFFN`] with `ffn =
+    /// feed_forward_length`, `d = embedding_length`: the reference
+    /// engines' gated SiLU FFN — `h = silu(X·W_gate) ⊙ (X·W_up)`, then
+    /// `Y = h·W_down` — whose weight shapes (`W_gate`/`W_up: d x ffn`,
     /// `W_down: ffn x d`) map 1:1 onto the GGUF `ffn_gate`/`ffn_up` +
-    /// `ffn_down` tensors (it is also BitNet's native FFN structure).
+    /// `ffn_down` tensors. When the block carries `ffn_sub_norm.weight`
+    /// (the BitNet convention), the layer also normalizes the hidden
+    /// between the gate product and the down projection (`sub_norm =
+    /// true`); without it the FFN is the plain `down(silu(gate) ⊙ up)`
+    /// every llama.cpp-family GGUF uses.
     pub fn extract_model_graph(&self, seq_len: u32) -> Result<ModelGraph> {
         let arch = self.architecture()?;
         // Key lookup: `<arch>.<suffix>` first, then the legacy `general.<suffix>`.
@@ -755,13 +757,23 @@ impl GgufFile {
                     weight: Precision::Int8,
                     act: Precision::Int8,
                 }),
-                Some(ffn) => layers.push(LayerSpec::Relu2FFN {
-                    m: seq_len,
-                    n: ffn,
-                    k: d,
-                    weight: Precision::Int8,
-                    act: Precision::Int8,
-                }),
+                Some(ffn) => {
+                    // The sub-norm is carried when the block has the learned
+                    // `ffn_sub_norm.weight` tensor (the BitNet convention);
+                    // without it the FFN is the plain gated FFN the
+                    // llama.cpp-family GGUFs use.
+                    let sub_norm = self
+                        .tensor(&format!("blk.{i}.ffn_sub_norm.weight"))
+                        .is_some();
+                    layers.push(LayerSpec::BitNetFFN {
+                        m: seq_len,
+                        d,
+                        ffn,
+                        weight: Precision::Int8,
+                        act: Precision::Int8,
+                        sub_norm,
+                    });
+                }
             }
             layers.push(LayerSpec::ResidualAdd { slot: 1 });
         }

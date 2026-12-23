@@ -526,6 +526,174 @@ fn lower_layer_sequence(
                 )));
                 (y8, Some(*n))
             }
+            LayerSpec::BitNetFFN {
+                m,
+                d,
+                ffn,
+                weight,
+                act: _,
+                sub_norm,
+            } => {
+                let m = m_override.unwrap_or(*m);
+                let a = ensure_a8(&mut tensors, &mut ops, cur, cur_k, &format!("a{li}"))?;
+                let wg = intern_weight(&mut tensors, &format!("wg{li}"), *d, *ffn);
+                let wu = intern_weight(&mut tensors, &format!("wu{li}"), *d, *ffn);
+                let wd = intern_weight(&mut tensors, &format!("wd{li}"), *ffn, *d);
+                let g32 = Tensor::intern(&mut tensors, &format!("g32{li}"), m, *ffn, 32, Domain::C);
+                let g8 = Tensor::intern(&mut tensors, &format!("g8{li}"), m, *ffn, 8, Domain::A8);
+                let g16 = Tensor::intern(&mut tensors, &format!("g16{li}"), m, *ffn, 16, Domain::C);
+                let up32 =
+                    Tensor::intern(&mut tensors, &format!("u32{li}"), m, *ffn, 32, Domain::C);
+                // The SwiGLU product (the hidden), quantized to Int8 in A.
+                let h8 = Tensor::intern(&mut tensors, &format!("h8{li}"), m, *ffn, 8, Domain::A8);
+                let y32 = Tensor::intern(&mut tensors, &format!("y32{li}"), m, *d, 32, Domain::C);
+                let y8 = Tensor::intern(&mut tensors, &format!("y8{li}"), m, *d, 8, Domain::A8);
+                let shift = fp::shift_to_bits(*d, 8);
+                // The gate/up chain is the SwiGLU layer's 7 ops: G32 = A·Wg,
+                // quantize, Extend to Int16-in-C, SiLU in place, U32 = A·Wu,
+                // quantize, SwiGLU(g16, h8) overwriting h8.
+                ops.push(PrimOp::MatMul(MatMul {
+                    a,
+                    b: wg,
+                    c: g32,
+                    m,
+                    n: *ffn,
+                    k: *d,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: *weight,
+                    zero_acc: true,
+                }));
+                ops.push(PrimOp::Vec(scale_shift_op(g32, g8, m, *ffn, shift)));
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::Extend,
+                    in1: g8,
+                    out: g16,
+                    m,
+                    n: *ffn,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 16,
+                })));
+                // In-place SiLU on the Int16-in-C gate region.
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::Silu,
+                    in1: g16,
+                    out: g16,
+                    m,
+                    n: *ffn,
+                    shift: 0,
+                    in1_bits: 16,
+                    out_bits: 16,
+                })));
+                ops.push(PrimOp::MatMul(MatMul {
+                    a,
+                    b: wu,
+                    c: up32,
+                    m,
+                    n: *ffn,
+                    k: *d,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: *weight,
+                    zero_acc: true,
+                }));
+                ops.push(PrimOp::Vec(scale_shift_op(up32, h8, m, *ffn, shift)));
+                // SwiGLU: gate from the src C bank (g16), up from the dst A
+                // bank (h8); the output overwrites h8 in place.
+                let swi = vec_op(VecOpSpec {
+                    kind: VecKind::SwiGLU,
+                    in1: g16,
+                    out: h8,
+                    m,
+                    n: *ffn,
+                    shift: 0,
+                    in1_bits: 16,
+                    out_bits: 8,
+                });
+                ops.push(PrimOp::Vec(VecOp {
+                    in2: h8,
+                    in2_bits: 8,
+                    ..swi
+                }));
+                // The optional ffn_sub_norm between the hidden and the down
+                // projection: RMS norm + the learned per-channel scale (the
+                // `1 x ffn` raw-Int8 Conv1D(K=1) weight `ws{li}`) in place on
+                // an Int8-in-C region, then back to the A bank for the down
+                // matmul.
+                let down_in = if *sub_norm {
+                    let h8c =
+                        Tensor::intern(&mut tensors, &format!("h8c{li}"), m, *ffn, 8, Domain::C);
+                    ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                        kind: VecKind::Extend,
+                        in1: h8,
+                        out: h8c,
+                        m,
+                        n: *ffn,
+                        shift: 0,
+                        in1_bits: 8,
+                        out_bits: 8,
+                    })));
+                    ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                        kind: VecKind::RmsNorm,
+                        in1: h8c,
+                        out: h8c,
+                        m,
+                        n: *ffn,
+                        shift: 0,
+                        in1_bits: 8,
+                        out_bits: 8,
+                    })));
+                    let ws = intern_weight(&mut tensors, &format!("ws{li}"), 1, *ffn);
+                    ops.push(PrimOp::Vec(VecOp {
+                        kind: VecKind::Conv1D,
+                        in1: h8c,
+                        in2: ws,
+                        out: h8c,
+                        m,
+                        n: *ffn,
+                        off1: 0,
+                        off2: 0,
+                        off_out: 0,
+                        shift: 1, // K = 1: a pure per-column scale
+                        in1_bits: 8,
+                        in2_bits: 8,
+                        out_bits: 8,
+                        pos: 0,
+                        kv_mask: false,
+                    }));
+                    let h8d =
+                        Tensor::intern(&mut tensors, &format!("h8d{li}"), m, *ffn, 8, Domain::A8);
+                    ops.push(PrimOp::Vec(scale_shift_op(h8c, h8d, m, *ffn, 0)));
+                    h8d
+                } else {
+                    h8
+                };
+                // Y = down_in·W_down (m×d×ffn), quantized to the Int8 output.
+                ops.push(PrimOp::MatMul(MatMul {
+                    a: down_in,
+                    b: wd,
+                    c: y32,
+                    m,
+                    n: *d,
+                    k: *ffn,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: *weight,
+                    zero_acc: true,
+                }));
+                ops.push(PrimOp::Vec(scale_shift_op(
+                    y32,
+                    y8,
+                    m,
+                    *d,
+                    fp::shift_to_bits(*ffn, 8),
+                )));
+                (y8, Some(*ffn))
+            }
             LayerSpec::RoPE {
                 m,
                 d,
@@ -3719,6 +3887,142 @@ mod tests {
         }
         // shift = shift_to_bits(16, 8): range 16*16129 = 258064 -> 19 bits -> 11
         assert_eq!(fp::shift_to_bits(16, 8), 11);
+    }
+
+    /// `BitNetFFN` (sub_norm) lowers to the SwiGLU layer's 7-op chain, then
+    /// the ffn_sub_norm (Extend to Int8-in-C, in-place RmsNorm, in-place
+    /// `Conv1D(K=1)` with the `1 x ffn` raw-Int8 weight `ws{li}`, shift-0
+    /// ScaleShift back to A), then the down matmul + its quantizing
+    /// ScaleShift: 13 ops.
+    #[test]
+    fn bitnet_ffn_lowering_with_sub_norm() {
+        let p = lower(
+            &graph(vec![LayerSpec::BitNetFFN {
+                m: 8,
+                d: 8,
+                ffn: 8,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                sub_norm: true,
+            }]),
+            &cfg(),
+        )
+        .expect("lowers");
+        assert_eq!(p.ops().len(), 13);
+        // The gate/up chain (the SwiGLU layer's ops).
+        assert_eq!(vec_kind(&p, 1), VecKind::ScaleShift);
+        assert_eq!(vec_kind(&p, 2), VecKind::Extend);
+        assert_eq!(vec_kind(&p, 3), VecKind::Silu);
+        assert_eq!(vec_kind(&p, 5), VecKind::ScaleShift);
+        match p.ops()[6] {
+            PrimOp::Vec(v) => {
+                assert_eq!(v.kind, VecKind::SwiGLU);
+                assert_eq!(v.in2, v.out, "SwiGLU overwrites its up operand");
+                assert_eq!(v.in2_bits, 8);
+                assert_eq!(p.tensors[v.in1 as usize].bits, 16, "gate is Int16-in-C");
+            }
+            _ => panic!("expected swiglu at op 6"),
+        }
+        // The sub-norm chain: Extend (A8 -> C8), RmsNorm + Conv1D in place
+        // on the same C region, ScaleShift(0) back to A.
+        assert_eq!(vec_kind(&p, 7), VecKind::Extend);
+        match p.ops()[8] {
+            PrimOp::Vec(v) => {
+                assert_eq!(v.kind, VecKind::RmsNorm);
+                assert_eq!(v.in1, v.out, "RmsNorm is in place");
+            }
+            _ => panic!("expected rmsnorm at op 8"),
+        }
+        let conv = match p.ops()[9] {
+            PrimOp::Vec(v) => v,
+            _ => panic!("expected conv1d at op 9"),
+        };
+        assert_eq!(conv.kind, VecKind::Conv1D);
+        assert_eq!(conv.in1, conv.out, "Conv1D is in place");
+        assert_eq!(conv.shift, 1, "K = 1: a pure per-column scale");
+        let ws = &p.tensors[conv.in2 as usize];
+        assert_eq!(ws.domain, Domain::W);
+        assert_eq!((ws.rows, ws.cols), (1, 8), "the sub-norm weight is 1 x ffn");
+        assert_eq!(ws.bits, 8, "the Conv1D weight path is raw Int8");
+        assert_eq!(
+            ws.name, "ws0",
+            "the sub-norm weight is interned as ws{{li}}"
+        );
+        match p.ops()[10] {
+            PrimOp::Vec(v) => {
+                assert_eq!(v.kind, VecKind::ScaleShift);
+                assert_eq!(v.shift, 0, "the shift-0 ScaleShift is the Int8 clamp");
+            }
+            _ => panic!("expected scale_shift at op 10"),
+        }
+        // The three matmuls: gate (n = ffn, k = d), up (n = ffn, k = d),
+        // down (n = d, k = ffn — it reduces over the hidden).
+        let mms: Vec<(u32, u32, u32)> = p
+            .ops()
+            .iter()
+            .filter_map(|op| match op {
+                PrimOp::MatMul(mm) => Some((mm.n, mm.k, mm.b)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mms,
+            vec![(8, 8, 1), (8, 8, 2), (8, 8, 3)],
+            "gate/up (n=ffn, k=d) then down (n=d, k=ffn)"
+        );
+        // The final ScaleShift produces the output (the sub-norm tensors are
+        // interned after y8, so the output is not the last tensor).
+        let y8 = p.output();
+        match p.ops()[12] {
+            PrimOp::Vec(v) => assert_eq!(v.out, y8, "the final SS produces the output"),
+            _ => panic!("expected scale_shift at op 12"),
+        }
+    }
+
+    /// Without the sub-norm the down matmul reads the SwiGLU product
+    /// (Int8-in-A) directly: 9 ops, no RmsNorm/Conv1D, and no `ws{li}`
+    /// weight tensor.
+    #[test]
+    fn bitnet_ffn_lowering_no_sub_norm() {
+        let p = lower(
+            &graph(vec![LayerSpec::BitNetFFN {
+                m: 8,
+                d: 8,
+                ffn: 8,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                sub_norm: false,
+            }]),
+            &cfg(),
+        )
+        .expect("lowers");
+        assert_eq!(p.ops().len(), 9);
+        assert!(
+            !p.ops().iter().any(|op| matches!(
+                op,
+                PrimOp::Vec(v) if v.kind == VecKind::RmsNorm || v.kind == VecKind::Conv1D
+            )),
+            "no sub-norm ops"
+        );
+        assert!(
+            !p.tensors.iter().any(|t| t.name == "ws0"),
+            "no sub-norm weight tensor"
+        );
+        // The down matmul (op 7) reads the SwiGLU output (the op-6 out, the
+        // up operand overwritten in place).
+        let swi_out = match p.ops()[6] {
+            PrimOp::Vec(v) => v.out,
+            _ => panic!("expected swiglu at op 6"),
+        };
+        match p.ops()[7] {
+            PrimOp::MatMul(mm) => {
+                assert_eq!(mm.a, swi_out, "the down matmul reads the SwiGLU product");
+                assert_eq!((mm.n, mm.k), (8, 8), "down: n = d, k = ffn");
+            }
+            _ => panic!("expected matmul at op 7"),
+        }
+        // The output is the last tensor (nothing is interned after y8).
+        assert_eq!(p.output(), p.tensors.len() as u32 - 1);
     }
 
     #[test]

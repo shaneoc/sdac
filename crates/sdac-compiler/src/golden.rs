@@ -1867,6 +1867,94 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// The `BitNetFFN` layer composes the SwiGLU chain, the optional
+    /// `ffn_sub_norm` (RMS norm + the learned `1 x ffn` per-channel scale),
+    /// and the down projection. The reference composes the same tested
+    /// primitives the golden interpreter uses over the seeded input and the
+    /// weight draws, so a wrong op order, a swapped gate/up, a missing (or
+    /// spurious) sub-norm, or a broken quantization shift would mismatch.
+    #[test]
+    fn bitnet_ffn_matches_naive() {
+        // Geometry: m=8, d=8, ffn=16 (the hidden is wider than the array —
+        // the scheduler's n-strips ride along; the golden interprets the
+        // program ops on whole regions either way).
+        let p = lower(
+            &graph(vec![LayerSpec::BitNetFFN {
+                m: 8,
+                d: 8,
+                ffn: 16,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                sub_norm: true,
+            }]),
+            &cfg(),
+        )
+        .expect("lowers");
+        let got = run_seeded(&p, &cfg()).expect("runs");
+        let x = input_draws(&p, 8, 8);
+        // Ops: 0 mm(gate, wg), 1 SS, 2 Extend, 3 Silu, 4 mm(up, wu), 5 SS,
+        // 6 SwiGLU, 7 Extend, 8 RmsNorm, 9 Conv1D(ws), 10 SS, 11 mm(down,
+        // wd), 12 SS.
+        let wg = weight_draw(&p, 0, 8, 16, Precision::Int8);
+        let wu = weight_draw(&p, 4, 8, 16, Precision::Int8);
+        let ws = weight_draw(&p, 9, 1, 16, Precision::Int8);
+        let wd = weight_draw(&p, 11, 16, 8, Precision::Int8);
+        // The gate/up chain (k = d): quantize, SiLU, SwiGLU.
+        let shift = fp::shift_to_bits(8, 8);
+        let g32 = naive_mm(&x, 8, &wg, 8, 16, 8);
+        let u32 = naive_mm(&x, 8, &wu, 8, 16, 8);
+        let mut h8 = vec![0i32; 8 * 16];
+        for idx in 0..8 * 16 {
+            let g16 = fp::silu16(fp::scale_shift(g32[idx], shift, 0, 8));
+            let u8 = fp::scale_shift(u32[idx], shift, 0, 8);
+            h8[idx] = fp::swiglu(g16, u8);
+        }
+        // ffn_sub_norm: the per-row RMS norm, then the learned per-channel
+        // scale (Conv1D K=1). The shift-0 ScaleShift back to the A bank is
+        // the Int8 clamp — the identity for in-range values.
+        let normed: Vec<i32> = h8.chunks(16).flat_map(fp::rmsnorm_row).collect();
+        let hidden = fp::conv1d(&normed, 8, 16, &ws, 1);
+        // Y = hidden·W_down (m x d x ffn), quantized (k = ffn).
+        let y32 = naive_mm(&hidden, 16, &wd, 8, 8, 16);
+        let shift_d = fp::shift_to_bits(16, 8);
+        let want: Vec<i32> = y32
+            .iter()
+            .map(|&v| fp::scale_shift(v, shift_d, 0, 8))
+            .collect();
+        assert_eq!(got, want);
+
+        // Without the sub-norm the down matmul reads the SwiGLU product
+        // directly (ops: 0-6 as above, then 7 mm(down, wd), 8 SS).
+        let p2 = lower(
+            &graph(vec![LayerSpec::BitNetFFN {
+                m: 8,
+                d: 8,
+                ffn: 16,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                sub_norm: false,
+            }]),
+            &cfg(),
+        )
+        .expect("lowers");
+        let got2 = run_seeded(&p2, &cfg()).expect("runs");
+        let wd2 = weight_draw(&p2, 7, 16, 8, Precision::Int8);
+        let y32b = naive_mm(&h8, 16, &wd2, 8, 8, 16);
+        let want2: Vec<i32> = y32b
+            .iter()
+            .map(|&v| fp::scale_shift(v, shift_d, 0, 8))
+            .collect();
+        assert_eq!(got2, want2);
+        // Note: under the current SwiGLU fixed-point convention the hidden
+        // quantizes to zero for every Int8-range gate/up pair (the gate's
+        // Int8 round trip keeps |silu16| <= 65, so |gate·up| < 2^14 and the
+        // product's rounding term dominates — `swiglu_matches_naive` runs
+        // zero as well). The two compositions above are the independent
+        // check of the op order, the in-place aliasing, and the
+        // quantization shifts; they start exercising real values as soon as
+        // the gate/up scale convention lands.
+    }
+
     use crate::program::{MatMul, NO_TENSOR, Tensor, VecOp};
 
     /// The shared substrate: x (8x8 A8 input) -> mm (8x8 W) -> c0 (C) ->

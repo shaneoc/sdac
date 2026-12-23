@@ -110,6 +110,15 @@ pub enum LayerSpec {
     // Squared-ReLU FFN (BitNet-style): H = relu2(X·W_up) (k x n weights),
     // Y = H·W_down (n x k); in: m x k, out: m x k (residual-friendly).
     Relu2FFN { m: u32, n: u32, k: u32, weight: Precision, act: Precision },
+    // Gated feed-forward (the reference engines' SiLU FFN):
+    // h = silu(X·W_gate) ⊙ (X·W_up) with W_gate/W_up (d x ffn), then
+    // Y = h·W_down with W_down (ffn x d); in: m x d, out: m x d
+    // (residual-friendly), ffn independent of d. With sub_norm the hidden
+    // is normalized between the gate product and the down projection
+    // (h = rmsnorm(h) ⊙ w_sub, the reference ffn_sub_norm — a 1 x ffn
+    // raw-Int8 Conv1D(K=1) operand, vec-consumed, never the array
+    // precision).
+    BitNetFFN { m: u32, d: u32, ffn: u32, weight: Precision, act: Precision, sub_norm: bool },
     // Standalone RoPE over the m x d activation (`d_head = d / heads`):
     // each head's pairs (2i, 2i+1) with 2i < rope_dim rotate at position
     // row + pos_offset.
@@ -1641,6 +1650,19 @@ evictions). In-place ops use `out == in1`. Lowerings:
   next matmul), `Y32 = h8·W_down` (m×k×n), and the final quantizing
   `ScaleShift(shift_to_bits(n,8))` -> the m×k `y8` output (the
   residual-friendly m×k shape).
+- `BitNetFFN{m,d,ffn,sub_norm}` (gated SiLU FFN; in: m×d, out: m×d) ->
+  the `SwiGLU` layer's 7-op gate/up chain (`G32 = X·W_gate`,
+  `ScaleShift` -> Int8 `g8`, `Extend` g8 -> Int16-in-C `g16`, in-place
+  `Silu`, `U32 = X·W_up`, `ScaleShift` -> Int8 `h8`, `SwiGLU(g16, h8)`
+  overwriting `h8`), then — with `sub_norm` — the `ffn_sub_norm` chain
+  (`Extend` h8 -> Int8-in-C `h8c`, in-place `RmsNorm`, in-place
+  `Conv1D(K=1)` with the `1 x ffn` raw-Int8 weight `ws{li}` (shift 1),
+  `ScaleShift(0)` back to the A bank `h8d`), then the down projection
+  `Y32 = down_in·W_down` (m×d×ffn) and the final quantizing
+  `ScaleShift(shift_to_bits(ffn,8))` -> the m×d `y8` output. Without
+  `sub_norm` the down matmul reads the SwiGLU product `h8` directly
+  (9 ops, no `ws{li}` tensor). The gate/up/down weights are
+  `wg{li}`/`wu{li}`/`wd{li}`.
 - `RoPE{m,d,heads,rope_dim,pos_offset}` (standalone; in: m×d A8) ->
   **one head loop** (`Loop { count: heads, streams: [(a, row_advance 0,
   col_advance d_h), weight_off_step: 0, body ]`): the body is a single
@@ -2376,12 +2398,15 @@ requantized per-tensor (absmax), transposed from the GGUF's
 `[in_features, out_features]` orientation into the program's
 `(rows = k, cols = n)` row-major layout, and packed at the plan's block
 addresses (HeadSliced tensors split into their per-head blocks); tensors
-absent from the file keep their seeded draws. (The one exception is an
-`RmsNormW` layer's `1 x n` norm weight: the GGUF stores it as the 1-D
-`[n]` vector, which stages into the `1 x n` `Conv1D(K=1)` operand
-as-is — a single row needs no transpose. The graph carries `RmsNormW`
-only for the norm sites whose `*_norm.weight` the file has, so a model
-without norm weights compiles exactly as before.) The container format is
+absent from the file keep their seeded draws. (The one exception is a
+learned per-channel norm vector — an `RmsNormW` layer's `1 x n` weight, or
+a `BitNetFFN` sub-norm's `1 x ffn` `ws` weight (`ffn_sub_norm`)): the GGUF
+stores these as the 1-D `[n]` vector, which stages into the `1 x n`
+`Conv1D(K=1)` operand as-is — a single row needs no transpose. The graph
+carries `RmsNormW` only for the norm sites whose `*_norm.weight` the file
+has (and `BitNetFFN.sub_norm` only when `ffn_sub_norm.weight` is present),
+so a model without those weights compiles exactly as before.) The container
+format is
 unchanged. The `Program` is **not** stored (it is a pure function of the
 graph): the
 loader recomputes it via `lowering::lower_dispatch` — the single-pass
@@ -2475,6 +2500,10 @@ dma_bytes: MatMul n_tiles·m·k + m_tiles·k·packed_row_bytes(n, weight) + 4·m
            Relu2FFN m·k + k·packed_row_bytes(n, weight)
                + n·packed_row_bytes(k, weight) + m·k;
                # X, W_up + W_down (packed), Y
+           BitNetFFN m·d + 2·d·packed_row_bytes(ffn, weight)
+               + ffn·packed_row_bytes(d, weight) + m·d (+ ffn if sub_norm)
+               # X, W_gate + W_up (packed), W_down (packed), Y, and the
+               # 1 x ffn raw-Int8 sub-norm weight when sub_norm
            RmsNorm/L2Norm/Softmax 0  (in-chip re-pack traffic is not counted)
            RoPE/Residual* 0  (in-bank passes)
 dma      = max(⌈dma_bytes/(bus/8)⌉, ⌈dma_bytes/offchip_bytes_per_cycle⌉)
@@ -2502,6 +2531,11 @@ as the fast path — the per-row FS/FN expansion is the scheduler's and
 its cost rides the compute term: `3` per query row per KV tile for
 FlashSoftmax, `34` per query row for FlashNormalize); Relu2FFN:
 `3·sub_u + 3·sub_d + 5` (the two matmuls + the Relu2/SS chain);
+BitNetFFN: `6·sub_u + 3·sub_d + 5` (+ `4` with `sub_norm`) — `sub_u` the
+gate/up tile count and `sub_d` the down tile count (the two input
+projections + the down projection at `3·sub` each), the SwiGLU pipe
+chain (quantize/Extend/SiLU/quantize/SwiGLU + the final SS), and the
+sub-norm chain (Extend/RmsNorm/Conv1D/SS = `4`);
 GatedDeltaNet: `heads·(9·psub + 6 + 4 + 16·m + 2 + 3·wsub) + y_c_nops + 1`
 (the three projection matmuls at `3·psub` each — `9·psub`, the six
 quantization/normalization chain uops, the loop prelude: three stream
@@ -2596,7 +2630,10 @@ some tensors are absent). The mapping: each block's `wq/wk/wv/wo` <-
 `attn_qkv.weight`, split along the output dimension into q | k | v, and
 `attn_out.weight`); `Relu2FFN`'s `wu/wd` <- `ffn_up.weight` (fallback
 `ffn_gate.weight`) + `ffn_down.weight`; `SwiGLU`'s `wg/wu` <-
-`ffn_gate.weight` + `ffn_up.weight`; the block index `i` counts attention
+`ffn_gate.weight` + `ffn_up.weight`; `BitNetFFN`'s `wg/wu/wd` <-
+`ffn_{gate,up,down}.weight` (plus `ws` <- `ffn_sub_norm.weight` when the
+layer carries the sub-norm — the 1-D `[n_ff]` vector, staged as the
+raw-Int8 `Conv1D(K=1)` operand); the block index `i` counts attention
 and FFN weight layers in graph order. GGUF projection weights are stored
 as `dims = [in_features, out_features]` with `in_features` fastest (the
 llama.cpp convention — `ir::gguf` stays format-faithful and returns the

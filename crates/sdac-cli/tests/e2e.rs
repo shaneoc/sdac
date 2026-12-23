@@ -315,11 +315,11 @@ fn design_compile_verify_gguf_model() {
     assert!(bin.exists(), "the bundle was written");
     let cstdout = String::from_utf8_lossy(&c.stdout);
     assert!(
-        cstdout.contains("staged 0/6 weight tensors from the GGUF"),
+        cstdout.contains("staged 0/7 weight tensors from the GGUF"),
         "the metadata-only GGUF stages nothing: {cstdout}"
     );
     assert!(
-        cstdout.contains("kept seeded draws for: wq2, wk2, wv2, wo2, wu6, wd6"),
+        cstdout.contains("kept seeded draws for: wq2, wk2, wv2, wo2, wg6, wu6, wd6"),
         "the fallback list is echoed: {cstdout}"
     );
 
@@ -401,6 +401,13 @@ fn design_compile_verify_serve_gguf_real_weights() {
     )
     .expect("attn_output");
     b.add_tensor_quantized(
+        "blk.0.ffn_gate.weight",
+        &[16, 32],
+        GgmlType::Q8_0,
+        &weights(512, 7),
+    )
+    .expect("ffn_gate");
+    b.add_tensor_quantized(
         "blk.0.ffn_up.weight",
         &[16, 32],
         GgmlType::Q8_0,
@@ -465,7 +472,7 @@ fn design_compile_verify_serve_gguf_real_weights() {
         String::from_utf8_lossy(&c.stderr)
     );
     assert!(
-        cstdout.contains("staged 6/6 weight tensors from the GGUF"),
+        cstdout.contains("staged 7/7 weight tensors from the GGUF"),
         "every weight tensor stages: {cstdout}"
     );
 
@@ -573,6 +580,7 @@ fn design_compile_verify_serve_gguf_bitnet_ternary() {
         ("blk.0.attn_k.weight", [16, 8], 128, 2),
         ("blk.0.attn_v.weight", [16, 8], 128, 3),
         ("blk.0.attn_output.weight", [16, 16], 256, 4),
+        ("blk.0.ffn_gate.weight", [16, 32], 512, 7),
         ("blk.0.ffn_up.weight", [16, 32], 512, 5),
         ("blk.0.ffn_down.weight", [32, 16], 512, 6),
     ] {
@@ -582,21 +590,23 @@ fn design_compile_verify_serve_gguf_bitnet_ternary() {
     // The learned per-channel norm weights (F32, the 1-D [n_embd] convention
     // the reference engines use): the extracted graph carries RmsNormW for
     // both, and they stage as the raw-Int8 operands of the Conv1D(K=1)
-    // per-channel scale.
-    for (name, salt) in [
-        ("blk.0.attn_norm.weight", 11u32),
-        ("blk.0.ffn_norm.weight", 12u32),
+    // per-channel scale. The block's `ffn_sub_norm.weight` ([n_ff]) does
+    // the same for the FFN's hidden sub-norm.
+    for (name, n, salt) in [
+        ("blk.0.attn_norm.weight", 16u32, 11u32),
+        ("blk.0.ffn_norm.weight", 16, 12),
+        ("blk.0.ffn_sub_norm.weight", 32, 13),
     ] {
-        let vals: Vec<f32> = (0..16)
+        let vals: Vec<f32> = (0..n)
             .map(|i| {
-                let h = (i as u32)
+                let h = i
                     .wrapping_mul(2654435761)
                     .wrapping_add(salt)
                     .rotate_left(13);
                 ((h % 251) as f32 - 125.0) / 64.0
             })
             .collect();
-        b.add_tensor_quantized(name, &[16], GgmlType::F32, &vals)
+        b.add_tensor_quantized(name, &[n], GgmlType::F32, &vals)
             .expect("norm tensor");
     }
     let gguf = dir.join("bitnet.gguf");
@@ -650,7 +660,7 @@ fn design_compile_verify_serve_gguf_bitnet_ternary() {
         String::from_utf8_lossy(&c.stderr)
     );
     assert!(
-        cstdout.contains("staged 8/8 weight tensors from the GGUF"),
+        cstdout.contains("staged 10/10 weight tensors from the GGUF"),
         "every ternary weight tensor + norm weight stages: {cstdout}"
     );
 

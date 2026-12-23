@@ -441,11 +441,13 @@ struct GgufWeights {
 /// and `attn_out.weight` fallbacks); each Relu2FFN's `wu{li}` <-
 /// `ffn_up.weight` (fallback `ffn_gate.weight`) and `wd{li}` <-
 /// `ffn_down.weight`; each SwiGLU's `wg{li}` <- `ffn_gate.weight` and
-/// `wu{li}` <- `ffn_up.weight`; each RmsNormW's `wn{li}` <- the preceding
-/// layer's block norm (`attn_norm.weight` before an attention, `ffn_norm.weight`
-/// before an FFN). The block index `i` counts attention and
-/// FFN weight layers in graph order (in the reference block layouts both
-/// equal the `blk.{i}.*` block index).
+/// `wu{li}` <- `ffn_up.weight`; each BitNetFFN's `wg/wu/wd{li}` <-
+/// `ffn_{gate,up,down}.weight` (plus `ws{li}` <- `ffn_sub_norm.weight`
+/// when the layer carries the sub-norm); each RmsNormW's `wn{li}` <- the
+/// preceding layer's block norm (`attn_norm.weight` before an attention,
+/// `ffn_norm.weight` before an FFN). The block index `i` counts attention
+/// and FFN weight layers in graph order (in the reference block layouts
+/// both equal the `blk.{i}.*` block index).
 fn gguf_weight_mapping(graph: &ModelGraph, program: &Program) -> Result<Vec<StageSpec>> {
     let find = |name: &str| -> Result<u32> {
         program
@@ -522,6 +524,33 @@ fn gguf_weight_mapping(graph: &ModelGraph, program: &Program) -> Result<Vec<Stag
                 });
                 i_ffn += 1;
             }
+            LayerSpec::BitNetFFN { sub_norm, .. } => {
+                let b = i_ffn;
+                out.push(StageSpec {
+                    tensor: find(&format!("wg{li}"))?,
+                    candidates: vec![GgufSource::Plain(format!("blk.{b}.ffn_gate.weight"))],
+                });
+                out.push(StageSpec {
+                    tensor: find(&format!("wu{li}"))?,
+                    candidates: vec![GgufSource::Plain(format!("blk.{b}.ffn_up.weight"))],
+                });
+                out.push(StageSpec {
+                    tensor: find(&format!("wd{li}"))?,
+                    candidates: vec![GgufSource::Plain(format!("blk.{b}.ffn_down.weight"))],
+                });
+                if *sub_norm {
+                    // The `ffn_sub_norm` learned scale: the same 1-D vector
+                    // convention as the block norms (a `1 x ffn` raw-Int8
+                    // Conv1D(K=1) operand, no transpose).
+                    out.push(StageSpec {
+                        tensor: find(&format!("ws{li}"))?,
+                        candidates: vec![GgufSource::Vec {
+                            name: format!("blk.{b}.ffn_sub_norm.weight"),
+                        }],
+                    });
+                }
+                i_ffn += 1;
+            }
             LayerSpec::RmsNormW { .. } => {
                 // The norm weight belongs to the block of the weight layer it
                 // precedes: a norm before an attention (or GDN) is `attn_norm`,
@@ -532,7 +561,9 @@ fn gguf_weight_mapping(graph: &ModelGraph, program: &Program) -> Result<Vec<Stag
                     LayerSpec::FusedAttention { .. } | LayerSpec::GatedDeltaNet { .. } => {
                         Some(true)
                     }
-                    LayerSpec::Relu2FFN { .. } | LayerSpec::SwiGLU { .. } => Some(false),
+                    LayerSpec::Relu2FFN { .. }
+                    | LayerSpec::SwiGLU { .. }
+                    | LayerSpec::BitNetFFN { .. } => Some(false),
                     _ => None,
                 });
                 let (b, suffix) = match next_is_attn {

@@ -240,6 +240,23 @@ pub enum LayerSpec {
         weight: Precision,
         act: Precision,
     },
+    /// Gated feed-forward (the reference engines' SiLU FFN):
+    /// `h = silu(X·W_gate) ⊙ (X·W_up)` with `W_gate`/`W_up` (d×ffn), then
+    /// `Y = h·W_down` with `W_down` (ffn×d). Input m×d, output m×d
+    /// (residual-friendly); `ffn` is the hidden width (independent of `d`).
+    /// `weight` (gate/up/down) may be `Ternary`. With `sub_norm`, the hidden
+    /// is normalized between the gate product and the down projection —
+    /// `h = rmsnorm(h) ⊙ w_sub` (the reference `ffn_sub_norm`), the learned
+    /// per-channel scale being a `1 x ffn` raw-Int8 `Conv1D(K=1)` operand
+    /// (vec-consumed, never the PE-array precision).
+    BitNetFFN {
+        m: u32,
+        d: u32,
+        ffn: u32,
+        weight: Precision,
+        act: Precision,
+        sub_norm: bool,
+    },
     /// Standalone rotary position embedding over the `heads` heads of the
     /// m×d activation (d_head = d / heads): each head's adjacent pairs
     /// (2i, 2i+1) with 2i < `rope_dim` are rotated by the position angle
@@ -296,6 +313,7 @@ impl LayerSpec {
             LayerSpec::SwiGLU { m, n, .. } => (*m, 2 * n),
             LayerSpec::Softmax { m, n } => (*m, *n),
             LayerSpec::Relu2FFN { m, k, .. } => (*m, *k),
+            LayerSpec::BitNetFFN { m, d, .. } => (*m, *d),
             LayerSpec::RoPE { m, d, .. } => (*m, *d),
             LayerSpec::ResidualSave { .. } | LayerSpec::ResidualAdd { .. } => (0, 0),
         }
@@ -313,6 +331,7 @@ impl LayerSpec {
             LayerSpec::SwiGLU { m, n, .. } => (*m, *n),
             LayerSpec::Softmax { m, n } => (*m, *n),
             LayerSpec::Relu2FFN { m, k, .. } => (*m, *k),
+            LayerSpec::BitNetFFN { m, d, .. } => (*m, *d),
             LayerSpec::RoPE { m, d, .. } => (*m, *d),
             LayerSpec::ResidualSave { .. } | LayerSpec::ResidualAdd { .. } => (0, 0),
         }
@@ -353,6 +372,11 @@ impl LayerSpec {
             LayerSpec::Relu2FFN { m, n, k, .. } => {
                 let (m, n, k) = (u64::from(*m), u64::from(*n), u64::from(*k));
                 2 * m * n * k
+            }
+            LayerSpec::BitNetFFN { m, d, ffn, .. } => {
+                // gate + up + down, each m·d·ffn.
+                let (m, d, ffn) = (u64::from(*m), u64::from(*d), u64::from(*ffn));
+                3 * m * d * ffn
             }
             _ => 0,
         }
@@ -462,6 +486,13 @@ impl LayerSpec {
                 check_act(*act)?;
                 Ok(())
             }
+            LayerSpec::BitNetFFN { m, d, ffn, act, .. } => {
+                check("m", *m)?;
+                check("d", *d)?;
+                check("ffn", *ffn)?;
+                check_act(*act)?;
+                Ok(())
+            }
             LayerSpec::RoPE {
                 m,
                 d,
@@ -501,6 +532,7 @@ impl LayerSpec {
             LayerSpec::SwiGLU { .. } => "SwiGLU",
             LayerSpec::Softmax { .. } => "Softmax",
             LayerSpec::Relu2FFN { .. } => "Relu2FFN",
+            LayerSpec::BitNetFFN { .. } => "BitNetFFN",
             LayerSpec::RoPE { .. } => "RoPE",
             LayerSpec::ResidualSave { .. } => "ResidualSave",
             LayerSpec::ResidualAdd { .. } => "ResidualAdd",
@@ -1115,6 +1147,47 @@ seed = 1
             heads: 4,
             rope_dim: 20,
             pos_offset: 5,
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn bitnet_ffn_layer() {
+        let ffn = LayerSpec::BitNetFFN {
+            m: 32,
+            d: 64,
+            ffn: 128,
+            weight: Precision::Ternary,
+            act: Precision::Int8,
+            sub_norm: true,
+        };
+        ffn.validate().expect("valid");
+        // Residual-friendly: input = output = m x d (the hidden width is
+        // internal).
+        assert_eq!(ffn.input_shape(), (32, 64));
+        assert_eq!(ffn.output_shape(), (32, 64));
+        // gate + up + down, each m·d·ffn.
+        assert_eq!(ffn.mac_count(), 3 * 32 * 64 * 128);
+        // The sub-norm flag does not change the shape (the `1 x ffn` weight
+        // is a vec-consumed operand).
+        let plain = LayerSpec::BitNetFFN {
+            m: 32,
+            d: 64,
+            ffn: 128,
+            weight: Precision::Ternary,
+            act: Precision::Int8,
+            sub_norm: false,
+        };
+        assert_eq!(plain.input_shape(), ffn.input_shape());
+        assert_eq!(plain.output_shape(), ffn.output_shape());
+        // A zero hidden width is rejected.
+        let bad = LayerSpec::BitNetFFN {
+            m: 32,
+            d: 64,
+            ffn: 0,
+            weight: Precision::Ternary,
+            act: Precision::Int8,
+            sub_norm: false,
         };
         assert!(bad.validate().is_err());
     }

@@ -97,7 +97,7 @@ fn set_meta(b: &mut GgufBuilder) {
     b.set_kv("llama.attention.head_count_kv", MetadataValue::U32(2));
 }
 
-/// The six projection weights of the synthetic one-block model
+/// The seven projection weights of the synthetic one-block model
 /// (d=16, 4 heads, kv_heads=2, ffn=32), in the real (in, out)-oriented
 /// llama.cpp layout.
 fn add_synth_proj_tensors(b: &mut GgufBuilder) {
@@ -130,6 +130,13 @@ fn add_synth_proj_tensors(b: &mut GgufBuilder) {
         &tq2_values(),
     )
     .expect("attn_output");
+    b.add_tensor_quantized(
+        "blk.0.ffn_gate.weight",
+        &[16, 32],
+        GgmlType::Q8_0,
+        &weights(512, 7),
+    )
+    .expect("ffn_gate");
     b.add_tensor_quantized(
         "blk.0.ffn_up.weight",
         &[16, 32],
@@ -181,7 +188,9 @@ fn synth_gguf_with_norms() -> GgufFile {
 }
 
 /// The same one-block model, but every weight matrix is the BitNet fork's
-/// ternary type 36 (BitNetI2S) with values in {-s, 0, +s}.
+/// ternary type 36 (BitNetI2S) with values in {-s, 0, +s} — plus the
+/// block's learned `ffn_sub_norm.weight` (F32, the 1-D `[n_ff]` convention
+/// the reference engines use), so the extracted FFN carries the sub-norm.
 fn synth_gguf_bitnet() -> GgufFile {
     let s = 1.5f32;
     let mut b = GgufBuilder::new();
@@ -193,6 +202,7 @@ fn synth_gguf_bitnet() -> GgufFile {
         ("blk.0.attn_k.weight", [16, 8], 128, 2),
         ("blk.0.attn_v.weight", [16, 8], 128, 3),
         ("blk.0.attn_output.weight", [16, 16], 256, 4),
+        ("blk.0.ffn_gate.weight", [16, 32], 512, 7),
         ("blk.0.ffn_up.weight", [16, 32], 512, 5),
         ("blk.0.ffn_down.weight", [32, 16], 512, 6),
     ] {
@@ -204,6 +214,13 @@ fn synth_gguf_bitnet() -> GgufFile {
         )
         .expect("tensor");
     }
+    b.add_tensor_quantized(
+        "blk.0.ffn_sub_norm.weight",
+        &[32],
+        GgmlType::F32,
+        &weights(32, 8),
+    )
+    .expect("ffn_sub_norm");
     GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses")
 }
 
@@ -250,8 +267,8 @@ fn gguf_weights_stage_bit_exact() {
     let gguf = synth_gguf();
     let graph = gguf.extract_model_graph(8).expect("graph");
     let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
-    assert_eq!(report.staged, 6, "all six weight tensors stage");
-    assert_eq!(report.total, 6);
+    assert_eq!(report.staged, 7, "all seven weight tensors stage");
+    assert_eq!(report.total, 7);
     assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
 
     let program = &bundle.program;
@@ -327,8 +344,10 @@ fn gguf_weights_stage_bit_exact() {
         );
     }
 
-    // wu6/wd6: Dense (the FFN up/down projections), whole-tensor pack.
+    // wg6/wu6/wd6: Dense (the FFN gate/up/down projections), whole-tensor
+    // pack.
     for (name, gguf_name, rows, cols) in [
+        ("wg6", "blk.0.ffn_gate.weight", 16u32, 32u32),
         ("wu6", "blk.0.ffn_up.weight", 16u32, 32u32),
         ("wd6", "blk.0.ffn_down.weight", 32u32, 16u32),
     ] {
@@ -376,8 +395,8 @@ fn gguf_norm_weights_stage_bit_exact() {
     assert_eq!(weighted, 2, "attn_norm + ffn_norm are weighted");
 
     let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
-    assert_eq!(report.staged, 8, "6 projections + 2 norm weights stage");
-    assert_eq!(report.total, 8);
+    assert_eq!(report.staged, 9, "7 projections + 2 norm weights stage");
+    assert_eq!(report.total, 9);
     assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
 
     // wn1 = attn_norm (the norm before the attention), wn5 = ffn_norm (the
@@ -508,9 +527,18 @@ fn gguf_bitnet_i2_s_ternary_stages_bit_exact() {
     let gguf = synth_gguf_bitnet();
     let graph = gguf.extract_model_graph(8).expect("graph");
     let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
-    assert_eq!(report.staged, 6, "all six weight tensors stage");
-    assert_eq!(report.total, 6);
+    assert_eq!(report.staged, 8, "7 ternary + the sub-norm weight stage");
+    assert_eq!(report.total, 8);
     assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+    // The block carries `ffn_sub_norm.weight`, so the FFN carries the
+    // sub-norm (the hidden is normalized before the down projection).
+    assert!(
+        graph.layers.iter().any(|l| matches!(
+            l,
+            sdac_ir::model::LayerSpec::BitNetFFN { sub_norm: true, .. }
+        )),
+        "the FFN carries the sub-norm"
+    );
 
     // Head-sliced projections: Q/K/V column-sliced per head, the output
     // projection row-sliced.
@@ -559,8 +587,34 @@ fn gguf_bitnet_i2_s_ternary_stages_bit_exact() {
         false,
     );
     // Dense FFN projections.
+    assert_dense_staged(&bundle, &gguf, "wg6", "blk.0.ffn_gate.weight", 16, 32);
     assert_dense_staged(&bundle, &gguf, "wu6", "blk.0.ffn_up.weight", 16, 32);
     assert_dense_staged(&bundle, &gguf, "wd6", "blk.0.ffn_down.weight", 32, 16);
+
+    // ws6 = the `ffn_sub_norm.weight` learned scale: the 1-D [n_ff] vector
+    // requantizes to Int8 and lands as the raw bytes of the 1 x ffn
+    // Conv1D(K=1) operand (a Dense region, no transpose — like the block
+    // norm weights').
+    {
+        let t = tensor(&bundle.program, "ws6");
+        assert_eq!(
+            (t.rows, t.cols),
+            (1, 32),
+            "ws6 is a 1 x ffn sub-norm weight"
+        );
+        let region = bundle.plan.region(t.id).expect("region");
+        let deq = gguf
+            .dequantize_named("blk.0.ffn_sub_norm.weight")
+            .expect("dequantizes")
+            .expect("tensor present");
+        let want = packed(1, 32, &requantize(&deq, Precision::Int8));
+        let base = region.ext_addr as usize;
+        assert_eq!(
+            &bundle.ext_image[base..base + want.len()],
+            &want[..],
+            "ws6 <- blk.0.ffn_sub_norm.weight"
+        );
+    }
 
     // The image-backed golden runs on the staged image, and the staged
     // ternary weights change the output (vs the seeded draws).
@@ -586,8 +640,8 @@ fn gguf_metadata_only_keeps_seeded_draws() {
 
     let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
     assert_eq!(report.staged, 0);
-    assert_eq!(report.total, 6);
-    assert_eq!(report.fallbacks.len(), 6, "{:?}", report.fallbacks);
+    assert_eq!(report.total, 7);
+    assert_eq!(report.fallbacks.len(), 7, "{:?}", report.fallbacks);
     let seeded = Bundle::compile(&cfg(), &graph).expect("seeded compile");
     assert_eq!(bundle.ext_image, seeded.ext_image);
 }
@@ -617,10 +671,14 @@ fn gguf_partial_falls_back_per_tensor() {
 
     let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
     assert_eq!(report.staged, 2);
-    assert_eq!(report.total, 6);
+    assert_eq!(report.total, 7);
     let mut fallbacks = report.fallbacks.clone();
     fallbacks.sort();
-    assert_eq!(fallbacks, vec!["wd6", "wk2", "wo2", "wv2"], "{fallbacks:?}");
+    assert_eq!(
+        fallbacks,
+        vec!["wd6", "wg6", "wk2", "wo2", "wv2"],
+        "{fallbacks:?}"
+    );
 
     // The staged tensors match the full-file staging ...
     let full = Bundle::compile_gguf(&cfg(), &graph, &synth_gguf()).expect("full staging");
@@ -637,7 +695,7 @@ fn gguf_partial_falls_back_per_tensor() {
     }
     // ... and the fallback tensors keep the seeded image's bytes.
     let seeded = Bundle::compile(&cfg(), &graph).expect("seeded compile");
-    for name in ["wk2", "wv2", "wo2", "wd6"] {
+    for name in ["wk2", "wv2", "wo2", "wg6", "wd6"] {
         let t = tensor(&bundle.program, name);
         let region = bundle.plan.region(t.id).expect("region");
         let size = region.size() as usize;
@@ -680,7 +738,7 @@ fn gguf_merged_qkv_and_attn_out_fallback() {
     assert_eq!(report.staged, 4, "q/k/v from the split + wo");
     assert_eq!(
         report.fallbacks,
-        vec!["wu6", "wd6"],
+        vec!["wg6", "wu6", "wd6"],
         "{:?}",
         report.fallbacks
     );

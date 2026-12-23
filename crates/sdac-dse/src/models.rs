@@ -31,7 +31,11 @@ pub fn model_precision(model: &ModelGraph) -> Precision {
             | LayerSpec::FusedAttention { weight, .. }
             | LayerSpec::GatedDeltaNet { weight, .. }
             | LayerSpec::SwiGLU { weight, .. }
-            | LayerSpec::Relu2FFN { weight, .. } => *weight,
+            | LayerSpec::Relu2FFN { weight, .. }
+            // BitNetFFN's gate/up/down are array weights; its optional
+            // sub-norm scale is a vec-consumed raw-Int8 Conv1D operand (as
+            // RmsNormW's), so it never sets the array precision.
+            | LayerSpec::BitNetFFN { weight, .. } => *weight,
             LayerSpec::RmsNorm { .. }
             // RmsNormW's weight is a vec-consumed raw-Int8 Conv1D operand,
             // not an array weight: it never sets the PE array precision.
@@ -623,6 +627,58 @@ pub fn layer_row(
                 3 * sub_u + 3 * sub_d + 5,
             ))
         }
+        LayerSpec::BitNetFFN {
+            m,
+            d,
+            ffn,
+            weight,
+            sub_norm,
+            ..
+        } => {
+            let tg = matmul_tiles(*m, *ffn, *d, cfg)?; // gate/up (m, ffn, d)
+            let td = matmul_tiles(*m, *d, *ffn, cfg)?; // down (m, d, ffn)
+            vec_fit(VecKind::SwiGLU, *m, *ffn, cfg)?;
+            vec_fit(VecKind::Silu, *m, *ffn, cfg)?;
+            if *sub_norm {
+                vec_fit(VecKind::RmsNorm, *m, *ffn, cfg)?;
+                vec_fit(VecKind::Conv1D, *m, *ffn, cfg)?;
+            }
+            let sub_u = tg.m_tiles * tg.n_tiles * tg.k_tiles;
+            let sub_d = td.m_tiles * td.n_tiles * td.k_tiles;
+            // The two input projections + the down projection (each a 3D
+            // matmul), then the SwiGLU pipe chain (quantize, Extend, SiLU,
+            // quantize, SwiGLU) and — with the sub-norm — the norm chain
+            // (Extend, RmsNorm, Conv1D, quantize; the RmsNorm pass carries
+            // the division + isqrt like the RmsNormW row).
+            let mut compute = 2 * sum_tiles(*m, *d, &tg, cfg)
+                + sum_tiles(*m, *ffn, &td, cfg)
+                + u64::from(*m) * chunks(*ffn, lanes);
+            if *sub_norm {
+                compute += u64::from(*m)
+                    * (3 * chunks(*ffn, lanes) + u64::from(VEC_DIV_STEPS + VEC_ISQ_STEPS));
+            }
+            let mut bytes = u64::from(*m) * u64::from(*d)
+                // A input (re-read by both input projections)...
+                + 2 * u64::from(*d) * u64::from(packed_row_bytes(*ffn, *weight))
+                // ...W_gate + W_up, packed at the layer's weight width.
+                + u64::from(*ffn) * u64::from(packed_row_bytes(*d, *weight))
+                // W_down.
+                + u64::from(*m) * u64::from(*d); // Y output
+            if *sub_norm {
+                bytes += u64::from(*ffn); // the 1 x ffn raw-Int8 sub-norm weight
+            }
+            let mut nops = 6 * sub_u + 3 * sub_d + 5;
+            if *sub_norm {
+                nops += 4;
+            }
+            Ok(row(
+                "BitNetFFN",
+                format!("{}x{}x{}", m, ffn, d),
+                compute,
+                bytes,
+                nops,
+            ))
+        }
         LayerSpec::RoPE { m, d, heads, .. } => {
             let d_h = *d / heads;
             vec_fit(VecKind::RoPE, *m, d_h, cfg)?;
@@ -1036,6 +1092,48 @@ mod tests {
         // dma = max(192/16, ceil(192/5)) = max(12, 39) = 39.
         assert_eq!(r.dma_cycles, 39);
         assert_eq!(r.cycles, 144 + 2 * 17);
+    }
+
+    #[test]
+    fn bitnet_ffn_row_hand_computed() {
+        let t = tech();
+        // BitNetFFN { m=8, d=8, ffn=16, sub_norm } on 8x8: the gate/up
+        // matmuls (8, 16, 8) n-tile 2 (ffn=16 > pe_cols=8); the down
+        // matmul (8, 8, 16) k-tiles 2 (k=16 > k_t=8).
+        let r = layer_row(
+            0,
+            &LayerSpec::BitNetFFN {
+                m: 8,
+                d: 8,
+                ffn: 16,
+                weight: Precision::Ternary,
+                act: Precision::Int8,
+                sub_norm: true,
+            },
+            (8, 8),
+            &cfg(8, 8, 16, 16, 16, 128),
+            &t,
+        )
+        .expect("fits");
+        // compute = 2·64 [gate+up, each (8+2·8+9−1)·2 n-tiles] + 64 [down,
+        //          2 k-tiles · (8+2·8+9−1)] + 16 [SwiGLU/SiLU/quantize:
+        //          8 rows x 2 chunks] + 8·(3·2 + 54 + 32) [sub-norm: the
+        //          RmsNorm pass + division + isqrt + the Conv1D chunk pass]
+        //          = 128 + 64 + 16 + 736 = 944.
+        assert_eq!(r.compute, 944);
+        // bytes = A 8·8 = 64 + W_gate/W_up 2·d·packed_row_bytes(ffn,
+        //         Ternary) = 2·8·4 = 64 + W_down ffn·packed_row_bytes(d,
+        //         Ternary) = 16·2 = 32 + Y 8·8 = 64 + sub-norm ffn = 16,
+        //         total 64 + 64 + 32 + 64 + 16 = 240.
+        assert_eq!(r.dma_bytes, 240);
+        // nops = 6·2 [gate+up] + 3·2 [down] + 5 [SwiGLU chain] + 4 [sub-norm
+        //        chain: Extend/RmsNorm/Conv1D/SS] = 12 + 6 + 5 + 4 = 27.
+        assert_eq!(r.nops, 27);
+        // dma = max(ceil(240/16), ceil(240/5)) = max(15, 48) = 48 (the
+        //       off-chip bandwidth, 4 GB/s at 100 MHz = 5 B/cycle, binds).
+        assert_eq!(r.dma_cycles, 48);
+        // cycles = max(944, 48) + 2·27 = 998.
+        assert_eq!(r.cycles, 998);
     }
 
     #[test]
