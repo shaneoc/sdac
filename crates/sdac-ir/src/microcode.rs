@@ -295,10 +295,12 @@ pub enum VecKind {
     /// division `q = recip32(2^32, l_i)` on the held `l_i` (the softmax
     /// divider path), and writes `y = clamp8(((sext64(O_acc)·zext64(q)) >>
     /// 16 + 64) >> (7 + shift))` (Int8) to the `dst` A bank at `row_off_a`.
-    /// `shift` carries `o_shift = shift_to_bits(m, 8)` — the fast path's O
-    /// `ScaleShift`, so the flash `o8` lands in the same fixed-point domain
-    /// (see the `fp` module note). The row state is untouched (the next
-    /// query block's first `FlashSoftmax` carries the RESET).
+    /// `shift` carries `o_shift` — the fast path's O `ScaleShift` (the
+    /// depth-independent peak-regime estimate `shift_to_bits_acc(
+    /// O_PEAK_ACC_RMS, STAT_TARGET_Y8)`), so the flash `o8` lands in the
+    /// same fixed-point domain (see the `fp` module note). The row state is
+    /// untouched (the next query block's first `FlashSoftmax` carries the
+    /// RESET).
     FlashNormalize = 15,
 }
 

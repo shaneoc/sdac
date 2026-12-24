@@ -560,16 +560,60 @@ pub fn shift_to_silu(k: u32, weight: Precision) -> i8 {
     a.clamp(-31.0, 8.0) as i8
 }
 
-/// The canonical quantization shift of a k-deep accumulator (input rms
-/// `in_rms`, `weight`-precision weights) into an Int8 domain with
-/// statistical target rms `target`: `round(log2(√k·in_rms·W_rms) −
-/// log2(target))`, clamped into [0, 31] (a negative shift would left-shift
-/// the accumulator — the target is already reachable without one).
-pub fn shift_to_bits_stat(k: u32, in_rms: f64, weight: Precision, target: f64) -> u32 {
-    let acc = stat_acc_rms(k, in_rms, weight);
-    let s = (acc.log2() - target.log2()).round();
+/// The canonical quantization shift of an accumulator of known rms into an
+/// Int8 domain with statistical target rms `target`:
+/// `round(log2(acc_rms) − log2(target))`, clamped into [0, 31] (a negative
+/// shift would left-shift the accumulator — the target is already
+/// reachable without one). `f64::round` rounds half away from zero.
+pub fn shift_to_bits_acc(acc_rms: f64, target: f64) -> u32 {
+    let s = (acc_rms.log2() - target.log2()).round();
     if s <= 0.0 { 0 } else { (s as u32).min(31) }
 }
+
+/// The canonical quantization shift of a k-deep accumulator (input rms
+/// `in_rms`, `weight`-precision weights) into an Int8 domain with
+/// statistical target rms `target`.
+pub fn shift_to_bits_stat(k: u32, in_rms: f64, weight: Precision, target: f64) -> u32 {
+    shift_to_bits_acc(stat_acc_rms(k, in_rms, weight), target)
+}
+
+/// The Q/K/V projections' Int8 target rms: the statistical calibration
+/// equalizes Q8/K8/V8 across weight precisions (the score/value resolution
+/// balance — the sweep pinned 64 as the plateau centre: the fidelity is
+/// flat across 48..96, and the worst-case shift's Q8/K8 rms of 0.7-5
+/// starves the softmax).
+pub const STAT_TARGET_QKV: f64 = 64.0;
+
+/// The softmax temperature shift (doc §2.2): the score matmul's output
+/// `S_int = Q8·K8^T` relates to the float score `q·k/√d_h` by the scale
+/// product `s_q·s_k` (the float units per Int8 unit of the Q/K operands);
+/// the EXP_LUT softmax's effective temperature is `T_eff = 16·2^shift`
+/// (the 1/16-nat LUT granularity), so matching the float temperature
+/// `1/√d_h` gives `shift = log2(√d_h) − 4 − log2(s_q·s_k)`, rounded to the
+/// nearest shift and clamped into [0, 31]. The clamp at 0 is the sharpness
+/// floor: a negative shift would need a temperature sharper than the LUT's
+/// 1/16-nat granularity, and the op's shift is unsigned. Under the
+/// structural convention (scale-1 integers, the qkv calibration equalizing
+/// the Q8/K8/V8 rms) `s_q·s_k = 1` and the formula collapses to 0 for
+/// every supported head dimension (`d_h < 256` — the flash gate; the
+/// formula only turns positive beyond `d_h = 256`).
+pub fn smx_shift(d_h: u32, s_q: f64, s_k: f64) -> u32 {
+    let raw = 0.5 * (d_h as f64).log2() - 4.0 - (s_q * s_k).log2();
+    if raw <= 0.0 {
+        0
+    } else {
+        (raw.round() as u32).min(31)
+    }
+}
+
+/// The O accumulator's peak-regime rms estimate: the softmax's row max
+/// always quantizes to P8 = 127 (the clamp ceiling — [`flash_p8`] and the
+/// full-row op agree), and the measured peaked/clamped P8 rows put the
+/// accumulator's rms at `127·V8_rms`; the qkv calibration pins V8's rms at
+/// `STAT_TARGET_QKV`, so the estimate is structural. The flat (uniform-P)
+/// regime lands within ±1 shift for every `m <= 64` (the sweep), and the
+/// shift's plateau is flat (±1 changes little).
+pub const O_PEAK_ACC_RMS: f64 = 127.0 * STAT_TARGET_QKV;
 
 // ---- Flash Attention: the tiled online-softmax recurrence (doc §2.2/§5.1) ----
 //
@@ -595,7 +639,8 @@ pub fn shift_to_bits_stat(k: u32, in_rms: f64, weight: Precision, target: f64) -
 // - `q = recip32(2^32, l_i)`
 // - `O[c] = clamp8(((O_acc[c] · q) >> 16 + 64) >> (7 + o_shift))`
 //
-// with `o_shift = shift_to_bits(m, 8)` — the fast path's O `ScaleShift`.
+// with `o_shift` — the fast path's O `ScaleShift` (the peak-regime
+// statistical calibration, [`O_PEAK_ACC_RMS`]).
 // Both paths then land in the same fixed-point domain (`≈ E[V]·2^(9−o_shift)`
 // before the Int8 clamp), so the flash `o8` is directly comparable to (and
 // no more saturating than) the fast path's; the two differ only by the
@@ -966,6 +1011,51 @@ mod tests {
                 want,
                 "down-raw k={k} {w:?}"
             );
+        }
+    }
+
+    #[test]
+    fn attention_shifts_pin_the_sweep_values() {
+        // The temperature formula's structural collapse: the convention
+        // scales (s_q = s_k = 1) keep every supported head dimension at the
+        // sharpness-floor clamp (the formula only turns positive beyond
+        // d_h = 256).
+        for d_h in [2u32, 4, 8, 16, 32, 64, 128] {
+            assert_eq!(smx_shift(d_h, 1.0, 1.0), 0, "d_h = {d_h}");
+        }
+        // The scale-aware path tracks s_q·s_k away from 1 (the plumbing the
+        // per-tensor true scales will ride): d_h = 256 at quarter scales ->
+        // 4 - 4 - log2(0.25) = 2; d_h = 128 at quadruple scales -> -2.5 ->
+        // the clamp; d_h = 64 at sixteenth scales -> 3 - 4 + 4 = 3.
+        assert_eq!(smx_shift(256, 0.5, 0.5), 2);
+        assert_eq!(smx_shift(128, 2.0, 2.0), 0);
+        assert_eq!(smx_shift(64, 0.25, 0.25), 3);
+        // The qkv calibration's measured plateaus (the sweep; the same
+        // formula as the up shift — STAT_TARGET_QKV == STAT_TARGET_U8).
+        assert_eq!(
+            shift_to_bits_stat(32, STAT_ACT_RMS, Precision::Int8, STAT_TARGET_QKV),
+            9
+        );
+        assert_eq!(
+            shift_to_bits_stat(2560, STAT_ACT_RMS, Precision::Int8, STAT_TARGET_QKV),
+            12
+        );
+        assert_eq!(
+            shift_to_bits_stat(32, STAT_ACT_RMS, Precision::Ternary, STAT_TARGET_QKV),
+            2
+        );
+        assert_eq!(
+            shift_to_bits_stat(2560, STAT_ACT_RMS, Precision::Ternary, STAT_TARGET_QKV),
+            6
+        );
+        // The O accumulator's residual-domain shift: the peak estimate
+        // (127·64) to the y8 target 32 -> 8. The shift is flat across the
+        // qkv target's plausible range — the 8-plateau spans V8 rms
+        // ~46..91 (the rounding boundaries 2^12.5/127 and 2^13.5/127), so
+        // 48/64/80 all land on 8.
+        assert_eq!(shift_to_bits_acc(O_PEAK_ACC_RMS, STAT_TARGET_Y8), 8);
+        for v8_rms in [48.0, 64.0, 80.0] {
+            assert_eq!(shift_to_bits_acc(127.0 * v8_rms, STAT_TARGET_Y8), 8);
         }
     }
 
@@ -1483,9 +1573,10 @@ mod tests {
     fn flash_matches_fast_path_scale_domain() {
         // The flash o8 must land in the fast path's fixed-point domain
         // (≈ E[V]·2^(9−o_shift)), NOT a 2^9-larger saturating one: this pins
-        // FlashNormalize's shift to the full o_shift = shift_to_bits(m, 8).
+        // FlashNormalize's shift to the shared o_shift the lowering passes
+        // (the canonical peak-regime estimate).
         let (m, d_h, shift) = (8usize, 2usize, shift_to_bits(2, 8));
-        let o_shift = shift_to_bits(m as u32, 8);
+        let o_shift = shift_to_bits_acc(O_PEAK_ACC_RMS, STAT_TARGET_Y8);
         // Uniform-ish scores, moderate V: neither path saturates.
         let mut rng = flash_rng(0xBEEF);
         let s: Vec<i32> = (0..m * m)
@@ -1502,16 +1593,18 @@ mod tests {
                 "elem {i}: flash {f} vs fast-path {g} (domain mismatch)"
             );
         }
-        // The saturation guard: uniform scores with V = 30 land at E[V]/2 for
-        // m = 8 (o_shift = 10) on BOTH paths — the verbatim (unshifted)
-        // formula would clamp to 127, and a shift_to_bits−9 variant would
-        // reach 2^8·30 and saturate too.
+        // The saturation guard: uniform scores with V = 30 land at
+        // 2·E[V] = 60 for m = 8 on BOTH paths (the domain is ≈
+        // E[V]·2^(9−o_shift); the canonical o_shift =
+        // shift_to_bits_acc(O_PEAK_ACC_RMS, STAT_TARGET_Y8) = 8) — the
+        // verbatim (unshifted) formula would clamp to 127, and any
+        // too-small shift saturates too.
         let s_uni = vec![100i32; m * m];
         let v_uni = vec![30i32; m * d_h];
         let flash_u = flash_attn_head(&s_uni, &v_uni, m, d_h, 8, o_shift);
         let fast_u = fast_path_ref(&s_uni, &v_uni, m, d_h, 8, o_shift);
-        assert_eq!(flash_u, vec![15; m * d_h], "uniform flash o8: {flash_u:?}");
-        assert_eq!(fast_u, vec![15; m * d_h], "uniform fast o8: {fast_u:?}");
+        assert_eq!(flash_u, vec![60; m * d_h], "uniform flash o8: {flash_u:?}");
+        assert_eq!(fast_u, vec![60; m * d_h], "uniform fast o8: {fast_u:?}");
     }
 
     /// The KV-mask sentinel: an `i32::MIN` column (the pipe's forced

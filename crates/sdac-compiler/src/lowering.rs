@@ -12,16 +12,17 @@
 //! - matmuls are exact (i64 accumulation -> i32); the quantization to the
 //!   Int8 activation domain is an explicit following `ScaleShift` with the
 //!   producer's `shift_to_bits(k, 8)`;
-//! - **SwiGLU has no Int16 matmul output**: the gate is quantized to Int8
-//!   (`ScaleShift`), sign-extended into a C word (`Extend`), and SiLU runs
-//!   in the Q10.2 Int16 domain on it, in place (`silu16(clamp16(cword))`);
+//! - **SwiGLU has no Int16 matmul output**: the gate accumulator stays
+//!   Int32-in-C and rescales into the Q10.2 Int16 domain inside the SiLU
+//!   lane by the canonical exponent (`silu16_scaled`, in place);
 //! - **RmsNorm/L2Norm read the Int8 value of the C word** (low byte, sign
 //!   extended), so their input is an Int8-in-C region: an `Extend` of the
 //!   A8 tensor, or `ScaleShift` + `Extend` after a matmul. The ops are
 //!   in-place safe (row latched before the write) and lower that way;
 //! - **Softmax reads the full Int32 C row and writes Int8 bytes to the A
 //!   bank** (no pre-scale: softmax is shift-invariant); the standalone
-//!   layer uses `shift = 14`, attention uses `shift_to_bits(d_h, 8)`;
+//!   layer uses `shift = 14`, attention the temperature formula
+//!   `fp::smx_shift` (doc §2.2);
 //! - **SwiGLU up operand**: the `SwiGLU` uop reads the gate from the src C
 //!   bank and the *up* from the dst A bank, overwriting it in place — so
 //!   the op's `out` is its `in2` tensor;
@@ -1121,6 +1122,33 @@ fn ensure_full_c(
 
 // ---- attention ------------------------------------------------------------
 
+/// The canonical attention shift triple (doc §2.2), shared by every
+/// attention lowering form (the flash paths receive the triple as
+/// parameters):
+///
+/// - `qkv_shift`: the Q/K/V projections quantize to a statistical Int8
+///   target rms ([`fp::shift_to_bits_stat`] — the precision-aware
+///   calibration; the worst-case [`fp::shift_to_bits`] over-shifts a k-deep
+///   accumulator by ~an order of magnitude and lands Q8/K8 at rms 0.7-5,
+///   starving the softmax into a uniform row);
+/// - `smx_shift`: the temperature formula ([`fp::smx_shift`]) — under the
+///   structural convention the lowering passes the convention's scales
+///   (1.0: scale-1 integers, the qkv calibration equalizing the Q8/K8/V8
+///   rms), which collapses the formula to its sharpness-floor clamp at
+///   every supported head dimension. The per-tensor true scales ride the
+///   extraction-time scale plumbing (the lowering sees no tensor data);
+/// - `o_shift`: the O accumulator quantizes to the residual-add domain by
+///   the peak-regime estimate ([`fp::O_PEAK_ACC_RMS`] — the row-max P8 =
+///   127 clamp ceiling times the qkv-calibrated V8 rms; depth-independent,
+///   so decode's `k = max_seq` O matmul shares it).
+pub(crate) fn attention_shifts(d: u32, d_h: u32, weight: Precision) -> (u32, u32, u32) {
+    (
+        fp::shift_to_bits_stat(d, fp::STAT_ACT_RMS, weight, fp::STAT_TARGET_QKV),
+        fp::smx_shift(d_h, 1.0, 1.0),
+        fp::shift_to_bits_acc(fp::O_PEAK_ACC_RMS, fp::STAT_TARGET_Y8),
+    )
+}
+
 /// FusedAttention{m,d,heads,kv_heads?,rope_dim?} -> per-head weight-
 /// sliced projections (doc §5.1). Pass A per head (no live Y): Q, K (+
 /// K^T re-pack chain), V, S, Softmax, O. With GQA (`kv_heads < heads`)
@@ -1176,9 +1204,7 @@ fn lower_attention(
     let wv = intern_weight(tensors, &format!("wv{li}"), d, kv_d);
     let wo = intern_weight(tensors, &format!("wo{li}"), d, d);
     let y = Tensor::intern(tensors, &format!("y{li}"), m, d, 32, Domain::C);
-    let qkv_shift = fp::shift_to_bits(d, 8);
-    let smx_shift = fp::shift_to_bits(d_h, 8);
-    let o_shift = fp::shift_to_bits(m, 8);
+    let (qkv_shift, smx_shift, o_shift) = attention_shifts(d, d_h, weight);
 
     // Per-head tensor table (ids captured for pass B).
     let mut o8_by_head: Vec<u32> = Vec::new();
@@ -1244,8 +1270,10 @@ fn lower_attention(
         // The softmax carries `FLAG_KV_MASK` — columns >= pos_offset + 1 (the
         // unpopulated cache tail) drop out; the bound is exact because the
         // decode row window starts at global column 0 (single-block, so
-        // `lower_cached` validates `max_seq <= pe_cols`).
-        let o_shift_decode = fp::shift_to_bits(max_seq, 8);
+        // `lower_cached` validates `max_seq <= pe_cols`). The O accumulator's
+        // shift is the depth-independent peak estimate (the row-max P8 = 127
+        // dominates regardless of the unpopulated column count), so the
+        // decode shares the fast path's `o_shift`.
         let mut ktr8_by_group: Vec<u32> = Vec::new();
         let mut vc_by_group: Vec<u32> = Vec::new();
         for h in 0..heads {
@@ -1446,7 +1474,7 @@ fn lower_attention(
                 weight,
                 zero_acc: true,
             }));
-            ops.push(PrimOp::Vec(scale_shift_op(o32, o8, 1, d_h, o_shift_decode)));
+            ops.push(PrimOp::Vec(scale_shift_op(o32, o8, 1, d_h, o_shift)));
             o8_by_head.push(o8);
         }
     } else if attention_fast_path(m, cfg) {
@@ -2033,7 +2061,13 @@ fn lower_attention(
         }));
     }
 
-    // Final quantization of the accumulated Y (Int32 -> Int8 output).
+    // Final quantization of the accumulated Y (Int32 -> Int8 output): the
+    // qkv shift reuse — both are k=d accumulator shifts, and the O
+    // accumulator's residual-domain level (~STAT_TARGET_Y8) sits within a
+    // factor of two of the qkv calibration's input-rms assumption
+    // (STAT_ACT_RMS), so the reuse lands y8 within ~±1 shift of its own
+    // calibration target (the residual-add domain; the golden
+    // float-reference test pins it live).
     let y8 = Tensor::intern(tensors, &format!("y8{li}"), m, d, 8, Domain::A8);
     ops.push(PrimOp::Vec(scale_shift_op(y, y8, m, d, qkv_shift)));
     Ok((y8, None))
@@ -2565,7 +2599,13 @@ fn lower_attention_flash_loops(
         }
     }
 
-    // Final quantization of the accumulated Y (Int32 -> Int8 output).
+    // Final quantization of the accumulated Y (Int32 -> Int8 output): the
+    // qkv shift reuse — both are k=d accumulator shifts, and the O
+    // accumulator's residual-domain level (~STAT_TARGET_Y8) sits within a
+    // factor of two of the qkv calibration's input-rms assumption
+    // (STAT_ACT_RMS), so the reuse lands y8 within ~±1 shift of its own
+    // calibration target (the residual-add domain; the golden
+    // float-reference test pins it live).
     let y8 = Tensor::intern(tensors, &format!("y8{li}"), m, d, 8, Domain::A8);
     ops.push(PrimOp::Vec(scale_shift_op(y, y8, m, d, qkv_shift)));
     Ok(y8)
@@ -2672,18 +2712,7 @@ fn lower_attention_head_loops(
     let wv = intern_weight(tensors, &format!("wv{li}"), d, kv_heads * d_h);
     let wo = intern_weight(tensors, &format!("wo{li}"), d, d);
     let y = Tensor::intern(tensors, &format!("y{li}"), m, d, 32, Domain::C);
-    let qkv_shift = fp::shift_to_bits(d, 8);
-    let smx_shift = fp::shift_to_bits(d_h, 8);
-    // The O accumulator's quantization shift: the O mm's accumulation depth
-    // (k) — `m` for the Single/Prefill passes (the group's m v8 rows),
-    // `max_seq` for decode (the cache's max_seq rows).
-    let o_shift = fp::shift_to_bits(
-        match cache_mode {
-            CacheMode::Decode { max_seq } => max_seq,
-            _ => m,
-        },
-        8,
-    );
+    let (qkv_shift, smx_shift, o_shift) = attention_shifts(d, d_h, weight);
 
     // The decode pass's cache streams: the stacked K/V caches (created by the
     // prefill pass — `intern_persistent` finds them) ride A1 as READ-ONLY row
@@ -3032,7 +3061,13 @@ fn lower_attention_head_loops(
         })],
     });
 
-    // Final quantization of the accumulated Y (Int32 -> Int8 output).
+    // Final quantization of the accumulated Y (Int32 -> Int8 output): the
+    // qkv shift reuse — both are k=d accumulator shifts, and the O
+    // accumulator's residual-domain level (~STAT_TARGET_Y8) sits within a
+    // factor of two of the qkv calibration's input-rms assumption
+    // (STAT_ACT_RMS), so the reuse lands y8 within ~±1 shift of its own
+    // calibration target (the residual-add domain; the golden
+    // float-reference test pins it live).
     let y8 = Tensor::intern(tensors, &format!("y8{li}"), m, d, 8, Domain::A8);
     ops.push(PrimOp::Vec(scale_shift_op(y, y8, m, d, qkv_shift)));
     Ok((y8, None))

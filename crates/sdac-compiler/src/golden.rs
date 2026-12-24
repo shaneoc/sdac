@@ -826,7 +826,8 @@ fn vec_compute(
                 // 33-step divider), and
                 // y = clamp8(((O_acc·q) >> 16 + 64) >> (7 + o_shift)) —
                 // the fast path's O ScaleShift domain (`shift` carries
-                // o_shift = shift_to_bits(m, 8)).
+                // o_shift — the peak-regime estimate
+                // `shift_to_bits_acc(O_PEAK_ACC_RMS, STAT_TARGET_Y8)`).
                 VecKind::FlashNormalize => {
                     let l_i = {
                         let st = flash.get(&v.in1).ok_or_else(|| {
@@ -2114,6 +2115,288 @@ mod tests {
         assert!(live >= n / 2, "live {live}/{n}");
     }
 
+    /// Float-vs-fixed-point regression for the calibrated attention
+    /// convention (the QKV statistical scale + the softmax temperature
+    /// formula): the fixed chain must stay SELECTIVE and stay close to a
+    /// high-precision reference over the same requantized weights and input
+    /// draws. The degeneracy the convention fixes was the worst-case
+    /// `shift_to_bits` starving Q8/K8 down to a fraction of the Int8 range,
+    /// collapsing every score row under the softmax temperature into a
+    /// uniform, content-free weighting (`O = mean(V)`). The reference
+    /// mirrors the chain's structure — the same integer weights/inputs and
+    /// the same shifts — but takes the softmax at the ideal float
+    /// temperature `1/√d_h` (the `smx_shift` formula's target) and the
+    /// attention mean in f64 over the same requantized V operand, so the
+    /// measured gap is the fixed-point error the convention accepts (the
+    /// LUT quantization, the truncating shifts, the P8 clamping) rather
+    /// than a convention mismatch. Per-metric
+    /// coverage: `sCorr` the projection quantization, `top1` the softmax
+    /// ranking (the selectivity regression), `oCorr`/`oRelL2` the attention
+    /// mean, the liveness guard the dead end-to-end chain.
+    #[test]
+    fn bitnet_attention_tracks_float_reference() {
+        // The small geometry (d_h = 8) across seeds and both weight
+        // precisions, plus the real head dimension (d_h = 128) — the
+        // golden interpreter has no array limit, so the real d_h runs here
+        // (the RTL co-sim keeps the sim-scale geometry).
+        let mut cases: Vec<(u32, u32, Precision, u64)> = Vec::new();
+        for seed in [7u64, 13, 42] {
+            cases.push((32, 4, Precision::Int8, seed));
+            cases.push((32, 4, Precision::Ternary, seed));
+        }
+        for precision in [Precision::Int8, Precision::Ternary] {
+            cases.push((512, 4, precision, 7));
+        }
+        for (d, heads, weight, seed) in cases {
+            let d_h = d / heads;
+            let m = 8;
+            let g = ModelGraph {
+                name: "attn-float-ref".into(),
+                max_seq_len: None,
+                seed,
+                layers: vec![LayerSpec::FusedAttention {
+                    m,
+                    d,
+                    heads,
+                    weight,
+                    act: Precision::Int8,
+                    kv_heads: None,
+                    rope_dim: None,
+                }],
+            };
+            let p = lower(&g, &cfg()).expect("lowers");
+            let got = run_seeded(&p, &cfg()).expect("runs");
+            let x = input_draws(&p, m, d);
+
+            // The canonical shift triple (the lowering's `attention_shifts`
+            // — recomputed here so a convention drift trips this test).
+            let qkv_shift =
+                fp::shift_to_bits_stat(d, fp::STAT_ACT_RMS, weight, fp::STAT_TARGET_QKV);
+            let smx_shift = fp::smx_shift(d_h, 1.0, 1.0);
+            let o_shift = fp::shift_to_bits_acc(fp::O_PEAK_ACC_RMS, fp::STAT_TARGET_Y8);
+
+            // The W-consuming matmuls in program order: each one's B block
+            // is its op-index draw (the (tensor, b_off) staging rule — the
+            // first consumer's seed stages the block), keyed by head.
+            let mut wq: Vec<Vec<i32>> = vec![Vec::new(); heads as usize];
+            let mut wk: Vec<Vec<i32>> = vec![Vec::new(); heads as usize];
+            let mut wv: Vec<Vec<i32>> = vec![Vec::new(); heads as usize];
+            let mut wo: Vec<Vec<i32>> = vec![Vec::new(); heads as usize];
+            for (i, op) in flatten_ops(&p.subroutines[0].ops).iter().enumerate() {
+                let PrimOp::MatMul(mm) = op else { continue };
+                let bt = match p.tensor(mm.b) {
+                    Ok(t) if t.domain == Domain::W => t,
+                    _ => continue,
+                };
+                let h = (mm.b_off / d_h) as usize;
+                let draw = weight_draw(&p, i, mm.k, mm.n, weight);
+                match bt.name.as_str() {
+                    n if n.starts_with("wq") => wq[h] = draw,
+                    n if n.starts_with("wk") => wk[h] = draw,
+                    n if n.starts_with("wv") => wv[h] = draw,
+                    n if n.starts_with("wo") => wo[h] = draw,
+                    _ => panic!("unexpected weight tensor `{}`", bt.name),
+                }
+            }
+
+            // The fixed chain (the exact integer ops the lowering emits):
+            // a first sanity check that the interpreter, the staged weights,
+            // and the reference's draws agree. The intermediates are kept
+            // for the float-reference comparison below.
+            let mut q32_all: Vec<Vec<i32>> = Vec::new();
+            let mut k32_all: Vec<Vec<i32>> = Vec::new();
+            let mut v8_all: Vec<Vec<i32>> = Vec::new();
+            let mut s_int: Vec<Vec<i32>> = Vec::new(); // per head: m x m
+            let mut p8: Vec<Vec<Vec<i32>>> = Vec::new(); // per head: m rows x m
+            let mut o32: Vec<Vec<i32>> = Vec::new(); // per head: m x d_h (flat)
+            let mut y32 = vec![0i64; (m * d) as usize];
+            for h in 0..heads as usize {
+                let q32 = naive_mm(&x, d, &wq[h], m, d_h, d);
+                let k32 = naive_mm(&x, d, &wk[h], m, d_h, d);
+                let q8: Vec<i32> = q32
+                    .iter()
+                    .map(|&v| fp::scale_shift(v, qkv_shift, 0, 8))
+                    .collect();
+                let k8: Vec<i32> = k32
+                    .iter()
+                    .map(|&v| fp::scale_shift(v, qkv_shift, 0, 8))
+                    .collect();
+                let v8: Vec<i32> = naive_mm(&x, d, &wv[h], m, d_h, d)
+                    .iter()
+                    .map(|&v| fp::scale_shift(v, qkv_shift, 0, 8))
+                    .collect();
+                // S = Q8·K8^T: the B operand is the K^T re-pack (B[e][j] =
+                // K8[j][e]).
+                let mut ktr = vec![0i32; (d_h * m) as usize];
+                for j in 0..m as usize {
+                    for e in 0..d_h as usize {
+                        ktr[e * m as usize + j] = k8[j * d_h as usize + e];
+                    }
+                }
+                let s = naive_mm(&q8, d_h, &ktr, m, m, d_h);
+                let p8h: Vec<Vec<i32>> = (0..m as usize)
+                    .map(|r| fp::softmax_row(&s[r * m as usize..(r + 1) * m as usize], smx_shift))
+                    .collect();
+                let o32h = naive_mm(&p8h.concat(), m, &v8, m, d_h, m);
+                let o8h: Vec<i32> = o32h
+                    .iter()
+                    .map(|&v| fp::scale_shift(v, o_shift, 0, 8))
+                    .collect();
+                for (idx, &v) in naive_mm(&o8h, d_h, &wo[h], m, d, d_h).iter().enumerate() {
+                    y32[idx] += i64::from(v);
+                }
+                q32_all.push(q32);
+                k32_all.push(k32);
+                v8_all.push(v8);
+                s_int.push(s);
+                p8.push(p8h);
+                o32.push(o32h);
+            }
+            let fixed_ref: Vec<i32> = y32
+                .iter()
+                .map(|&v| fp::scale_shift(v as i32, qkv_shift, 0, 8))
+                .collect();
+            assert_eq!(got, fixed_ref, "d={d} {weight:?} seed={seed}");
+
+            // The float reference per row: the same integer scores at the
+            // ideal temperature `1/√d_h` (the `smx_shift` formula's target),
+            // the attention mean in f64 over the same requantized V operand
+            // (isolating the softmax's own error); `sCorr` separately
+            // compares against the unquantized scores `Q_f·K_f^T` (the
+            // projection quantization's effect on the score domain).
+            let mut s_corr_a: Vec<f64> = Vec::new();
+            let mut s_corr_b: Vec<f64> = Vec::new();
+            let mut o_hat: Vec<f64> = Vec::new();
+            let mut o_ref: Vec<f64> = Vec::new();
+            let mut top1 = 0usize;
+            let mut rows = 0usize;
+            for h in 0..heads as usize {
+                let temp = (d_h as f64).sqrt();
+                for r in 0..m as usize {
+                    let s_row = &s_int[h][r * m as usize..(r + 1) * m as usize];
+                    let s_f: Vec<f64> = (0..m as usize)
+                        .map(|j| {
+                            (0..d_h as usize)
+                                .map(|e| {
+                                    f64::from(q32_all[h][r * d_h as usize + e])
+                                        * f64::from(k32_all[h][j * d_h as usize + e])
+                                })
+                                .sum::<f64>()
+                        })
+                        .collect();
+                    s_corr_a.extend(s_row.iter().map(|&v| f64::from(v)));
+                    s_corr_b.extend(s_f.iter().copied());
+                    // The reference weights: the ideal-temperature softmax
+                    // over the fixed integer scores.
+                    let mx = s_row.iter().copied().max().unwrap_or(0) as f64;
+                    let ex: Vec<f64> = s_row
+                        .iter()
+                        .map(|&v| ((v as f64) - mx) / temp)
+                        .map(|z| z.exp())
+                        .collect();
+                    let se: f64 = ex.iter().sum();
+                    let pref: Vec<f64> = ex.iter().map(|&e| e / se).collect();
+                    // top-1: the first argmax on both sides (the P8 weights
+                    // are monotone in the scores, so the ranking agrees
+                    // except at the LUT/clamp ties the margin absorbs).
+                    let a_max = first_argmax(&p8[h][r]);
+                    let b_max = first_argmax(s_row);
+                    top1 += (a_max == b_max) as usize;
+                    rows += 1;
+                    // The attention means: the fixed chain's P8-weighted V8
+                    // mean (the O accumulator over its weight sum — the
+                    // domain scale and the P8 clamping cancel) vs the
+                    // reference's ideal-temperature-weighted V8 mean (the
+                    // same requantized operand — the softmax's own error).
+                    let p8_sum: f64 = p8[h][r].iter().map(|&v| f64::from(v)).sum::<f64>();
+                    let o_hat_row: Vec<f64> = (0..d_h as usize)
+                        .map(|e| f64::from(o32[h][r * d_h as usize + e]) / p8_sum)
+                        .collect();
+                    let o_ref_row: Vec<f64> = (0..d_h as usize)
+                        .map(|e| {
+                            (0..m as usize)
+                                .map(|j| pref[j] * f64::from(v8_all[h][j * d_h as usize + e]))
+                                .sum::<f64>()
+                        })
+                        .collect();
+                    o_hat.extend(o_hat_row);
+                    o_ref.extend(o_ref_row);
+                }
+            }
+
+            // Metrics over every head/row/dimension element.
+            let s_corr = pearson_f64(&s_corr_a, &s_corr_b);
+            let o_corr = pearson_f64(&o_hat, &o_ref);
+            let rel2: f64 = o_hat
+                .iter()
+                .zip(o_ref.iter())
+                .map(|(&a, &b)| (a - b) * (a - b))
+                .sum();
+            let o_rel_l2 = (rel2 / o_ref.iter().map(|v| v * v).sum::<f64>()).sqrt();
+            let top1 = top1 as f64 / rows as f64;
+            let n = fixed_ref.len();
+            let rms = (fixed_ref.iter().map(|&v| f64::from(v * v)).sum::<f64>() / n as f64).sqrt();
+            let live = fixed_ref.iter().filter(|&&v| v != 0).count();
+            // Pinned from the measured values across the case grid:
+            // top1 = 1.0 everywhere (a uniform-softmax regression — the
+            // degeneracy the convention fixes — collapses it to ~1/m);
+            // sCorr 0.957-0.995 (the Ternary geometries' Int8 clamp clips
+            // the Q/K extremes — the qkv shift rounds down from ~2.4 —
+            // which caps the score correlation; the margin still catches a
+            // collapsed projection scale); oCorr >= 0.997 / oRelL2 <= 0.07
+            // (the d_h = 128 geometries saturate to one-hot rows and score
+            // exactly; the d_h = 8 geometries carry the softmax's real
+            // error); rms >= 20 and live >= 96% (the dead-chain guards).
+            assert!(
+                s_corr >= 0.90,
+                "d={d} {weight:?} seed={seed}: sCorr {s_corr}"
+            );
+            assert!(top1 >= 0.95, "d={d} {weight:?} seed={seed}: top1 {top1}");
+            assert!(
+                o_corr >= 0.99,
+                "d={d} {weight:?} seed={seed}: oCorr {o_corr}"
+            );
+            assert!(
+                o_rel_l2 <= 0.1,
+                "d={d} {weight:?} seed={seed}: oRelL2 {o_rel_l2}"
+            );
+            assert!(rms >= 1.0, "d={d} {weight:?} seed={seed}: rms {rms}");
+            assert!(
+                live >= n / 4,
+                "d={d} {weight:?} seed={seed}: live {live}/{n}"
+            );
+        }
+    }
+
+    /// The index of the first maximum.
+    fn first_argmax(v: &[i32]) -> usize {
+        v.iter()
+            .enumerate()
+            .fold(
+                (i32::MIN, 0usize),
+                |(bv, bi), (j, &x)| {
+                    if x > bv { (x, j) } else { (bv, bi) }
+                },
+            )
+            .1
+    }
+
+    /// Pearson correlation of two equal-length f64 vectors.
+    fn pearson_f64(a: &[f64], b: &[f64]) -> f64 {
+        let n = a.len();
+        let ma = a.iter().sum::<f64>() / n as f64;
+        let mb = b.iter().sum::<f64>() / n as f64;
+        let (mut cov, mut va, mut vb) = (0.0, 0.0, 0.0);
+        for i in 0..n {
+            let da = a[i] - ma;
+            let db = b[i] - mb;
+            cov += da * db;
+            va += da * da;
+            vb += db * db;
+        }
+        cov / (va.sqrt() * vb.sqrt())
+    }
+
     use crate::program::{MatMul, NO_TENSOR, Tensor, VecOp};
 
     /// The shared substrate: x (8x8 A8 input) -> mm (8x8 W) -> c0 (C) ->
@@ -2702,9 +2985,10 @@ mod tests {
         let d_h = d / heads;
         let g = heads / kv_heads;
         let x = input_draws(p, m, d);
-        let qkv_shift = fp::shift_to_bits(d, 8);
-        let smx_shift = fp::shift_to_bits(d_h, 8);
-        let o_shift = fp::shift_to_bits(m, 8);
+        // The same canonical triple the lowering emits (shared function —
+        // the reference follows whatever convention the lowering uses).
+        let (qkv_shift, smx_shift, o_shift) =
+            crate::lowering::attention_shifts(d, d_h, Precision::Int8);
         let flat = flatten_ops(p.ops());
         // The looped program's one consumer per weight tensor (b_off = 0 —
         // the frames carry the block).

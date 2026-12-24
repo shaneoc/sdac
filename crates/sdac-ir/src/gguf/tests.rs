@@ -872,6 +872,51 @@ fn requantize_domains() {
     assert_eq!(out[1], 127);
 }
 
+/// [`tensor_absmax`] is the exact statistic [`requantize`] derives its
+/// per-tensor scale from: `requantize(x)[i] == clamp(round(x[i] * range /
+/// tensor_absmax(x)))` for every precision, and the degenerate cases (empty,
+/// all-non-finite -> 0.0) match the requantize early-out. A BitNetI2_S-style
+/// tensor `s * {-1, 0, +1}` carries `amax = s` — the scale the ternary
+/// staging needs to survive the requantization.
+#[test]
+fn tensor_absmax_pins_the_requantize_scale() {
+    let x = vals(64);
+    for precision in [Precision::Int8, Precision::Int4, Precision::Ternary] {
+        let range: f32 = match precision {
+            Precision::Int8 => 127.0,
+            Precision::Int4 => 7.0,
+            Precision::Ternary => 1.0,
+        };
+        let amax = tensor_absmax(&x);
+        assert!(amax > 0.0 && amax <= 1.0);
+        let scale = range / amax;
+        let q = requantize(&x, precision);
+        for (i, &got) in q.iter().enumerate() {
+            let want = (x[i] * scale).round().clamp(-range, range) as i32;
+            assert_eq!(got, want, "requantize identity at {i} ({precision:?})");
+        }
+    }
+
+    // Non-finite entries never set the scale.
+    assert_eq!(tensor_absmax(&[f32::NAN, -2.5, f32::INFINITY, 1.25]), 2.5);
+    // Degenerate inputs: the requantize early-out statistic.
+    assert_eq!(tensor_absmax(&[]), 0.0);
+    assert_eq!(
+        tensor_absmax(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+        0.0
+    );
+    assert_eq!(tensor_absmax(&[0.0; 4]), 0.0);
+
+    // BitNetI2_S-style: the {-s, 0, +s} tensor carries amax = s and
+    // requantizes to {-1, 0, +1} losslessly.
+    let bitnet: Vec<f32> = [-0.75, 0.0, 0.75, -0.75, 0.75].into();
+    assert_eq!(tensor_absmax(&bitnet), 0.75);
+    assert_eq!(
+        requantize(&bitnet, Precision::Ternary),
+        vec![-1, 0, 1, -1, 1]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Full extraction
 // ---------------------------------------------------------------------------

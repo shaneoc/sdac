@@ -321,11 +321,14 @@ Rust and the vector pipe implements the same algorithms in RTL):
   `q = recip32(2^32, l_i)`
   `y = clamp8(((O_acc · q) >> 16 + 64) >> (7 + o_shift))`
 
-  with `o_shift = shift_to_bits(m, 8)` — the fast path's O `ScaleShift`
-  over the **full** sequence length `m` (the P8 domain is `O_acc ≈
-  l_i·E[V]·2^7/2^11`, so the normalization lands in the same fixed-point
-  domain as the fast path; a `m`-tile-sized shift would mis-scale it —
-  `flash_matches_fast_path_scale_domain` pins this). Widths:
+  with `o_shift` — the fast path's O `ScaleShift` shift, the depth-
+  independent peak-regime estimate `shift_to_bits_acc(O_PEAK_ACC_RMS,
+  STAT_TARGET_Y8)` (§2.2's attention calibration: the row-max P8 = 127
+  clamp ceiling times the qkv-calibrated V8 rms; decode's `k = max_seq`
+  O matmul shares it, so every attention form — fast path, flash, decode
+  — lands in the same fixed-point domain; a tile-sized shift would
+  mis-scale it — `flash_matches_fast_path_scale_domain` pins the domain
+  match). Widths:
   `l_i ≤ m·127`, `|O_acc| ≤ m·127²`, the 64-bit products
   `O_acc·alpha ≤ 2^35` and `O_acc·q ≤ 2^56` never overflow (the RTL
   mirrors the same 64-bit math on the widened lanes).
@@ -1406,10 +1409,26 @@ evictions). In-place ops use `out == in1`. Lowerings:
   worst-case `shift_to_bits` over-shifts a k-deep accumulator by ~an order
   of magnitude and lands the result near zero).
 - `FusedAttention{m,d,heads,kv_heads?,rope_dim?}` (d_h = d/heads) -> a
-  **two-pass, per-head** expansion. **Pass A** (per head `h`, no live Y):
+  **two-pass, per-head** expansion over the canonical shift triple
+  (`lowering::attention_shifts`, shared by every lowering form — the
+  flash paths receive it as parameters): `qkv_shift =
+  shift_to_bits_stat(d, STAT_ACT_RMS, weight, STAT_TARGET_QKV)` — the
+  Q/K/V projections quantize to a statistical Int8 target rms (the
+  worst-case `shift_to_bits(d,8)` over-shifts the k=d accumulator by ~an
+  order of magnitude, lands Q8/K8 at rms 0.7-5, and starves the softmax
+  into a uniform, content-free row); `smx_shift = smx_shift(d_h, 1.0,
+  1.0)` — the softmax temperature formula (doc §2.2's EXP_LUT
+  effective-temperature match to `1/√d_h`; under the structural
+  convention the qkv calibration equalizes the Q8/K8 rms, so the scales
+  are 1.0 and the formula is the sharpness floor 0 at every supported
+  head dimension — `d_h < 256`); and `o_shift =
+  shift_to_bits_acc(O_PEAK_ACC_RMS, STAT_TARGET_Y8)` — the O accumulator
+  quantizes to the residual-add domain by the peak-regime estimate
+  (depth-independent, so decode's `k = max_seq` O matmul shares it).
+  **Pass A** (per head `h`, no live Y):
   `Q_h = X·Wq[:, h·d_h..]`, `K_h = X·Wk[...]`, `V_h = X·Wv[...]` (each
   m×d_h, k=d; `b_off = h·d_h` selects the head's weight block), each
-  followed by `ScaleShift(shift_to_bits(d,8))` -> Int8. **GQA**
+  followed by `ScaleShift(qkv_shift)` -> Int8. **GQA**
   (`kv_heads < heads`): the K/V projections run **once per KV group**
   `kv_h = h / (heads / kv_heads)` (at the group's first head) and are
   shared by the group's `heads / kv_heads` query heads — the K/V weight
@@ -1421,9 +1440,9 @@ evictions). In-place ops use `out == in1`. Lowerings:
   re-pack chain on the *quantized* K8 — `Extend` (A->C), `Transpose`
   (C->C), `ScaleShift(0)` (C->A) — producing the A8 tensor `ktr8`;
   `S_h = Q8_h·ktr8` (m×m×d_h; B is the A->W re-pack of `ktr8`);
-  `Softmax(S_h, shift_to_bits(d_h,8))` -> Int8 `P8_h`;
+  `Softmax(S_h, smx_shift)` -> Int8 `P8_h`;
   `O_h = P8_h·v8` (m×d_h×m; B is the A->W re-pack of `v8`);
-  `ScaleShift(shift_to_bits(m,8))` -> Int8 `O8_h`. **Pass B** (per head):
+  `ScaleShift(o_shift)` -> Int8 `O8_h`. **Pass B** (per head):
   `Y += O8_h·Wo[:, h·d_h..]` into one **shared** Int32 C tensor `Y` (m×d):
   each head is its own (m, d, k=d_h) matmul over the HeadSliced `Wo`, and
   the scheduler zero-accumulates only the first head's write. A **wide** Y
@@ -1431,8 +1450,10 @@ evictions). In-place ops use `out == in1`. Lowerings:
   head C-stores its `(m, n)` strips after computing, and heads after the
   first **C-load the running-sum strip before accumulating** (doc §4.2);
   a narrow Y accumulates in its C bank with zero C traffic. A final
-  `ScaleShift(shift_to_bits(d,8))` quantizes `Y` to the Int8 `y8` output
-  (strip-scheduled for wide d).
+  `ScaleShift(qkv_shift)` (the reuse — both are k=d accumulator shifts,
+  and the O accumulator's residual-domain level sits within a factor of
+  two of the qkv calibration's input-rms assumption) quantizes `Y` to
+  the Int8 `y8` output (strip-scheduled for wide d).
   **Flash Attention** (`m > min(pe_rows, pe_cols)`,
   `ir::tiling::attention_fast_path` false): the same per-head expansion
   with the S/P middle **tiled** — the m×m `S_h`/`P8_h` matrices are never
@@ -1524,9 +1545,9 @@ evictions). In-place ops use `out == in1`. Lowerings:
   pass B is O(1) via Loop B (the pitch gate's miss falls back to the
   unrolled per-head Y matmuls). The flash `o8` lands in the fast
   path's fixed-point domain
-  (`o_shift = shift_to_bits(m, 8)` over the **full** sequence length, doc
-  §2.2); the two differ only by the quantization order (P8 vs
-  full-precision P, per-tile vs one-shot). The flash path requires a
+  (the shared depth-independent `o_shift = shift_to_bits_acc(O_PEAK_ACC_RMS,
+  STAT_TARGET_Y8)`, doc §2.2); the two differ only by the quantization
+  order (P8 vs full-precision P, per-tile vs one-shot). The flash path requires a
   **wide** Y (`d > pe_cols`): a narrow Y is bank-only and its m-tiles
   cannot be staged — narrow Y rides the fast path.
   The single-block fast-path expansion above is the **unrolled fallback**:
@@ -1762,8 +1783,9 @@ then `decode` once per step at the step's `pos_offset` (`prefill_len`,
   directly — no one-shot `v8o`). The K/V cache writes are the same
   `FLAG_EXT_STEP_AUX` stores as the prefill (m = 1 row, the same group-pitch
   step), riding the runtime `pos_offset` via `FLAG_KV_POS`. The decode
-  `o_shift` is `shift_to_bits(max_seq, 8)` — a context-window-fixed shift
-  shared by every decode step. A gate miss keeps the unrolled form
+  `o_shift` is the shared depth-independent `shift_to_bits_acc(O_PEAK_ACC_RMS,
+  STAT_TARGET_Y8)` — the `k = max_seq` O matmul needs no context-window-
+  fixed shift of its own. A gate miss keeps the unrolled form
   (bit-identical schedules): per-head `Q8 = X·Wq[:,h] + ScaleShift + RoPE(pos
   = 0)` (the runtime `pos_offset` port supplies Q's position; the cached K
   rows carry their own baked-in positions); per-KV-group `K8`/`V8` projections

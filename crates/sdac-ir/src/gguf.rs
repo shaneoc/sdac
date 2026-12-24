@@ -1613,6 +1613,21 @@ fn write_bits_le(data: &mut [u8], bit: usize, _n: u32, v: u32) {
 // Requantization into the sdac weight domain
 // ---------------------------------------------------------------------------
 
+/// The per-tensor absmax the requantization scale is derived from: the
+/// largest finite magnitude in `values` (non-finite entries are ignored;
+/// an all-non-finite tensor gives 0.0). This is the exact statistic
+/// [`requantize`] folds internally — exposed so the extraction-time scale
+/// plumbing (and any downstream calibration that needs the float units
+/// per quantization unit, e.g. the ternary `amax = s` of a BitNetI2_S
+/// tensor) can derive the same per-tensor scale without duplicating the
+/// finite-value handling.
+pub fn tensor_absmax(values: &[f32]) -> f32 {
+    values.iter().fold(
+        0.0f32,
+        |m, &v| if v.is_finite() { m.max(v.abs()) } else { m },
+    )
+}
+
 /// Requantize f32 values into the sdac weight domain of `precision`
 /// (per-tensor absmax scaling, round-to-nearest, clamp):
 ///
@@ -1629,10 +1644,7 @@ pub fn requantize(values: &[f32], precision: Precision) -> Vec<i32> {
         Precision::Int4 => 7.0,
         Precision::Ternary => 1.0,
     };
-    let amax = values.iter().fold(
-        0.0f32,
-        |m, &v| if v.is_finite() { m.max(v.abs()) } else { m },
-    );
+    let amax = tensor_absmax(values);
     if amax == 0.0 {
         return vec![0; values.len()];
     }
