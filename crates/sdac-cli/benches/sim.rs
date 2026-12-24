@@ -75,6 +75,7 @@ fn large_case() -> Case {
             fifo_depth: 32,
             spare_pe_cols: 1,
             spare_sram_rows: 1,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             dse: Default::default(),
         },
         model_toml: "\

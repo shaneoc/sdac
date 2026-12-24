@@ -37,7 +37,7 @@
 //!   (`Extend` -> `Transpose` -> `ScaleShift(0)`); the scheduler A-stores
 //!   the result and W-loads it as the S operand (A->W re-pack).
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 
 use sdac_ir::fp;
 use sdac_ir::microcode::VecKind;
@@ -136,7 +136,26 @@ fn intern_persistent(tensors: &mut Vec<Tensor>, name: &str, rows: u32, cols: u32
 /// (`m <= min(pe_rows, pe_cols)`) and the Flash Attention tiling
 /// (query/KV tiles, doc §2.2/§5.1) otherwise. Every other layer lowers
 /// identically for any cfg.
+/// The RoPE-base invariant: the golden rotates at `graph.rope_freq_base`
+/// (through the lowered program) while the hardware's FREQ ROM is built
+/// from `cfg.rope_freq_base` — the two must agree or golden != RTL. The
+/// design flow copies the graph's base into every candidate config; this
+/// check turns a hand-mixed model/config pair into a compile error instead
+/// of a silent divergence.
+fn check_rope_base(graph: &ModelGraph, cfg: &HwConfig) -> Result<()> {
+    ensure!(
+        graph.rope_freq_base == cfg.rope_freq_base,
+        "model `{}`: the graph's rope_freq_base ({}) does not match the \
+         config's ({}) — the design's config must come from the same model",
+        graph.name,
+        graph.rope_freq_base,
+        cfg.rope_freq_base
+    );
+    Ok(())
+}
+
 pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
+    check_rope_base(graph, cfg)?;
     let (m_in, k_in) = graph.input_shape();
     if m_in == 0 || k_in == 0 {
         bail!("model `{}` has an empty input shape", graph.name);
@@ -155,14 +174,9 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
     if ops.is_empty() {
         bail!("model `{}` lowered to an empty program", graph.name);
     }
-    Ok(Program::single(
-        &graph.name,
-        graph.seed,
-        tensors,
-        ops,
-        input,
-        output,
-    ))
+    let mut program = Program::single(&graph.name, graph.seed, tensors, ops, input, output);
+    program.rope_freq_base = graph.rope_freq_base;
+    Ok(program)
 }
 
 /// Lower one model graph's layer sequence as a single lowering pass: the
@@ -822,6 +836,7 @@ pub fn lower_cached(
     prefill_len: u32,
     max_seq: u32,
 ) -> Result<Program> {
+    check_rope_base(graph, cfg)?;
     let (m_in, k_in) = graph.input_shape();
     if m_in == 0 || k_in == 0 {
         bail!("model `{}` has an empty input shape", graph.name);
@@ -880,6 +895,7 @@ pub fn lower_cached(
     Ok(Program {
         model: graph.name.clone(),
         seed: graph.seed,
+        rope_freq_base: graph.rope_freq_base,
         tensors,
         subroutines: vec![
             Subroutine {
@@ -3708,6 +3724,7 @@ mod tests {
         ModelGraph {
             name: "t".into(),
             max_seq_len: None,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             seed: 7,
             layers,
         }
@@ -3729,6 +3746,7 @@ mod tests {
             fifo_depth: 16,
             spare_pe_cols: 1,
             spare_sram_rows: 1,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             dse: Default::default(),
         }
     }
@@ -3764,6 +3782,36 @@ mod tests {
         }
         assert_eq!(p.input(), 0);
         assert_eq!(p.output(), 2);
+    }
+
+    /// The RoPE-base invariant: the lowered program carries the graph's
+    /// base (the golden rotates at it) and the config must carry the same
+    /// one (the FREQ ROM is built from it) — a hand-mixed model/config
+    /// pair is a compile error, not a silent golden != RTL divergence.
+    #[test]
+    fn lower_rejects_mismatched_rope_base() {
+        let g = graph(vec![int8_mm(32, 16, 8)]);
+        assert_eq!(g.rope_freq_base, sdac_ir::fp::ROPE_THETA_BASE);
+        // The matching pair lowers, and the program carries the base.
+        let p = lower(&g, &cfg()).expect("lowers");
+        assert_eq!(p.rope_freq_base, g.rope_freq_base);
+        // A config from another model's design (different base) bails.
+        let mut cfg2 = cfg();
+        cfg2.rope_freq_base = 500_000.0;
+        let err = lower(&g, &cfg2).expect_err("mismatched base");
+        assert!(
+            err.to_string().contains("rope_freq_base"),
+            "error names the field: {err}"
+        );
+        // The cached path enforces the same invariant.
+        let mut g_cached = g.clone();
+        g_cached.max_seq_len = Some(8);
+        g_cached.rope_freq_base = 500_000.0;
+        let err = lower_cached(&g_cached, &cfg(), 8, 8).expect_err("mismatched base");
+        assert!(err.to_string().contains("rope_freq_base"));
+        // ... and the matching cached pair lowers with the base carried.
+        let p = lower_cached(&g_cached, &cfg2, 8, 8).expect("lowers");
+        assert_eq!(p.rope_freq_base, 500_000.0);
     }
 
     /// Standalone RoPE lowers to ONE head loop (a column stream), not an

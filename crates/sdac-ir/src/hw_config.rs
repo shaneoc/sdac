@@ -1,6 +1,6 @@
 //! The resolved concrete microarchitecture (`HwConfig`).
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::Precision;
@@ -57,6 +57,18 @@ pub struct HwConfig {
     pub spare_pe_cols: u32,
     pub spare_sram_rows: u32,
 
+    /// The RoPE base the vector pipe's FREQ ROM is built from (the model's
+    /// `rope_freq_base` — the design flow copies it from the model graph;
+    /// the lowering enforces the two agree, since the golden reads the same
+    /// base through the program). Defaults to [`crate::fp::ROPE_THETA_BASE`]
+    /// so pre-existing configs parse unchanged. Must be finite and >= 1.0
+    /// (the [`crate::model::ModelGraph::validate`] bound).
+    #[serde(
+        default = "crate::fp::default_rope_freq_base",
+        skip_serializing_if = "crate::fp::is_default_rope_freq_base"
+    )]
+    pub rope_freq_base: f64,
+
     /// DSE result (filled by the solver; defaults for hand-built configs).
     #[serde(default)]
     pub dse: DseSummary,
@@ -89,6 +101,13 @@ impl HwConfig {
         if self.vector_lanes == 0 {
             bail!("vector_lanes must be > 0");
         }
+        // The FREQ ROM's 34-bit frequencies: the same bound the model graph
+        // validates (the lowering enforces the two bases agree).
+        ensure!(
+            self.rope_freq_base.is_finite() && self.rope_freq_base >= 1.0,
+            "rope_freq_base must be finite and >= 1.0 (got {})",
+            self.rope_freq_base
+        );
         Ok(())
     }
 
@@ -268,6 +287,7 @@ mod tests {
             fifo_depth: 16,
             spare_pe_cols: 1,
             spare_sram_rows: 1,
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
             dse: DseSummary::default(),
         }
     }

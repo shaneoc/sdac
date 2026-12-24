@@ -66,6 +66,7 @@ fn cfg(pe_rows: u32, pe_cols: u32, dma_bus_bits: u32, w_kb: u32, a_kb: u32, c_kb
         fifo_depth: 64,
         spare_pe_cols: 8,
         spare_sram_rows: 4603,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         dse: Default::default(),
     }
 }
@@ -74,6 +75,7 @@ fn graph(layers: Vec<LayerSpec>) -> ModelGraph {
     ModelGraph {
         name: "dual-lowering".into(),
         max_seq_len: None,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers,
     }

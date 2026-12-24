@@ -764,6 +764,7 @@ mod tests {
             fifo_depth: 16,
             spare_pe_cols: (pe_cols / 8).max(1),
             spare_sram_rows: 1,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             dse: DseSummary::default(),
         }
     }
@@ -1195,6 +1196,7 @@ mod tests {
         let g = ModelGraph {
             name: "g".into(),
             max_seq_len: None,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![
                 LayerSpec::MatMul {

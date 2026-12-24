@@ -717,7 +717,9 @@ fn vec_compute(
                 // row + pos + pos_offset (the runtime sequence index of
                 // the first new token; 0 for a single-pass run — doc
                 // §5.1). `rope_row` takes the position mod 2^16, as the
-                // pipe does.
+                // pipe does, and rotates at the program's RoPE base (the
+                // FREQ ROM the pipe reads is built from the same value —
+                // the lowering enforces the two agree).
                 VecKind::RoPE => {
                     let cols = in1.len() / v.m as usize;
                     let row: Vec<i32> = (0..v.n)
@@ -728,6 +730,7 @@ fn vec_compute(
                         r.wrapping_add(v.pos).wrapping_add(pos_offset),
                         v.n,
                         v.off2,
+                        program.rope_freq_base,
                     );
                     for j in 0..v.n {
                         o[r as usize * v.n as usize + j as usize] = y[j as usize];
@@ -1631,6 +1634,7 @@ mod tests {
         ModelGraph {
             name: "t".into(),
             max_seq_len: None,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             seed: 7,
             layers,
         }
@@ -1653,6 +1657,7 @@ mod tests {
             fifo_depth: 16,
             spare_pe_cols: 1,
             spare_sram_rows: 1,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             dse: Default::default(),
         }
     }
@@ -2153,6 +2158,7 @@ mod tests {
             let g = ModelGraph {
                 name: "attn-float-ref".into(),
                 max_seq_len: None,
+                rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
                 seed,
                 layers: vec![LayerSpec::FusedAttention {
                     m,
@@ -3019,7 +3025,8 @@ mod tests {
                 .collect()
         };
         // The RoPE on the quantized values: row r at position r (the
-        // fast path's pos = 0, the runtime pos_offset = 0).
+        // fast path's pos = 0, the runtime pos_offset = 0), at the
+        // program's RoPE base.
         let rope = |vals: &[i32], rd: u32| -> Vec<i32> {
             (0..m)
                 .flat_map(|r| {
@@ -3028,6 +3035,7 @@ mod tests {
                         r,
                         d_h,
                         rd,
+                        p.rope_freq_base,
                     )
                 })
                 .collect()
@@ -3475,7 +3483,7 @@ mod tests {
                 let row: Vec<i32> = (0..2)
                     .map(|j| x[r as usize * 4 + h as usize * 2 + j as usize])
                     .collect();
-                let y = fp::rope_row(&row, r, 2, 2);
+                let y = fp::rope_row(&row, r, 2, 2, p.rope_freq_base);
                 for j in 0..2usize {
                     want[r as usize * 4 + h as usize * 2 + j] = y[j];
                 }
@@ -3633,7 +3641,7 @@ mod tests {
         let mut want = Vec::new();
         for r in 0..4u32 {
             let row: Vec<i32> = (0..4).map(|j| x[r as usize * 4 + j as usize]).collect();
-            want.extend(fp::rope_row(&row, r + 5, 4, 4));
+            want.extend(fp::rope_row(&row, r + 5, 4, 4, p_a.rope_freq_base));
         }
         assert_eq!(got_a, want);
     }
@@ -3712,6 +3720,7 @@ mod tests {
         let p = Program {
             model: "cw2".into(),
             seed: 7,
+            rope_freq_base: fp::ROPE_THETA_BASE,
             tensors,
             subroutines: vec![
                 Subroutine {

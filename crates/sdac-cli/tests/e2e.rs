@@ -538,7 +538,8 @@ fn design_compile_verify_serve_gguf_real_weights() {
 
 /// A synthetic GGUF whose every weight matrix is the BitNet fork's ternary
 /// type 36 (BitNetI2S): one block, d=16, 4 heads with GQA
-/// (`head_count_kv = 2`), ffn=32, seq_len=8, values in {-s, 0, +s} (a
+/// (`head_count_kv = 2`), ffn=32, seq_len=8, RoPE at the BitNet b1.58
+/// base (500000), values in {-s, 0, +s} (a
 /// multiple of the per-tensor absmax scale, so the type-36 round trip is
 /// bit-exact). The full pipeline must stage every tensor, run the staged
 /// weights bit-exact on the harness, and serve exactly the image-backed
@@ -572,6 +573,13 @@ fn design_compile_verify_serve_gguf_bitnet_ternary() {
     b.set_kv("llama.feed_forward_length", MetadataValue::U32(32));
     b.set_kv("llama.attention.head_count", MetadataValue::U32(4));
     b.set_kv("llama.attention.head_count_kv", MetadataValue::U32(2));
+    // RoPE on, at the BitNet b1.58 base: the extracted graph carries
+    // rope_dim = d_head = 4 (d = 16 / 4 heads) and the 500000 base, which
+    // the design copies into the config and the FREQ ROM bakes in — the
+    // verify/serve steps then run the whole pipeline (harness vs golden)
+    // at the per-model spectrum.
+    b.set_kv("llama.rope.dimension_count", MetadataValue::U32(4));
+    b.set_kv("llama.rope.freq_base", MetadataValue::F32(500_000.0));
     // dims = [in_features, out_features], in fastest (llama.cpp); every
     // numel is a multiple of the type's 128-element group.
     let s = 1.5f32;

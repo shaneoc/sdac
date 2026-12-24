@@ -606,6 +606,40 @@ fn extract_dense_block_graph() {
     // The graph must chain: input (16, 64), output (16, 64).
     assert_eq!(g.input_shape(), (16, 64));
     assert_eq!(g.output_shape(), (16, 64));
+    // No `rope.freq_base` in the file: the Llama-convention default.
+    assert_eq!(g.rope_freq_base, crate::fp::ROPE_THETA_BASE);
+}
+
+#[test]
+fn extract_rope_freq_base() {
+    // The base rides `rope.freq_base` (the GGUF float; BitNet b1.58 uses
+    // 500000) into the graph's `rope_freq_base` — the FREQ ROM the pipe
+    // builds and the golden rotates at.
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    b.set_kv("llama.rope.freq_base", MetadataValue::F32(500_000.0));
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let g = f.extract_model_graph(16).expect("extract");
+    assert_eq!(g.rope_freq_base, 500_000.0);
+    g.validate().expect("valid graph");
+
+    // A non-float value for the key is rejected (the spec carries it as a
+    // float; a mis-typed key is a file bug, not a silent default).
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    b.set_kv("llama.rope.freq_base", MetadataValue::U32(500_000));
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    assert!(f.extract_model_graph(16).is_err());
+
+    // Out-of-range bases are rejected (the FREQ ROM's 34-bit bound:
+    // base >= 1.0 keeps every frequency <= the base-invariant pair-0 one).
+    for bad in [0.5f32, 0.0] {
+        let mut b = GgufBuilder::new();
+        dense_meta(&mut b);
+        b.set_kv("llama.rope.freq_base", MetadataValue::F32(bad));
+        let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+        assert!(f.extract_model_graph(16).is_err(), "base {bad}");
+    }
 }
 
 #[test]

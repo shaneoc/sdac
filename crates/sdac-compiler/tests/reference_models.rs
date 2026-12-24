@@ -40,6 +40,7 @@ fn test_scale(precision: Precision, model: &str) -> HwConfig {
         fifo_depth: 32,
         spare_pe_cols: 4,
         spare_sram_rows: 382,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         dse: Default::default(),
     }
 }
@@ -61,6 +62,7 @@ fn dse_scale(precision: Precision, model: &str) -> HwConfig {
         fifo_depth: 64,
         spare_pe_cols: 8,
         spare_sram_rows: 4603,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         dse: Default::default(),
     }
 }

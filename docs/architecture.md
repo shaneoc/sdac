@@ -142,6 +142,16 @@ pub struct ModelGraph {
     // `validate` requires max_seq_len >= the model's token rows m (the prefill
     // must fit the context window).
     pub max_seq_len: Option<u32>,
+    // The RoPE base (theta_i = base^(-2i/d_head) per head pair; the FREQ ROM
+    // the vector pipe reads is built from it, doc §2.2). GGUF models carry
+    // it in `rope.freq_base` (BitNet b1.58 uses 500000); model files may set
+    // `rope_freq_base`. Defaults to 10000 (the Llama convention) so
+    // pre-existing model files parse unchanged; `validate` requires a finite
+    // base >= 1.0 (the bound that keeps every fixed-point frequency inside
+    // the 34-bit FREQ ROM). The lowering enforces that the config carries
+    // the same base (the golden rotates at the program's base, the pipe at
+    // the config's — they must agree for golden == RTL).
+    pub rope_freq_base: f64,
 }
 // A model file is { "meta": {...}, "models": [ModelGraph, ...] }; TOML uses
 // [[model]] arrays. `act` precisions other than Int8 are rejected at load time
@@ -176,6 +186,10 @@ pub struct HwConfig {
     pub fifo_depth: u32,             // power of two
     pub spare_pe_cols: u32,
     pub spare_sram_rows: u32,
+    // The RoPE base the FREQ ROM is built at (the model's rope_freq_base —
+    // the design copies it from the graph; the lowering enforces the pair,
+    // doc §2.2). Defaults to 10000 so pre-existing configs parse unchanged.
+    pub rope_freq_base: f64,
     // DSE result (filled by the solver, serialized alongside):
     pub dse: DseSummary,             // total_cycles, area_mm2, tops, tops_per_w
 }
@@ -246,7 +260,7 @@ SILU_LUT[i], i in 0..1024:  round(32768 * sigmoid(i/16 - 32))
 EXP_LUT[i],  i in 0..256:   round(2048  * exp(-i/16))
 ROPE_SIN_LUT[a], a in 0..1024: round(16384 * sin(2*pi*a/1024))   (i16, Q1.14)
 ROPE_FREQ_ROM[(log2(d_h/2)) << 6 | i], i in 0..64, d_h in {2..128}:
-    round((1024 / 2*pi) * 10000^(-2i/d_h) * 2^26)   (u34; pair freq F_i)
+    round((1024 / 2*pi) * base^(-2i/d_h) * 2^26)   (u34; pair freq F_i)
 ```
 
 The RoPE ROMs: `ROPE_SIN_LUT` is the Q1.14 sine over the 1024-step
@@ -254,7 +268,14 @@ full-circle index space (the cosine is the same ROM at `(a + 256) mod
 1024`). `ROPE_FREQ_ROM` precomputes each head-pair's fixed-point frequency
 `F_i` for every head-dimension class `d_h` (the uop's `k_t` field selects
 the class `log2(d_h/2)`); entries past a class's `d_h/2` pairs are zero,
-and block 7 (`d_h = 256`, unsupported) is reserved.
+and block 7 (`d_h = 256`, unsupported) is reserved. The base is a
+**per-model parameter**: the model's `rope_freq_base` (GGUF
+`rope.freq_base`; BitNet b1.58 uses 500000, the default 10000 is the
+Llama convention) — the design copies it into every candidate config and
+`build_core` bakes the ROM at it, while the golden rotates at the same
+base through the program (the lowering enforces the pair). `base >= 1.0`
+keeps every `F_i <= F_0` (pair 0, `theta_0 = 1`, is base-invariant) — the
+bound that fits the 34-bit entries; the SIN LUT itself is base-independent.
 
 Operations (exact integer semantics; the golden implements these verbatim in
 Rust and the vector pipe implements the same algorithms in RTL):
@@ -946,7 +967,8 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`L2Norm`/`Softmax`/
   indexed by the reduced exponent/mantissa), a 16-bit **SILU ROM**, a
   16-bit **SIN ROM** (Q1.14 sine over the 1024-step full circle, §2.2) and
   a 34-bit × 512-entry **FREQ ROM** (the RoPE pair frequencies, one 64-entry
-  block per head-dimension class, §2.2). All are `Rom` nodes
+  block per head-dimension class, §2.2 — built at the config's
+  `rope_freq_base`, the model's base). All are `Rom` nodes
   (combinational, registered at the pipe boundary).
 - **Per-row restoring division and integer `isqrt`** run as their own pipe
   states (`DIV`, `ISQ`); the golden mirrors them exactly. The divider is a

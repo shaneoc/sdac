@@ -565,7 +565,7 @@ fn check_act(act: Precision) -> Result<()> {
 }
 
 /// A named, seeded model graph (one `[[model]]` entry in model.toml).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelGraph {
     pub name: String,
     pub seed: u64,
@@ -579,6 +579,18 @@ pub struct ModelGraph {
     /// pre-existing model files (which omit it) parse unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_seq_len: Option<u32>,
+    /// The RoPE base (`theta_i = base^(-2i/d_h)` per head pair; the FREQ
+    /// ROM the vector pipe reads is built from it). GGUF models carry it
+    /// in `rope.freq_base` (BitNet b1.58 uses 500000); `.toml` models may
+    /// set `rope_freq_base`. Defaults to [`crate::fp::ROPE_THETA_BASE`]
+    /// (the Llama convention) so pre-existing model files parse unchanged.
+    /// Must be finite and >= 1.0 (the bound that keeps every fixed-point
+    /// frequency inside the 34-bit FREQ ROM).
+    #[serde(
+        default = "crate::fp::default_rope_freq_base",
+        skip_serializing_if = "crate::fp::is_default_rope_freq_base"
+    )]
+    pub rope_freq_base: f64,
 }
 
 impl ModelGraph {
@@ -586,6 +598,15 @@ impl ModelGraph {
         if self.layers.is_empty() {
             bail!("model `{}` has no layers", self.name);
         }
+        // The FREQ ROM's 34-bit frequencies: base >= 1.0 keeps every
+        // F_i <= F_0 (theta_0 = 1 is base-invariant); a finite base keeps
+        // the powf spectrum well-defined.
+        ensure!(
+            self.rope_freq_base.is_finite() && self.rope_freq_base >= 1.0,
+            "model `{}`: rope_freq_base must be finite and >= 1.0 (got {})",
+            self.name,
+            self.rope_freq_base
+        );
         if let Some(msl) = self.max_seq_len {
             ensure!(msl >= 1, "model `{}`: max_seq_len must be >= 1", self.name);
             let m = self.input_shape().0;
@@ -692,7 +713,7 @@ pub struct ModelMeta {
 }
 
 /// The full model file: metadata + one or more model graphs.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<ModelMeta>,
@@ -883,6 +904,7 @@ seed = 1
             seed: 1,
             layers: vec![mm()],
             max_seq_len: None,
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
         };
         none.validate().expect("None valid");
         // Some(msl) with msl >= m (the prefill length) is valid.
@@ -891,6 +913,7 @@ seed = 1
             seed: 1,
             layers: vec![mm()],
             max_seq_len: Some(32),
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
         };
         eq.validate().expect("max_seq_len == m valid");
         let gt = ModelGraph {
@@ -898,6 +921,7 @@ seed = 1
             seed: 1,
             layers: vec![mm()],
             max_seq_len: Some(128),
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
         };
         gt.validate().expect("max_seq_len > m valid");
         // max_seq_len < m is rejected: the prefill would not fit the cache.
@@ -906,6 +930,7 @@ seed = 1
             seed: 1,
             layers: vec![mm()],
             max_seq_len: Some(16),
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
         };
         assert!(small.validate().is_err());
         // max_seq_len = 0 is rejected.
@@ -914,6 +939,7 @@ seed = 1
             seed: 1,
             layers: vec![mm()],
             max_seq_len: Some(0),
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
         };
         assert!(zero.validate().is_err());
     }
@@ -957,10 +983,80 @@ seed = 1
     }
 
     #[test]
+    fn rope_freq_base_toml_round_trip() {
+        // A model file may set the RoPE base (BitNet b1.58's 500000); it
+        // round-trips through TOML and JSON.
+        let toml = r#"
+[[model]]
+name = "wide-base"
+seed = 1
+rope_freq_base = 500000.0
+  [[model.layers]]
+  kind = "MatMul"
+  m = 32
+  n = 64
+  k = 64
+  weight = "Int8"
+  act = "Int8"
+"#;
+        let file = ModelFile::from_toml(toml).expect("parses");
+        assert_eq!(file.models[0].rope_freq_base, 500_000.0);
+        let out = file.to_toml().expect("serializes");
+        assert!(
+            out.contains("rope_freq_base"),
+            "set base is serialized: {out}"
+        );
+        let reparsed = ModelFile::from_toml(&out).expect("round trip");
+        assert_eq!(file, reparsed);
+        let js = file.to_json().expect("json");
+        let reparsed = ModelFile::from_json(&js).expect("json round trip");
+        assert_eq!(file, reparsed);
+
+        // The default base is not serialized (default-base artifacts stay
+        // byte-identical) and an omitted field parses to the default.
+        let no_base = r#"
+[[model]]
+name = "plain"
+seed = 1
+  [[model.layers]]
+  kind = "MatMul"
+  m = 32
+  n = 64
+  k = 64
+  weight = "Int8"
+  act = "Int8"
+"#;
+        let f2 = ModelFile::from_toml(no_base).expect("parses");
+        assert_eq!(f2.models[0].rope_freq_base, crate::fp::ROPE_THETA_BASE);
+        let out2 = f2.to_toml().expect("serializes");
+        assert!(
+            !out2.contains("rope_freq_base"),
+            "the default base is skipped: {out2}"
+        );
+
+        // An integer literal parses into the float field (the TOML reader
+        // widens integers).
+        let int_lit = no_base.replace("seed = 1", "seed = 1\nrope_freq_base = 500000");
+        let f3 = ModelFile::from_toml(&int_lit).expect("parses");
+        assert_eq!(f3.models[0].rope_freq_base, 500_000.0);
+
+        // Out-of-range bases are rejected (the FREQ ROM's 34-bit bound).
+        for bad in ["0.5", "0.0", "-10000.0", "inf", "nan"] {
+            let bad_toml =
+                no_base.replace("seed = 1", &format!("seed = 1\nrope_freq_base = {bad}"));
+            assert!(
+                ModelFile::from_toml(&bad_toml).is_err(),
+                "base {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn shapes_and_macs() {
         let g = ModelGraph {
             name: "g".into(),
             max_seq_len: None,
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![
                 LayerSpec::RmsNorm { m: 32, n: 64 },
@@ -1035,6 +1131,7 @@ seed = 1
         let g = ModelGraph {
             name: "r".into(),
             max_seq_len: None,
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![
                 LayerSpec::RmsNorm { m: 32, n: 64 },
@@ -1068,6 +1165,7 @@ seed = 1
         let bad = ModelGraph {
             name: "b".into(),
             max_seq_len: None,
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![
                 LayerSpec::RmsNorm { m: 32, n: 64 },
@@ -1079,6 +1177,7 @@ seed = 1
         let bad2 = ModelGraph {
             name: "b2".into(),
             max_seq_len: None,
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![
                 LayerSpec::RmsNorm { m: 32, n: 64 },
@@ -1099,6 +1198,7 @@ seed = 1
         let lead = ModelGraph {
             name: "l".into(),
             max_seq_len: None,
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![
                 LayerSpec::ResidualSave { slot: 0 },
@@ -1112,6 +1212,7 @@ seed = 1
         let bad3 = ModelGraph {
             name: "b3".into(),
             max_seq_len: None,
+            rope_freq_base: crate::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![LayerSpec::ResidualSave { slot: 0 }],
         };

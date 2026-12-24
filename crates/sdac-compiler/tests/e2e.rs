@@ -47,6 +47,7 @@ fn cfg_shape(pe_rows: u32, pe_cols: u32) -> HwConfig {
         fifo_depth: 16,
         spare_pe_cols: 1,
         spare_sram_rows: 1,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         dse: Default::default(),
     }
 }
@@ -55,6 +56,7 @@ fn graph(layers: Vec<LayerSpec>) -> ModelGraph {
     ModelGraph {
         name: "e2e".into(),
         max_seq_len: None,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers,
     }
@@ -1974,6 +1976,7 @@ fn cached_graph(
     ModelGraph {
         name: "e2e-cached".into(),
         max_seq_len: Some(max_seq),
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers: vec![
             LayerSpec::FusedAttention {
@@ -2325,6 +2328,7 @@ fn dense_reference_full(
     let g = ModelGraph {
         name: "parity".into(),
         max_seq_len: None,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers,
     };
@@ -2406,6 +2410,7 @@ fn e2e_cached_gdn_parity_dense_bit_exact() -> Result<()> {
     let cached_g = ModelGraph {
         name: "gdn-parity".into(),
         max_seq_len: Some(max_seq),
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers: vec![gdn(prefill_len)],
     };
@@ -2524,6 +2529,7 @@ fn e2e_cached_attention_parity_dense_le4lsb() -> Result<()> {
     let cached_g = ModelGraph {
         name: "attn-parity".into(),
         max_seq_len: Some(max_seq),
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers: vec![attn(prefill_len)],
     };

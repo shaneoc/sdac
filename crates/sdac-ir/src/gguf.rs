@@ -629,6 +629,10 @@ impl GgufFile {
     ///   this key is present; the width is clamped to even and
     ///   `<= d_head`, and `d_head` must be a power of two in `2..=128` —
     ///   the RoPE FREQ ROM's coverage);
+    /// - `rope.freq_base` — the RoPE base (float; `theta_i =
+    ///   base^(-2i/d_head)` per head pair, BitNet b1.58 uses 500000).
+    ///   Defaults to the Llama convention (10000) when the file omits it;
+    ///   must be a finite float >= 1.0 (the FREQ ROM's 34-bit bound);
     /// - `linear_conv_kernel_dim` — when present, the model is a
     ///   Qwen3-Next/Qwen3.8-style hybrid and each block's FFN slot is a
     ///   [`LayerSpec::GatedDeltaNet`] instead of the dense FFN.
@@ -717,6 +721,23 @@ impl GgufFile {
         // clamp to None instead.
         let rope_dim = rope_dim.filter(|&rd| rd > 0);
 
+        // The RoPE base: `rope.freq_base` (the float the GGUF spec carries;
+        // BitNet b1.58 uses 500000), defaulting to the Llama convention
+        // when the file omits it. The bound matches ModelGraph's validate
+        // (finite and >= 1.0 keeps every FREQ ROM frequency in 34 bits).
+        let rope_freq_base = match get("rope.freq_base") {
+            None => crate::fp::ROPE_THETA_BASE,
+            Some(v) => v
+                .as_f32()
+                .map(f64::from)
+                .filter(|b| b.is_finite() && *b >= 1.0)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "GGUF metadata `{arch}.rope.freq_base` must be a finite float >= 1.0"
+                    )
+                })?,
+        };
+
         // The RMS norm is weighted (`RmsNormW`, carrying the learned
         // per-channel scale) when the GGUF carries that block's norm tensor,
         // and the weightless `RmsNorm` otherwise: a model without norm weights
@@ -783,6 +804,7 @@ impl GgufFile {
             seed: 7,
             layers,
             max_seq_len: None,
+            rope_freq_base,
         };
         graph.validate()?;
         Ok(graph)

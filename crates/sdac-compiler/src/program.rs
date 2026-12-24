@@ -323,10 +323,14 @@ pub struct CacheWrite {
 
 /// A lowered model: the tensor list and the named subroutines. `seed` is the
 /// model seed (weight generation).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub model: String,
     pub seed: u64,
+    /// The model's RoPE base (the golden's RoPE rows rotate at it; the
+    /// hardware's FREQ ROM is built from [`HwConfig::rope_freq_base`] —
+    /// the lowering enforces the two agree, so golden == RTL).
+    pub rope_freq_base: f64,
     pub tensors: Vec<Tensor>,
     pub subroutines: Vec<Subroutine>,
 }
@@ -334,7 +338,10 @@ pub struct Program {
 impl Program {
     /// A single-subroutine program — the common case, one `"main"`
     /// subroutine. Cached programs carry `["prefill", "decode"]` and are
-    /// built from the struct directly.
+    /// built from the struct directly. The RoPE base defaults to
+    /// [`sdac_ir::fp::ROPE_THETA_BASE`] (hand-built programs carry no
+    /// model graph); [`crate::lowering::lower`] overwrites it from the
+    /// graph.
     pub fn single(
         model: &str,
         seed: u64,
@@ -346,6 +353,7 @@ impl Program {
         Program {
             model: model.into(),
             seed,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             tensors,
             subroutines: vec![Subroutine {
                 name: "main".into(),

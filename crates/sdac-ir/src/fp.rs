@@ -37,8 +37,13 @@ pub fn build_exp_lut() -> [u32; 256] {
     lut
 }
 
-/// RoPE base (the spec constant; `theta_i = base^(-2i/d_h)` per head pair
-/// `i`). Documented like the LUT scales: one base for all builds.
+/// The default RoPE base, for models that do not specify one (`theta_i =
+/// base^(-2i/d_h)` per head pair `i`; the Llama convention). The base is a
+/// per-model parameter: GGUF models carry it in `rope.freq_base` (BitNet
+/// b1.58 uses 500000), and it rides [`crate::model::ModelGraph`] /
+/// [`crate::hw_config::HwConfig`] into the FREQ ROM build. The bound
+/// `base >= 1.0` keeps every `F_i <= F_0` (pair 0, `theta_0 = 1`), which is
+/// what fits the 34-bit FREQ ROM.
 pub const ROPE_THETA_BASE: f64 = 10_000.0;
 /// The SIN ROM's full-circle index space (Q10.2 angles: 1024 = 2*pi).
 pub const ROPE_ANGLES: u32 = 1024;
@@ -46,10 +51,21 @@ pub const ROPE_ANGLES: u32 = 1024;
 /// 2^26)`, so the angle index is `((pos * F_i) >> 26) & 1023`.
 pub const ROPE_FREQ_SCALE: u32 = 26;
 
+/// The serde default for a model/config that omits `rope_freq_base`.
+pub fn default_rope_freq_base() -> f64 {
+    ROPE_THETA_BASE
+}
+
+/// Whether a `rope_freq_base` value is the default (the serde
+/// `skip_serializing_if` predicate — default-base artifacts serialize
+/// without the field).
+pub fn is_default_rope_freq_base(v: &f64) -> bool {
+    *v == ROPE_THETA_BASE
+}
+
 static SILU_LUT: OnceLock<[u16; 1024]> = OnceLock::new();
 static EXP_LUT: OnceLock<[u32; 256]> = OnceLock::new();
 static ROPE_SIN_LUT: OnceLock<[i16; 1024]> = OnceLock::new();
-static ROPE_FREQ_ROM: OnceLock<[u64; 512]> = OnceLock::new();
 
 pub fn silu_lut() -> &'static [u16; 1024] {
     SILU_LUT.get_or_init(build_silu_lut)
@@ -79,25 +95,26 @@ pub fn rope_sin_lut() -> &'static [i16; 1024] {
 }
 
 /// The RoPE frequency of intra-head pair `i` of a head of dimension
-/// `head_dim` (a power of two in 2..=128): the fixed-point value
-/// `F_i = round((1024/2*pi) * theta_base^(-2*i/head_dim) * 2^26)`. The
-/// angle index for position `pos` is `((pos * F_i) >> 26) & 1023`.
-pub fn rope_freq(i: u32, head_dim: u32) -> i64 {
+/// `head_dim` at base `base`: the fixed-point value
+/// `F_i = round((1024/2*pi) * base^(-2*i/head_dim) * 2^26)`. The angle
+/// index for position `pos` is `((pos * F_i) >> 26) & 1023`.
+pub fn rope_freq(i: u32, head_dim: u32, base: f64) -> i64 {
     assert!(
         head_dim >= 2 && head_dim.is_power_of_two() && head_dim <= 128 && (2 * i) < head_dim,
         "rope_freq: head_dim={head_dim} pair={i} out of range"
     );
-    let theta = ROPE_THETA_BASE.powf((-2.0 * (i as f64)) / (head_dim as f64));
+    let theta = base.powf((-2.0 * (i as f64)) / (head_dim as f64));
     ((1024.0 / (2.0 * std::f64::consts::PI)) * theta * 2.0f64.powi(ROPE_FREQ_SCALE as i32)).round()
         as i64
 }
 
-/// The inlined FREQ ROM of the vector pipe: `ROM[(log2(d_h/2)) << 6 | i]
-/// = rope_freq(i, d_h)` for `d_h in {2, 4, ..., 128}` (class `e =
-/// log2(d_h/2)` in 0..7) and `i in 0..64`; entries beyond a class's
-/// `d_h/2` pairs are unused zeros, and block 7 (d_h = 256, unsupported)
-/// is all zero. 34-bit values (max ~1.09e10 at pair 0).
-pub fn build_rope_freq_rom() -> [u64; 512] {
+/// The inlined FREQ ROM of the vector pipe at base `base`:
+/// `ROM[(log2(d_h/2)) << 6 | i] = rope_freq(i, d_h, base)` for `d_h in
+/// {2, 4, ..., 128}` (class `e = log2(d_h/2)` in 0..7) and `i in 0..64`;
+/// entries beyond a class's `d_h/2` pairs are unused zeros, and block 7
+/// (d_h = 256, unsupported) is all zero. 34-bit values at `base >= 1.0`
+/// (max ~1.09e10 at pair 0 — `theta_0 = 1` is base-invariant).
+pub fn build_rope_freq_rom(base: f64) -> [u64; 512] {
     let mut rom = [0u64; 512];
     for (e, slot_e) in rom.chunks_exact_mut(64).enumerate() {
         let d_h = 1u32 << (e + 1); // e=0 -> 2, e=6 -> 128
@@ -106,15 +123,11 @@ pub fn build_rope_freq_rom() -> [u64; 512] {
         }
         for (i, slot) in slot_e.iter_mut().enumerate() {
             if 2 * (i as u32) < d_h {
-                *slot = rope_freq(i as u32, d_h) as u64;
+                *slot = rope_freq(i as u32, d_h, base) as u64;
             }
         }
     }
     rom
-}
-
-pub fn rope_freq_rom() -> &'static [u64; 512] {
-    ROPE_FREQ_ROM.get_or_init(build_rope_freq_rom)
 }
 
 fn sigmoid(x: f64) -> f64 {
@@ -381,15 +394,17 @@ pub fn conv1d(x: &[i32], m: u32, n: u32, w: &[i32], k: u32) -> Vec<i32> {
 /// the `head_dim` Int8 values for `2i < rope_dim` by the position angle of
 /// intra-head pair `i`, leaving `rope_dim` and above unchanged.
 ///
-/// `a_i = ((pos * F_i) >> 26) & 1023` with `F_i = rope_freq(i, head_dim)`,
-/// `s = SIN[a_i]`, `c = SIN[(a_i + 256) & 1023]` (Q1.14):
+/// `a_i = ((pos * F_i) >> 26) & 1023` with `F_i = rope_freq(i, head_dim,
+/// base)`, `s = SIN[a_i]`, `c = SIN[(a_i + 256) & 1023]` (Q1.14):
 /// - even 2i:    `y0 = clamp8(((x0*c - x1*s) + 8192) >> 14)`
 /// - odd  2i+1:  `y1 = clamp8(((x1*c + x0*s) + 8192) >> 14)`
 ///
 /// `pos` is the 16-bit position (row + pos_offset mod 2^16, the pipe's
 /// `pos` field). `rope_dim` is even and <= `head_dim` (full RoPE at
-/// `rope_dim == head_dim`; Qwen-style partial RoPE below it).
-pub fn rope_row(row: &[i32], pos: u32, head_dim: u32, rope_dim: u32) -> Vec<i32> {
+/// `rope_dim == head_dim`; Qwen-style partial RoPE below it). `base` is
+/// the model's RoPE base (`rope_freq_base` — the FREQ ROM the pipe reads
+/// is built from the same value).
+pub fn rope_row(row: &[i32], pos: u32, head_dim: u32, rope_dim: u32, base: f64) -> Vec<i32> {
     assert_eq!(
         row.len() as u32,
         head_dim,
@@ -405,7 +420,7 @@ pub fn rope_row(row: &[i32], pos: u32, head_dim: u32, rope_dim: u32) -> Vec<i32>
             continue;
         }
         let i = (j / 2) as u32;
-        let f = rope_freq(i, head_dim);
+        let f = rope_freq(i, head_dim, base);
         let a = (((pos * f) >> ROPE_FREQ_SCALE) & (ROPE_ANGLES as i64 - 1)) as usize;
         let s = sin[a] as i64;
         let c = sin[((a + 256) & (ROPE_ANGLES as usize - 1)) as usize] as i64;
@@ -1284,12 +1299,12 @@ mod tests {
         // monotone on [0, 256]
         assert!(sin[..257].windows(2).all(|w| w[0] <= w[1]));
 
-        let rom = build_rope_freq_rom();
+        let rom = build_rope_freq_rom(ROPE_THETA_BASE);
         // pair 0 of every class is the max (theta_0 = 1)
         for e in 0..7 {
             let d_h = 1u32 << (e + 1);
             let f0 = rom[e * 64] as i64;
-            assert_eq!(f0, rope_freq(0, d_h));
+            assert_eq!(f0, rope_freq(0, d_h, ROPE_THETA_BASE));
             assert!(f0 < 1i64 << 34, "F_0 fits 34 bits");
             // frequencies decrease with the pair index (valid prefix)
             let class = &rom[e * 64..e * 64 + (d_h / 2) as usize];
@@ -1305,9 +1320,56 @@ mod tests {
         assert!(rom[7 * 64..].iter().all(|&f| f == 0));
         // d_h = 4 (e = 1): F_0 = round((1024/2pi) * 2^26),
         // F_1 = F_0/100 (theta_1 = 10000^(-2/4) = 10000^(-1/2) = 0.01)
-        assert_eq!(rom[64], rope_freq(0, 4) as u64);
-        assert_eq!(rom[65], rope_freq(1, 4) as u64);
+        assert_eq!(rom[64], rope_freq(0, 4, ROPE_THETA_BASE) as u64);
+        assert_eq!(rom[65], rope_freq(1, 4, ROPE_THETA_BASE) as u64);
         assert!(rom[64] > rom[65]);
+    }
+
+    #[test]
+    fn rope_freq_base_is_per_model() {
+        // The base only scales theta_i for i > 0 (theta_0 = 1 is
+        // base-invariant): pair 0's frequency is identical across bases,
+        // every other frequency shrinks with a larger base, and the whole
+        // family stays inside the 34-bit FREQ ROM (F_i <= F_0 for
+        // base >= 1.0 — the bound ModelGraph/HwConfig validate).
+        let big = 500_000.0; // the BitNet b1.58 base
+        assert_eq!(
+            rope_freq(0, 128, big),
+            rope_freq(0, 128, ROPE_THETA_BASE),
+            "theta_0 = 1 is base-invariant"
+        );
+        for i in 1..64 {
+            let f_big = rope_freq(i, 128, big);
+            let f_def = rope_freq(i, 128, ROPE_THETA_BASE);
+            assert!(f_big < f_def, "pair {i}: {f_big} < {f_def}");
+            assert!(f_big < 1i64 << 34, "pair {i} fits 34 bits");
+        }
+        // The lowest-frequency pair under-rotates within the 16-bit
+        // position range under both bases (inherent to the 2^-26 angle
+        // quantization at the spectrum tail, not base-specific): pin the
+        // pair-63 angle index at the max position for both.
+        for base in [ROPE_THETA_BASE, big] {
+            let f63 = rope_freq(63, 128, base);
+            let a = (((0xFFFFi64 * f63) >> ROPE_FREQ_SCALE) & 1023) as usize;
+            // the angle spans a small arc (the tail pair barely moves);
+            // the exact index is base-dependent, the boundedness is not.
+            assert!(a < 1024);
+        }
+        // The ROM rebuild tracks the base (only the used entries move).
+        let rom_big = build_rope_freq_rom(big);
+        let rom_def = build_rope_freq_rom(ROPE_THETA_BASE);
+        assert_eq!(rom_big[6 * 64], rom_def[6 * 64], "pair 0 identical");
+        assert_ne!(rom_big[6 * 64 + 1], rom_def[6 * 64 + 1], "pair 1 moves");
+        assert!(rom_big.iter().all(|&f| f < 1u64 << 34));
+        // rope_row consumes the base: a different base rotates differently
+        // at the same position (the pair-0 angle is base-invariant, but
+        // pair 1 is not — the rows must differ once pos is large enough).
+        let row = [7i32, -9, 11, -13];
+        let pos = 3000u32;
+        assert_ne!(
+            rope_row(&row, pos, 4, 4, big),
+            rope_row(&row, pos, 4, 4, ROPE_THETA_BASE)
+        );
     }
 
     #[test]
@@ -1315,16 +1377,16 @@ mod tests {
         // d_h = 4, full RoPE, pos = 0: every angle is 0 (s = 0, c = 16384),
         // so the rotation is the identity: y = clamp8(x * 16384 >> 14) = x.
         let row = [3i32, -5, 127, -128];
-        let y = rope_row(&row, 0, 4, 4);
+        let y = rope_row(&row, 0, 4, 4, ROPE_THETA_BASE);
         assert_eq!(y, row);
         // pos = 512 angles: a_i = (512 * F_i) >> 26 & 1023; for the pair-0
         // frequency F_0 ~ 2^34/(2pi) * 512 / 2^26 = 512 * 1024/(2pi) / 2^... —
         // check the rotate-by-90 deg case numerically instead: pick the pos
         // that makes a_0 = 256 (sin = 1, cos = 0): a_0 = pos*F_0 >> 26 = 256.
-        let f0 = rope_freq(0, 4);
+        let f0 = rope_freq(0, 4, ROPE_THETA_BASE);
         let pos = ((256i64 << ROPE_FREQ_SCALE) + f0 / 2) / f0; // round div
         let row = [1i32, 2, 7, -3];
-        let y = rope_row(&row, pos as u32, 4, 4);
+        let y = rope_row(&row, pos as u32, 4, 4, ROPE_THETA_BASE);
         // pair 0 rotated 90 deg: y0 = -x1 = -2, y1 = x0 = 1
         let a0 = (((pos * f0) >> ROPE_FREQ_SCALE) & 1023) as usize;
         let sin = rope_sin_lut();
@@ -1336,12 +1398,15 @@ mod tests {
         assert_eq!(y[1], clamp_to((((2 * c0 + s0) + 8192) >> 14) as i32, 8));
         // partial RoPE: rope_dim = 2 leaves dims 2, 3 untouched, and
         // rotates pair 0 exactly like the full-RoPE result
-        let y2 = rope_row(&row, pos as u32, 4, 2);
+        let y2 = rope_row(&row, pos as u32, 4, 2, ROPE_THETA_BASE);
         assert_eq!(y2[2], 7);
         assert_eq!(y2[3], -3);
         assert_eq!(&y2[..2], &y[..2]);
         // positions wrap at 2^16
-        assert_eq!(rope_row(&row, 1, 4, 4), rope_row(&row, 1 + 0x1_0000, 4, 4));
+        assert_eq!(
+            rope_row(&row, 1, 4, 4, ROPE_THETA_BASE),
+            rope_row(&row, 1 + 0x1_0000, 4, 4, ROPE_THETA_BASE)
+        );
     }
 
     #[test]

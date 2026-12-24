@@ -127,6 +127,9 @@ fn candidate_config(
         fifo_depth: next_pow2(4.max(pr)),
         spare_pe_cols: (pc / 8).max(1),
         spare_sram_rows: 1,
+        // The model's RoPE base: the FREQ ROM the candidate builds must
+        // rotate at the model's spectrum (the lowering enforces the pair).
+        rope_freq_base: model.rope_freq_base,
         dse: Default::default(),
     };
     // spare_sram_rows needs the slice depths (which need the spare columns):
@@ -490,6 +493,7 @@ mod tests {
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
             max_seq_len: None,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::RmsNorm { m: 8, n: 8 }],
         };
@@ -518,6 +522,7 @@ mod tests {
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
             max_seq_len: None,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::MatMul {
                 m: 8,
@@ -565,6 +570,7 @@ mod tests {
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
             max_seq_len: None,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::FusedAttention {
                 m: 65,
@@ -591,6 +597,7 @@ mod tests {
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
             max_seq_len: None,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::MatMul {
                 m: 64,
@@ -614,6 +621,7 @@ mod tests {
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
             max_seq_len: None,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![
                 sdac_ir::model::LayerSpec::RmsNorm { m: 8, n: 8 },
@@ -646,6 +654,7 @@ mod tests {
         sdac_ir::model::ModelGraph {
             name: "g".into(),
             max_seq_len: None,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::MatMul {
                 m: 8,
@@ -724,6 +733,7 @@ mod tests {
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
             max_seq_len: None,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::FusedAttention {
                 m: 65,

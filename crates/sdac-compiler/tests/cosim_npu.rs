@@ -100,6 +100,7 @@ fn cosim_cfg(precision: Precision, model: &str) -> HwConfig {
         fifo_depth: 32,
         spare_pe_cols: 4,
         spare_sram_rows: 382,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         dse: Default::default(),
     }
 }
@@ -212,6 +213,7 @@ fn cosim_cfg8(model: &str) -> HwConfig {
         fifo_depth: 16,
         spare_pe_cols: 1,
         spare_sram_rows: 1,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         dse: Default::default(),
     }
 }
@@ -237,6 +239,7 @@ fn cosim_cfg16(model: &str) -> HwConfig {
         fifo_depth: 16,
         spare_pe_cols: 1,
         spare_sram_rows: 1,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         dse: Default::default(),
     }
 }
@@ -249,6 +252,7 @@ fn pre_norm_block() -> ModelGraph {
     ModelGraph {
         name: "pre_norm_block".into(),
         max_seq_len: None,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers: vec![
             LayerSpec::ResidualSave { slot: 0 },
@@ -477,6 +481,7 @@ fn cosim_gdn_head_loops_16x16_bit_exact() {
     let g = ModelGraph {
         name: "gdn_loops".into(),
         max_seq_len: None,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers: vec![LayerSpec::GatedDeltaNet {
             m: 8,
@@ -510,6 +515,7 @@ fn cosim_cfg_nested32(model: &str) -> HwConfig {
         fifo_depth: 32,
         spare_pe_cols: 4,
         spare_sram_rows: 382,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         dse: Default::default(),
     }
 }
@@ -536,6 +542,7 @@ fn cosim_attention_head_loops_32x32_bit_exact() {
     let g = ModelGraph {
         name: "attn_loops".into(),
         max_seq_len: None,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers: vec![LayerSpec::FusedAttention {
             m: 8,
@@ -623,6 +630,7 @@ fn cosim_flash_attention_8x8_bit_exact() {
     let g = ModelGraph {
         name: "flash_loops".into(),
         max_seq_len: None,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers: vec![LayerSpec::FusedAttention {
             m: 32,
@@ -736,6 +744,7 @@ fn cosim_flash_attention_gqa_rope_8x8_bit_exact() {
     let g = ModelGraph {
         name: "flash_gqa_loops".into(),
         max_seq_len: None,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers: vec![LayerSpec::FusedAttention {
             m: 32,

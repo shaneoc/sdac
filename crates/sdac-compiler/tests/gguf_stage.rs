@@ -44,6 +44,7 @@ fn cfg() -> HwConfig {
         fifo_depth: 16,
         spare_pe_cols: 1,
         spare_sram_rows: 1,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         dse: Default::default(),
     }
 }

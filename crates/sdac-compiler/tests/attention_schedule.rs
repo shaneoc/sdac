@@ -36,6 +36,7 @@ fn single_tile_cfg() -> HwConfig {
         fifo_depth: 64,
         spare_pe_cols: 8,
         spare_sram_rows: 18940,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         dse: Default::default(),
     }
 }
@@ -45,6 +46,7 @@ fn block_model() -> ModelGraph {
     ModelGraph {
         name: "block_regress".into(),
         max_seq_len: None,
+        rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
         seed: 7,
         layers: vec![
             LayerSpec::RmsNorm { m: 32, n: 64 },

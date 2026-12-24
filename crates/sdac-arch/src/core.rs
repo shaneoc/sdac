@@ -916,10 +916,12 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let silu_data: Vec<u64> = fp::silu_lut().iter().map(|v| u64::from(*v)).collect();
     let exp_data: Vec<u64> = fp::exp_lut().iter().map(|v| u64::from(*v)).collect();
     // RoPE LUTs (doc §2.2): the 512 x 34-bit FREQ ROM (class e =
-    // log2(d_h/2), entry i: F_i = round((1024/2pi)·theta^(-2i/d_h)·2^26))
-    // and the 1024 x 16-bit Q1.14 SIN LUT (i16 two's complement, extended
-    // at use).
-    let freq_data: Vec<u64> = fp::rope_freq_rom().to_vec();
+    // log2(d_h/2), entry i: F_i = round((1024/2pi)·base^(-2i/d_h)·2^26),
+    // built at the config's rope_freq_base — the model's base, which the
+    // lowering enforces equals the graph's so the golden rotates at the
+    // same spectrum) and the 1024 x 16-bit Q1.14 SIN LUT (i16 two's
+    // complement, extended at use).
+    let freq_data: Vec<u64> = fp::build_rope_freq_rom(cfg.rope_freq_base).to_vec();
     let sin_data: Vec<u64> = fp::rope_sin_lut()
         .iter()
         .map(|v| u64::from(*v as u16))
@@ -3328,6 +3330,7 @@ mod tests {
             fifo_depth: 16,
             spare_pe_cols: 1,
             spare_sram_rows: 1,
+            rope_freq_base: sdac_ir::fp::ROPE_THETA_BASE,
             dse: Default::default(),
         }
     }
@@ -4795,7 +4798,20 @@ mod tests {
 
     #[test]
     fn core_vec_rope() {
-        let cfg = test_cfg();
+        rope_at_base(fp::ROPE_THETA_BASE);
+    }
+
+    /// The FREQ ROM is built at the config's `rope_freq_base`: the pipe
+    /// rotates at the model's spectrum (BitNet b1.58's 500000), bit-exact
+    /// against the golden's `rope_row` at the same base.
+    #[test]
+    fn core_vec_rope_custom_base() {
+        rope_at_base(500_000.0);
+    }
+
+    fn rope_at_base(base: f64) {
+        let mut cfg = test_cfg();
+        cfg.rope_freq_base = base;
         let bus = cfg.dma_bus_bits;
         let mut ctx = Context::new();
         build_core(&mut ctx, &cfg).expect("build");
@@ -4817,7 +4833,7 @@ mod tests {
         for i in 0..8u32 {
             let row = v_a_row(&mut sim, &mut ext, bus, 0, i as u64);
             let in_row: Vec<i32> = (0..8).map(|j| i32::from(r2_val(i, j))).collect();
-            let want = fp::rope_row(&in_row, i + 5, 8, 8);
+            let want = fp::rope_row(&in_row, i + 5, 8, 8, base);
             for j in 0..8u32 {
                 assert_eq!(row[j as usize], want[j as usize] as i8, "rope A[{i}][{j}]");
             }
@@ -4836,7 +4852,7 @@ mod tests {
         for i in 0..8u32 {
             let row = v_a_row(&mut sim, &mut ext, bus, 0, i as u64);
             let in_row: Vec<i32> = (0..8).map(|j| i32::from(r2_val(i + 2, j))).collect();
-            let want = fp::rope_row(&in_row, i, 8, 4);
+            let want = fp::rope_row(&in_row, i, 8, 4, base);
             for j in 0..8u32 {
                 assert_eq!(row[j as usize], want[j as usize] as i8, "rope4 A[{i}][{j}]");
             }
