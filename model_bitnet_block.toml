@@ -10,9 +10,12 @@
 # - Ternary weights are multiplierless (add/sub/skip) — the array
 #   precision mode is ternary, and the DSE prices it with
 #   pe_area_ternary_um2 / pe_energy_ternary_pj.
-# - DSE: every grid point is feasible (no attention bounds); the sweep
-#   selects 64x64 (it amortizes the k-sweep) and trades SRAM size and
-#   bus width within the budget.
+# - DSE: every grid point except pe_cols=2 is feasible (no attention
+#   bounds; a 2-wide array cannot address the ternary W rows' column
+#   sub-tiles — 2 is not a whole number of 2-bit packed elements, so
+#   `packed_n_fit` rejects it at fit). The sweep selects 64x64 (it
+#   amortizes the k-sweep) and trades SRAM size and bus width within the
+#   budget.
 
 [meta]
 description = "bitnet-style block (m=32, d=64): ternary Relu2FFN + residual"

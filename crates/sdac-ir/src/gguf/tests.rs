@@ -801,6 +801,159 @@ fn extract_lm_head_epilogue() {
 }
 
 #[test]
+fn extract_ffn_ternary_detection() {
+    // The FFN stages ternary when all three of the block's ffn weight
+    // tensors are the BitNet fork's type 36 (BitNetI2_S): their per-tensor
+    // absmax scale makes {-s, 0, +s} requantize to {-1, 0, +1} losslessly
+    // (~4x smaller off-chip image / DMA bandwidth). The decision is per
+    // block: a mixed or missing ffn tensor keeps that block's FFN Int8.
+    // Attention stays Int8 either way — it sets the model's array
+    // precision (`model_precision`), which `attention_fit` requires to be
+    // Int8 (and {-s, 0, +s} -> {-127, 0, +127} is lossless anyway).
+    let ffn = |weight: Precision, sub_norm: bool| -> LayerSpec {
+        LayerSpec::BitNetFFN {
+            m: 16,
+            d: 64,
+            ffn: 128,
+            weight,
+            act: Precision::Int8,
+            sub_norm,
+        }
+    };
+    let type36 = |b: &mut GgufBuilder, blk: u32, sub_norm: bool| {
+        for (name, dims) in [
+            (format!("blk.{blk}.ffn_gate.weight"), [64u32, 128]),
+            (format!("blk.{blk}.ffn_up.weight"), [64, 128]),
+            (format!("blk.{blk}.ffn_down.weight"), [128, 64]),
+        ] {
+            b.add_tensor_quantized(
+                &name,
+                &dims,
+                GgmlType::BitNetI2S,
+                &vals((dims[0] * dims[1]) as usize),
+            )
+            .expect("type-36 tensor");
+        }
+        if sub_norm {
+            b.add_tensor_quantized(
+                &format!("blk.{blk}.ffn_sub_norm.weight"),
+                &[128],
+                GgmlType::F32,
+                &vals(128),
+            )
+            .expect("sub-norm tensor");
+        }
+    };
+
+    // Block 0's ffn tensors are all type 36 -> Ternary; block 1 carries no
+    // ffn tensors at all -> Int8 (the per-block decision). The sub-norm
+    // tensor does not affect the decision (it stages as a raw-Int8 Conv1D
+    // operand, never the array precision).
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    type36(&mut b, 0, true);
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let g = f.extract_model_graph(16).expect("extract");
+    let ffns: Vec<&LayerSpec> = g
+        .layers
+        .iter()
+        .filter(|l| matches!(l, LayerSpec::BitNetFFN { .. }))
+        .collect();
+    assert_eq!(
+        ffns[0],
+        &ffn(Precision::Ternary, true),
+        "all-type-36 block 0 stages ternary (with its sub-norm)"
+    );
+    assert_eq!(
+        ffns[1],
+        &ffn(Precision::Int8, false),
+        "block 1 without ffn tensors stays Int8"
+    );
+    // Attention is Int8 in both blocks (it sets the array precision).
+    assert!(
+        g.layers
+            .iter()
+            .filter(|l| matches!(l, LayerSpec::FusedAttention { .. }))
+            .all(|l| matches!(
+                l,
+                LayerSpec::FusedAttention {
+                    weight: Precision::Int8,
+                    ..
+                }
+            )),
+        "attention stays Int8"
+    );
+    g.validate().expect("valid graph");
+
+    // Mixed types (gate/up type 36, down F32) -> Int8: one layer, one
+    // weight precision.
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    for (name, dims) in [
+        ("blk.0.ffn_gate.weight", [64u32, 128]),
+        ("blk.0.ffn_up.weight", [64, 128]),
+    ] {
+        b.add_tensor_quantized(
+            name,
+            &dims,
+            GgmlType::BitNetI2S,
+            &vals((dims[0] * dims[1]) as usize),
+        )
+        .expect("type-36 tensor");
+    }
+    b.add_tensor_quantized(
+        "blk.0.ffn_down.weight",
+        &[128, 64],
+        GgmlType::F32,
+        &vals(128 * 64),
+    )
+    .expect("down as F32");
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let g = f.extract_model_graph(16).expect("extract");
+    assert_eq!(
+        g.layers
+            .iter()
+            .find(|l| matches!(l, LayerSpec::BitNetFFN { .. }))
+            .map(|l| match l {
+                LayerSpec::BitNetFFN { weight, .. } => *weight,
+                _ => unreachable!(),
+            }),
+        Some(Precision::Int8),
+        "a mixed-precision block stays Int8"
+    );
+
+    // A plain quantized block (Q8_0 everywhere) -> Int8, as before.
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    for (name, dims) in [
+        ("blk.0.ffn_gate.weight", [64u32, 128]),
+        ("blk.0.ffn_up.weight", [64, 128]),
+        ("blk.0.ffn_down.weight", [128, 64]),
+    ] {
+        b.add_tensor_quantized(
+            name,
+            &dims,
+            GgmlType::Q8_0,
+            &vals((dims[0] * dims[1]) as usize),
+        )
+        .expect("q8 tensor");
+    }
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let g = f.extract_model_graph(16).expect("extract");
+    assert_eq!(
+        g.layers
+            .iter()
+            .find(|l| matches!(l, LayerSpec::BitNetFFN { .. }))
+            .map(|l| match l {
+                LayerSpec::BitNetFFN { weight, .. } => *weight,
+                _ => unreachable!(),
+            }),
+        Some(Precision::Int8),
+        "a Q8_0 block stays Int8"
+    );
+}
+
+#[test]
 fn extract_ffn_sub_norm_detection() {
     // The same dense model, but the block carries the learned
     // `ffn_sub_norm.weight` (the BitNet convention): the FFN carries the

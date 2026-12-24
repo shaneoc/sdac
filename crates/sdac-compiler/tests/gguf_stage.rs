@@ -269,14 +269,28 @@ fn tensor<'a>(program: &'a Program, name: &str) -> &'a Tensor {
 }
 
 /// The requantized program-orientation matrix of a dequantized GGUF
-/// tensor: `W[i][j] = q[i + j * rows]` (the [in, out] storage transposed
-/// into the program's (rows = in, cols = out) row-major layout).
+/// tensor at Int8 (the [in, out] storage transposed into the program's
+/// (rows = in, cols = out) row-major layout).
 fn program_matrix(gguf: &GgufFile, name: &str, rows: u32, cols: u32) -> Vec<i32> {
+    program_matrix_at(gguf, name, rows, cols, Precision::Int8)
+}
+
+/// The requantized program-orientation matrix of a dequantized GGUF
+/// tensor at `precision`: `W[i][j] = q[i + j * rows]` (the [in, out]
+/// storage transposed into the program's (rows = in, cols = out)
+/// row-major layout).
+fn program_matrix_at(
+    gguf: &GgufFile,
+    name: &str,
+    rows: u32,
+    cols: u32,
+    precision: Precision,
+) -> Vec<i32> {
     let deq = gguf
         .dequantize_named(name)
         .expect("dequantizes")
         .expect("tensor present");
-    let q = requantize(&deq, Precision::Int8);
+    let q = requantize(&deq, precision);
     let mut vals = vec![0i32; (rows * cols) as usize];
     for i in 0..rows {
         for j in 0..cols {
@@ -289,9 +303,13 @@ fn program_matrix(gguf: &GgufFile, name: &str, rows: u32, cols: u32) -> Vec<i32>
 
 /// The packed bytes of a `rows x cols` Int8 block.
 fn packed(rows: u32, cols: u32, vals: &[i32]) -> Vec<u8> {
-    let mut buf =
-        vec![0u8; rows as usize * sdac_ir::packed_row_bytes(cols, Precision::Int8) as usize];
-    pack_weights(&mut buf, rows, vals, cols, Precision::Int8).expect("packs");
+    packed_at(rows, cols, vals, Precision::Int8)
+}
+
+/// The packed bytes of a `rows x cols` block at `precision`.
+fn packed_at(rows: u32, cols: u32, vals: &[i32], precision: Precision) -> Vec<u8> {
+    let mut buf = vec![0u8; rows as usize * sdac_ir::packed_row_bytes(cols, precision) as usize];
+    pack_weights(&mut buf, rows, vals, cols, precision).expect("packs");
     buf
 }
 
@@ -571,18 +589,24 @@ fn gguf_lm_head_epilogue_cached_lowering() {
     assert_eq!(w9.domain, Domain::W);
 }
 
-/// The staged values must land exactly on the ternary set {0, ±127}:
-/// the type-36 scale is the tensor absmax, so {-s, 0, +s} requantizes to
-/// {-127, 0, +127} with no rounding loss.
-fn assert_ternary(name: &str, vals: &[i32]) {
+/// The staged values of a type-36 source must land exactly on the
+/// requantized ternary set: the per-tensor absmax scale maps
+/// {-s, 0, +s} to {0, ±127} at Int8 and {0, ±1} at Ternary, with no
+/// rounding loss.
+fn assert_ternary(name: &str, vals: &[i32], precision: Precision) {
+    let range = match precision {
+        Precision::Int8 => 127,
+        Precision::Int4 => 7,
+        Precision::Ternary => 1,
+    };
     let off: Vec<i32> = vals
         .iter()
         .copied()
-        .filter(|&v| v != 0 && v != 127 && v != -127)
+        .filter(|&v| v != 0 && v.abs() != range)
         .collect();
     assert!(
         off.is_empty(),
-        "{name}: staged values must be {{0, ±127}}, off-set values: {off:?}"
+        "{name}: staged values must be {{0, ±{range}}}, off-set values: {off:?}"
     );
 }
 
@@ -596,14 +620,15 @@ fn assert_sliced_staged(
     gguf: &GgufFile,
     name: &str,
     gguf_name: &str,
+    precision: Precision,
     rows: u32,
     cols: u32,
     heads: u32,
     slice: u32,
     column_sliced: bool,
 ) {
-    let vals = program_matrix(gguf, gguf_name, rows, cols);
-    assert_ternary(name, &vals);
+    let vals = program_matrix_at(gguf, gguf_name, rows, cols, precision);
+    assert_ternary(name, &vals, precision);
     let t = tensor(&bundle.program, name);
     let region = bundle.plan.region(t.id).expect("region");
     let (br, bc) = if column_sliced {
@@ -624,7 +649,7 @@ fn assert_sliced_staged(
                     vals[r as usize * cols as usize + c as usize];
             }
         }
-        let want = packed(br, bc, &block);
+        let want = packed_at(br, bc, &block, precision);
         let base = region.block_addr(h * slice) as usize;
         assert_eq!(
             &bundle.ext_image[base..base + want.len()],
@@ -635,20 +660,28 @@ fn assert_sliced_staged(
 }
 
 /// The staged bytes of one dense weight tensor: the whole requantized
-/// program matrix packed at the region's external address.
+/// program matrix packed at the region's external address. The region's
+/// row stride is the tensor precision's packed width (a ternary tensor's
+/// region is ~4x smaller than the same matrix at Int8).
 fn assert_dense_staged(
     bundle: &Bundle,
     gguf: &GgufFile,
     name: &str,
     gguf_name: &str,
+    precision: Precision,
     rows: u32,
     cols: u32,
 ) {
-    let vals = program_matrix(gguf, gguf_name, rows, cols);
-    assert_ternary(name, &vals);
+    let vals = program_matrix_at(gguf, gguf_name, rows, cols, precision);
+    assert_ternary(name, &vals, precision);
     let t = tensor(&bundle.program, name);
     let region = bundle.plan.region(t.id).expect("region");
-    let want = packed(rows, cols, &vals);
+    assert_eq!(
+        region.stride,
+        sdac_ir::packed_row_bytes(cols, precision),
+        "{name}: the region is sized at the tensor's packing width"
+    );
+    let want = packed_at(rows, cols, &vals, precision);
     let base = region.ext_addr as usize;
     assert_eq!(
         &bundle.ext_image[base..base + want.len()],
@@ -659,12 +692,44 @@ fn assert_dense_staged(
 
 /// The BitNet fork's ternary type 36 stages through the same pipeline as
 /// the other quantized types: every tensor dequantizes to {-s, 0, +s},
-/// requantizes to exactly {0, ±127}, the staged bytes are the packed
+/// requantizes losslessly, the staged bytes are the packed
 /// program-orientation matrices, and the image-backed golden runs on them.
+///
+/// The FFN's three weight matrices (all type 36 in this file) stage
+/// **ternary** — 4 trits/byte, the region at the 2-bit packing width —
+/// while the attention stays Int8 (it sets the model's array precision,
+/// which `attention_fit` requires to be Int8; {-s, 0, +s} -> {-127, 0,
+/// +127} is lossless there too).
 #[test]
 fn gguf_bitnet_i2_s_ternary_stages_bit_exact() {
     let gguf = synth_gguf_bitnet();
     let graph = gguf.extract_model_graph(8).expect("graph");
+    // The all-type-36 block's FFN stages ternary; the attention stays
+    // Int8 (the array-precision derivation).
+    assert!(
+        graph.layers.iter().any(|l| matches!(
+            l,
+            sdac_ir::model::LayerSpec::BitNetFFN {
+                weight: Precision::Ternary,
+                ..
+            }
+        )),
+        "the all-type-36 FFN stages ternary"
+    );
+    assert!(
+        graph
+            .layers
+            .iter()
+            .filter(|l| matches!(l, sdac_ir::model::LayerSpec::FusedAttention { .. }))
+            .all(|l| matches!(
+                l,
+                sdac_ir::model::LayerSpec::FusedAttention {
+                    weight: Precision::Int8,
+                    ..
+                }
+            )),
+        "the attention stays Int8"
+    );
     let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
     assert_eq!(report.staged, 8, "7 ternary + the sub-norm weight stage");
     assert_eq!(report.total, 8);
@@ -680,12 +745,13 @@ fn gguf_bitnet_i2_s_ternary_stages_bit_exact() {
     );
 
     // Head-sliced projections: Q/K/V column-sliced per head, the output
-    // projection row-sliced.
+    // projection row-sliced — Int8 (the attention's precision).
     assert_sliced_staged(
         &bundle,
         &gguf,
         "wq2",
         "blk.0.attn_q.weight",
+        Precision::Int8,
         16,
         16,
         4,
@@ -697,6 +763,7 @@ fn gguf_bitnet_i2_s_ternary_stages_bit_exact() {
         &gguf,
         "wk2",
         "blk.0.attn_k.weight",
+        Precision::Int8,
         16,
         8,
         2,
@@ -708,6 +775,7 @@ fn gguf_bitnet_i2_s_ternary_stages_bit_exact() {
         &gguf,
         "wv2",
         "blk.0.attn_v.weight",
+        Precision::Int8,
         16,
         8,
         2,
@@ -719,16 +787,43 @@ fn gguf_bitnet_i2_s_ternary_stages_bit_exact() {
         &gguf,
         "wo2",
         "blk.0.attn_output.weight",
+        Precision::Int8,
         16,
         16,
         4,
         4,
         false,
     );
-    // Dense FFN projections.
-    assert_dense_staged(&bundle, &gguf, "wg6", "blk.0.ffn_gate.weight", 16, 32);
-    assert_dense_staged(&bundle, &gguf, "wu6", "blk.0.ffn_up.weight", 16, 32);
-    assert_dense_staged(&bundle, &gguf, "wd6", "blk.0.ffn_down.weight", 32, 16);
+    // Dense FFN projections: ternary-packed (4 trits/byte, the region at
+    // the 2-bit packing width — ~4x smaller than the same matrices at
+    // Int8).
+    assert_dense_staged(
+        &bundle,
+        &gguf,
+        "wg6",
+        "blk.0.ffn_gate.weight",
+        Precision::Ternary,
+        16,
+        32,
+    );
+    assert_dense_staged(
+        &bundle,
+        &gguf,
+        "wu6",
+        "blk.0.ffn_up.weight",
+        Precision::Ternary,
+        16,
+        32,
+    );
+    assert_dense_staged(
+        &bundle,
+        &gguf,
+        "wd6",
+        "blk.0.ffn_down.weight",
+        Precision::Ternary,
+        32,
+        16,
+    );
 
     // ws6 = the `ffn_sub_norm.weight` learned scale: the 1-D [n_ff] vector
     // requantizes to Int8 and lands as the raw bytes of the 1 x ffn

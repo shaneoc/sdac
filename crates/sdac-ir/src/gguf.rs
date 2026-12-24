@@ -659,6 +659,18 @@ impl GgufFile {
     /// true`); without it the FFN is the plain `down(silu(gate) ⊙ up)`
     /// every llama.cpp-family GGUF uses.
     ///
+    /// The FFN's weight precision follows the file: when all three of
+    /// `ffn_gate`/`ffn_up`/`ffn_down` are the BitNet fork's type 36
+    /// (BitNetI2_S), the layer stages **ternary** — their per-tensor
+    /// absmax scale makes {-s, 0, +s} requantize to {-1, 0, +1}
+    /// losslessly, at ~4x the off-chip image / DMA bandwidth saving
+    /// (the on-chip array stays Int8; only the off-chip packing and the
+    /// DMA loads narrow). A mixed or missing ffn tensor keeps Int8.
+    /// Attention stays Int8 either way: the model takes the array
+    /// precision of its widest layer weight, and `attention_fit`
+    /// requires an Int8 array (the Int8-staged attention weights are
+    /// lossless anyway: {-s, 0, +s} -> {-127, 0, +127}).
+    ///
     /// After the blocks, the file's epilogue extends the graph to logits
     /// when it carries both `output_norm.weight` and a head table
     /// (`output.weight`, or the tied `token_embd.weight` — BitNet b1.58
@@ -802,11 +814,31 @@ impl GgufFile {
                     let sub_norm = self
                         .tensor(&format!("blk.{i}.ffn_sub_norm.weight"))
                         .is_some();
+                    // The FFN's three weight matrices stage ternary when the
+                    // file carries all of them as the BitNet fork's type 36
+                    // (BitNetI2_S): the per-tensor absmax scale makes
+                    // {-s, 0, +s} requantize to {-1, 0, +1} losslessly, at
+                    // ~4x the off-chip image / DMA bandwidth saving. A mixed
+                    // or missing ffn tensor keeps the layer Int8 (one layer,
+                    // one weight precision). Attention stays Int8: the model
+                    // takes the array precision of its widest layer weight
+                    // (`model_precision`), and `attention_fit` requires an
+                    // Int8 array for the Int8 A->W re-pack operands — the
+                    // Int8-staged attention weights are lossless anyway
+                    // ({-s, 0, +s} -> {-127, 0, +127}).
+                    let ffn_ternary = ["ffn_gate", "ffn_up", "ffn_down"].iter().all(|s| {
+                        self.tensor(&format!("blk.{i}.{s}.weight"))
+                            .is_some_and(|t| t.dtype == GgmlType::BitNetI2S)
+                    });
                     layers.push(LayerSpec::BitNetFFN {
                         m: seq_len,
                         d,
                         ffn,
-                        weight: Precision::Int8,
+                        weight: if ffn_ternary {
+                            Precision::Ternary
+                        } else {
+                            Precision::Int8
+                        },
                         act: Precision::Int8,
                         sub_norm,
                     });

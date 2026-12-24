@@ -179,6 +179,29 @@ fn matmul_nops(t: &MatMulTiles, output: bool) -> u32 {
     3 * sub + if output { t.m_tiles * t.n_tiles } else { 0 } + 3
 }
 
+/// A packed W region addresses a column sub-tile at `col * weight_bits /
+/// 8` bytes into each row, and the DMA unpacker has no bit-phase field:
+/// every n-tile offset must be a whole number of packed elements, so a
+/// multi-tile n loop must step by a multiple of the packing width
+/// (`8 / weight_bits`). The scheduler rejects a misaligned W-load at
+/// compile time; this pre-rejects the candidate so the sweep never selects
+/// a configuration the compiler cannot schedule. (A single n-tile — `n <=
+/// pe_cols` — loads at column 0 and is always aligned; Int8 packs one
+/// element per byte and is always aligned.)
+fn packed_n_fit(t: &MatMulTiles, weight: Precision) -> Result<()> {
+    let wb = u64::from(weight.weight_bits());
+    ensure!(
+        t.n_tiles == 1 || u64::from(t.n_t) * wb % 8 == 0,
+        "packed {} weight: the n-tile step {} is not a whole number of \
+         {}-bit packed elements — a W-load column offset would split a packed \
+         byte (the DMA unpacker has no bit-phase field)",
+        weight.name(),
+        t.n_t,
+        wb
+    );
+    Ok(())
+}
+
 fn dma_cycles(bytes: u64, cfg: &HwConfig, tech: &TechSpec) -> u64 {
     if bytes == 0 {
         return 0;
@@ -219,6 +242,7 @@ pub fn layer_row(
             m, n, k, weight, ..
         } => {
             let t = matmul_tiles(*m, *n, *k, cfg)?;
+            packed_n_fit(&t, *weight)?;
             let compute = sum_tiles(*m, *k, &t, cfg);
             // The 3D lowering reloads A per n-tile and W per m-tile; the
             // C output is counted unconditionally (documented approximation
@@ -237,6 +261,7 @@ pub fn layer_row(
         }
         LayerSpec::SwiGLU { m, n, weight, .. } => {
             let t = matmul_tiles(*m, *n, 2 * *n, cfg)?;
+            packed_n_fit(&t, *weight)?;
             vec_fit(VecKind::SwiGLU, *m, *n, cfg)?;
             // Gate and up matmul: same (m, n, 2n) shape, both A/W/compute
             // per sub-tile (A conservatively counted per matmul), plus the
@@ -607,6 +632,8 @@ pub fn layer_row(
         } => {
             let tu = matmul_tiles(*m, *n, *k, cfg)?; // H = X·W_up (m,n,k)
             let td = matmul_tiles(*m, *k, *n, cfg)?; // Y = H·W_down (m,k,n)
+            packed_n_fit(&tu, *weight)?;
+            packed_n_fit(&td, *weight)?;
             vec_fit(VecKind::Relu2, *m, *n, cfg)?;
             let sub_u = tu.m_tiles * tu.n_tiles * tu.k_tiles;
             let sub_d = td.m_tiles * td.n_tiles * td.k_tiles;
@@ -637,6 +664,8 @@ pub fn layer_row(
         } => {
             let tg = matmul_tiles(*m, *ffn, *d, cfg)?; // gate/up (m, ffn, d)
             let td = matmul_tiles(*m, *d, *ffn, cfg)?; // down (m, d, ffn)
+            packed_n_fit(&tg, *weight)?;
+            packed_n_fit(&td, *weight)?;
             vec_fit(VecKind::SwiGLU, *m, *ffn, cfg)?;
             vec_fit(VecKind::Silu, *m, *ffn, cfg)?;
             if *sub_norm {
@@ -1213,8 +1242,110 @@ mod tests {
                     weight: Precision::Int8,
                     act: Precision::Int8,
                 },
+                // The BitNet mixed-precision shape: Int8 attention +
+                // Ternary FFN. The array precision stays Int8 (the
+                // attention's), which is what `attention_fit` requires —
+                // the FFN's ternary weights keep their packed DMA loads on
+                // the wider array.
+                LayerSpec::FusedAttention {
+                    m: 8,
+                    d: 8,
+                    heads: 2,
+                    weight: Precision::Int8,
+                    act: Precision::Int8,
+                    kv_heads: None,
+                    rope_dim: None,
+                },
+                LayerSpec::BitNetFFN {
+                    m: 8,
+                    d: 8,
+                    ffn: 16,
+                    weight: Precision::Ternary,
+                    act: Precision::Int8,
+                    sub_norm: false,
+                },
             ],
         };
         assert_eq!(model_precision(&g), Precision::Int8);
+    }
+
+    #[test]
+    fn packed_n_fit_rejects_misaligned_tile_steps() {
+        // A packed W region addresses a column sub-tile at
+        // `col * weight_bits / 8` bytes into the row: a multi-tile n loop
+        // must step by a whole number of packed elements (the DMA unpacker
+        // has no bit-phase field). Ternary (2 bits/element) needs a step
+        // that is a multiple of 4; Int4 a multiple of 2; Int8 always fits.
+        let t4 = MatMulTiles {
+            m_t: 8,
+            n_t: 4,
+            k_t: 8,
+            m_tiles: 1,
+            n_tiles: 4,
+            k_tiles: 1,
+        };
+        let t2 = MatMulTiles {
+            n_t: 2,
+            n_tiles: 4,
+            ..t4
+        };
+        let single = MatMulTiles {
+            n_t: 5,
+            n_tiles: 1,
+            ..t4
+        };
+        // Ternary: a step of 4 fits; a step of 2 does not; a single
+        // (ragged) tile always does.
+        assert!(packed_n_fit(&t4, Precision::Ternary).is_ok());
+        assert!(packed_n_fit(&t2, Precision::Ternary).is_err());
+        assert!(packed_n_fit(&single, Precision::Ternary).is_ok());
+        // Int4: a step of 2 fits (whole nibbles); a step of 3 does not.
+        let t3 = MatMulTiles {
+            n_t: 3,
+            n_tiles: 2,
+            ..t4
+        };
+        assert!(packed_n_fit(&t2, Precision::Int4).is_ok());
+        assert!(packed_n_fit(&t3, Precision::Int4).is_err());
+        // Int8: one element per byte, every step fits.
+        assert!(packed_n_fit(&t3, Precision::Int8).is_ok());
+    }
+
+    #[test]
+    fn ternary_ffn_rejects_narrow_arrays() {
+        // A ternary FFN on a 2-wide array: the n-tile step (2) is not a
+        // whole number of 2-bit packed elements (4), so the candidate is
+        // rejected at fit — the sweep never selects a configuration the
+        // compiler cannot schedule (its W-load column offsets would split
+        // packed bytes). The same layer on a 4-wide array fits.
+        let t = tech();
+        let layer = LayerSpec::BitNetFFN {
+            m: 8,
+            d: 8,
+            ffn: 32,
+            weight: Precision::Ternary,
+            act: Precision::Int8,
+            sub_norm: false,
+        };
+        let err = layer_row(0, &layer, (8, 8), &cfg(8, 2, 16, 16, 16, 128), &t)
+            .expect_err("the 2-wide array rejects the ternary FFN");
+        assert!(err.to_string().contains("n-tile step"), "{err}");
+        assert!(
+            layer_row(0, &layer, (8, 8), &cfg(8, 4, 16, 16, 16, 128), &t).is_ok(),
+            "the 4-wide array fits the ternary FFN"
+        );
+        // The Int8 FFN is unaffected (one element per byte).
+        let int8 = LayerSpec::BitNetFFN {
+            m: 8,
+            d: 8,
+            ffn: 32,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+            sub_norm: false,
+        };
+        assert!(
+            layer_row(0, &int8, (8, 8), &cfg(8, 2, 16, 16, 16, 128), &t).is_ok(),
+            "the Int8 FFN fits the 2-wide array"
+        );
     }
 }

@@ -2718,7 +2718,21 @@ head's `w` <- `output.weight` (untied) with the tied `token_embd.weight`
 as fallback — the `[in, out]` staging transpose yields
 `head[i][v] = emb[v][i]`, i.e. `logits = cur · embᵀ` (the tied table
 needs no special orientation). A trailing matmul without a preceding
-norm is not an epilogue; its weight keeps its seeded draw. GGUF projection weights are stored
+norm is not an epilogue; its weight keeps its seeded draw.
+
+The FFN weight precision follows the file: when a block's
+`ffn_gate`/`ffn_up`/`ffn_down` are all the BitNet fork's type 36
+(BitNetI2_S), extraction marks the FFN layer **ternary**, and staging
+requantizes them losslessly to {-1, 0, +1} (the per-tensor absmax is
+their scale) packed at 4 trits/byte — ~4x smaller image and DMA traffic.
+The on-chip array stays Int8 (the attention weights set the model's
+precision, and `attention_fit` requires an Int8 array for the Int8 A->W
+re-pack operands); only the off-chip packing and the W-load DMA narrow
+(the unpacker sign-extends each 2-bit source element). A mixed or
+missing ffn tensor keeps the layer Int8 ({-s, 0, +s} -> {-127, 0, +127}
+is lossless there too).
+
+GGUF projection weights are stored
 as `dims = [in_features, out_features]` with `in_features` fastest (the
 llama.cpp convention — `ir::gguf` stays format-faithful and returns the
 values in storage order); staging validates the dims against the program
