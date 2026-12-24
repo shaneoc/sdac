@@ -643,6 +643,164 @@ fn extract_rope_freq_base() {
 }
 
 #[test]
+fn extract_lm_head_epilogue() {
+    // The epilogue: `output_norm.weight` + a head table extend the graph to
+    // logits — `RmsNormW(output_norm)` then the head matmul (m x vocab,
+    // k = d). The head stages through the projection convention (dims = [d,
+    // vocab], d fastest), so the tied `token_embd` needs no special
+    // orientation.
+    let epilogue_layers = |seq: u32, vocab: u32| -> Vec<LayerSpec> {
+        vec![
+            LayerSpec::RmsNormW {
+                m: seq,
+                n: 64,
+                weight: Precision::Int8,
+            },
+            LayerSpec::MatMul {
+                m: seq,
+                n: vocab,
+                k: 64,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            },
+        ]
+    };
+
+    // Tied head (`token_embd.weight`, the BitNet b1.58 layout).
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    b.add_tensor_quantized(
+        "output_norm.weight",
+        &[64],
+        GgmlType::F32,
+        &vec![0.5f32; 64],
+    )
+    .expect("output_norm");
+    b.add_tensor_quantized(
+        "token_embd.weight",
+        &[64, 32],
+        GgmlType::F32,
+        &vec![0.25f32; 64 * 32],
+    )
+    .expect("token_embd");
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let g = f.extract_model_graph(16).expect("extract");
+    assert_eq!(
+        &g.layers[g.layers.len() - 2..],
+        &epilogue_layers(16, 32)[..]
+    );
+    assert_eq!(g.output_shape(), (16, 32));
+    g.validate().expect("valid graph");
+
+    // Untied head (`output.weight` wins over the tied table).
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    b.add_tensor_quantized(
+        "output_norm.weight",
+        &[64],
+        GgmlType::F32,
+        &vec![0.5f32; 64],
+    )
+    .expect("output_norm");
+    b.add_tensor_quantized(
+        "output.weight",
+        &[64, 48],
+        GgmlType::F32,
+        &vec![0.25f32; 64 * 48],
+    )
+    .expect("output");
+    b.add_tensor_quantized(
+        "token_embd.weight",
+        &[64, 32],
+        GgmlType::F32,
+        &vec![0.25f32; 64 * 32],
+    )
+    .expect("token_embd");
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let g = f.extract_model_graph(16).expect("extract");
+    // The extraction emits the same layer pair either way; the name
+    // preference (output.weight first) lives in the bundle's staging map.
+    assert_eq!(
+        &g.layers[g.layers.len() - 2..],
+        &epilogue_layers(16, 48)[..]
+    );
+
+    // No epilogue tensors: the graph keeps the pre-epilogue shape (the last
+    // layer is the final block's residual add), and neither tensor alone is
+    // enough.
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let g = f.extract_model_graph(16).expect("extract");
+    assert!(matches!(
+        g.layers.last(),
+        Some(LayerSpec::ResidualAdd { slot: 1 })
+    ));
+    assert_eq!(g.output_shape(), (16, 64));
+
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    b.add_tensor_quantized(
+        "output_norm.weight",
+        &[64],
+        GgmlType::F32,
+        &vec![0.5f32; 64],
+    )
+    .expect("output_norm");
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let g = f.extract_model_graph(16).expect("extract");
+    assert!(
+        !g.layers
+            .iter()
+            .any(|l| matches!(l, LayerSpec::MatMul { .. })),
+        "output_norm alone emits no epilogue"
+    );
+
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    b.add_tensor_quantized(
+        "token_embd.weight",
+        &[64, 32],
+        GgmlType::F32,
+        &vec![0.25f32; 64 * 32],
+    )
+    .expect("token_embd");
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let g = f.extract_model_graph(16).expect("extract");
+    assert!(
+        !g.layers
+            .iter()
+            .any(|l| matches!(l, LayerSpec::MatMul { .. })),
+        "token_embd alone emits no epilogue"
+    );
+
+    // A mis-shaped head table is a file bug (the staging transpose requires
+    // the [in, out] convention): hard error, not a silent mis-compile.
+    let mut b = GgufBuilder::new();
+    dense_meta(&mut b);
+    b.add_tensor_quantized(
+        "output_norm.weight",
+        &[64],
+        GgmlType::F32,
+        &vec![0.5f32; 64],
+    )
+    .expect("output_norm");
+    b.add_tensor_quantized(
+        "token_embd.weight",
+        &[32, 64],
+        GgmlType::F32,
+        &vec![0.25f32; 32 * 64],
+    )
+    .expect("token_embd");
+    let f = GgufFile::parse(&b.finish().expect("finish")).expect("parse");
+    let err = f.extract_model_graph(16).expect_err("mis-shaped head");
+    assert!(
+        err.to_string().contains("token_embd.weight"),
+        "error names the tensor: {err}"
+    );
+}
+
+#[test]
 fn extract_ffn_sub_norm_detection() {
     // The same dense model, but the block carries the learned
     // `ffn_sub_norm.weight` (the BitNet convention): the FFN carries the

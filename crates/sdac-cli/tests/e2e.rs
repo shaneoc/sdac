@@ -541,7 +541,9 @@ fn design_compile_verify_serve_gguf_real_weights() {
 /// (`head_count_kv = 2`), ffn=32, seq_len=8, RoPE at the BitNet b1.58
 /// base (500000), values in {-s, 0, +s} (a
 /// multiple of the per-tensor absmax scale, so the type-36 round trip is
-/// bit-exact). The full pipeline must stage every tensor, run the staged
+/// bit-exact), plus the LM-head epilogue (the final norm + the tied
+/// `token_embd` head, so the model output is the vocab-wide logits
+/// region). The full pipeline must stage every tensor, run the staged
 /// weights bit-exact on the harness, and serve exactly the image-backed
 /// golden's output.
 #[test]
@@ -604,6 +606,12 @@ fn design_compile_verify_serve_gguf_bitnet_ternary() {
         ("blk.0.attn_norm.weight", 16u32, 11u32),
         ("blk.0.ffn_norm.weight", 16, 12),
         ("blk.0.ffn_sub_norm.weight", 32, 13),
+        // The epilogue: the final norm + the tied LM head ([d, vocab], d
+        // fastest — the projection convention, so the staging transpose
+        // yields head[i][v] = emb[v][i]). The extracted graph carries the
+        // RmsNormW + head-matmul epilogue, and the model output is the
+        // vocab-wide Int32 logits region.
+        ("output_norm.weight", 16, 14),
     ] {
         let vals: Vec<f32> = (0..n)
             .map(|i| {
@@ -617,6 +625,17 @@ fn design_compile_verify_serve_gguf_bitnet_ternary() {
         b.add_tensor_quantized(name, &[n], GgmlType::F32, &vals)
             .expect("norm tensor");
     }
+    let emb: Vec<f32> = (0..16 * 32)
+        .map(|i| {
+            let h = (i as u32)
+                .wrapping_mul(2654435761)
+                .wrapping_add(15)
+                .rotate_left(13);
+            ((h % 251) as f32 - 125.0) / 64.0
+        })
+        .collect();
+    b.add_tensor_quantized("token_embd.weight", &[16, 32], GgmlType::F32, &emb)
+        .expect("token_embd");
     let gguf = dir.join("bitnet.gguf");
     std::fs::write(&gguf, b.finish().expect("gguf bytes")).expect("writes bitnet.gguf");
 
@@ -668,8 +687,8 @@ fn design_compile_verify_serve_gguf_bitnet_ternary() {
         String::from_utf8_lossy(&c.stderr)
     );
     assert!(
-        cstdout.contains("staged 10/10 weight tensors from the GGUF"),
-        "every ternary weight tensor + norm weight stages: {cstdout}"
+        cstdout.contains("staged 12/12 weight tensors from the GGUF"),
+        "every ternary weight tensor + norm weight + epilogue stages: {cstdout}"
     );
 
     // verify: the harness run of the *staged* image is bit-exact against

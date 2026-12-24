@@ -658,6 +658,22 @@ impl GgufFile {
     /// between the gate product and the down projection (`sub_norm =
     /// true`); without it the FFN is the plain `down(silu(gate) ⊙ up)`
     /// every llama.cpp-family GGUF uses.
+    ///
+    /// After the blocks, the file's epilogue extends the graph to logits
+    /// when it carries both `output_norm.weight` and a head table
+    /// (`output.weight`, or the tied `token_embd.weight` — BitNet b1.58
+    /// ties the head to the embedding):
+    ///
+    /// ```text
+    /// RmsNormW(output_norm), MatMul(m x vocab, k = d)
+    /// ```
+    ///
+    /// The head table stages through the same `[in, out]` projection
+    /// convention (dims = [d, vocab], d fastest — validated at extraction),
+    /// so the tied table needs no special orientation: the staging transpose
+    /// yields `head[i][v] = token_embd[v][i]`, i.e. `logits = cur ·
+    /// tok_embdᵀ`. A file without both tensors keeps the pre-epilogue graph
+    /// (the m x d residual stream as the model output).
     pub fn extract_model_graph(&self, seq_len: u32) -> Result<ModelGraph> {
         let arch = self.architecture()?;
         // Key lookup: `<arch>.<suffix>` first, then the legacy `general.<suffix>`.
@@ -797,6 +813,43 @@ impl GgufFile {
                 }
             }
             layers.push(LayerSpec::ResidualAdd { slot: 1 });
+        }
+
+        // The epilogue: the final weighted norm + the LM head, emitted when
+        // the file carries both `output_norm.weight` and a head table
+        // (`output.weight`, or the tied `token_embd.weight` — BitNet b1.58
+        // ties the head to the embedding). The head stages through the same
+        // `[in, out]` projection convention (dims = [d, vocab], d fastest),
+        // so the tied table needs no special orientation: the staging
+        // transpose yields head[i][v] = token_embd[v][i], i.e.
+        // logits = cur · tok_embdᵀ. A file without both tensors keeps the
+        // pre-epilogue graph (the m x d residual stream as the output).
+        let head_name = ["output.weight", "token_embd.weight"]
+            .into_iter()
+            .find(|n| self.tensor(n).is_some());
+        if let (Some(head_name), true) = (head_name, self.tensor("output_norm.weight").is_some()) {
+            let info = self.tensor(head_name).expect("just checked");
+            ensure!(
+                info.dims.len() == 2 && info.dims[0] == d && info.dims[1] > 0,
+                "GGUF LM-head tensor `{head_name}` has dims {:?}, expected \
+                 [{} x vocab] with vocab > 0 ([in_features, out_features], \
+                 in_features fastest — the tied `token_embd` and the explicit \
+                 `output` weight share the projection convention)",
+                info.dims,
+                d
+            );
+            layers.push(LayerSpec::RmsNormW {
+                m: seq_len,
+                n: d,
+                weight: Precision::Int8,
+            });
+            layers.push(LayerSpec::MatMul {
+                m: seq_len,
+                n: info.dims[1],
+                k: d,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            });
         }
 
         let graph = ModelGraph {

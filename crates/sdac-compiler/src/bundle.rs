@@ -448,6 +448,14 @@ struct GgufWeights {
 /// `ffn_norm.weight` before an FFN). The block index `i` counts attention
 /// and FFN weight layers in graph order (in the reference block layouts
 /// both equal the `blk.{i}.*` block index).
+///
+/// The epilogue (the graph's last two layers: a norm followed by the LM-head
+/// matmul) maps onto the top-level tensors: the norm's `wn{li}` <-
+/// `output_norm.weight` (when weighted), and the head's `w{li}` <-
+/// `output.weight` (untied) with the tied `token_embd.weight` as fallback —
+/// the `[in, out]` staging transpose yields `head[i][v] = emb[v][i]`, i.e.
+/// `logits = cur · embᵀ`. A trailing matmul without a preceding norm is not
+/// an epilogue; its weight keeps its seeded draw.
 fn gguf_weight_mapping(graph: &ModelGraph, program: &Program) -> Result<Vec<StageSpec>> {
     let find = |name: &str| -> Result<u32> {
         program
@@ -457,6 +465,19 @@ fn gguf_weight_mapping(graph: &ModelGraph, program: &Program) -> Result<Vec<Stag
             .map(|t| t.id)
             .ok_or_else(|| anyhow::anyhow!("program has no weight tensor `{name}`"))
     };
+    // The epilogue head: the last layer is the LM-head matmul preceded by a
+    // norm (the extracted epilogue, or a hand-built one). `None` when the
+    // graph does not end that way — a trailing matmul without a preceding
+    // norm keeps its seeded draw.
+    let head_li = (graph.layers.len() >= 2)
+        .then(|| graph.layers.len() - 1)
+        .filter(|&l| {
+            matches!(graph.layers[l], LayerSpec::MatMul { .. })
+                && matches!(
+                    graph.layers[l - 1],
+                    LayerSpec::RmsNorm { .. } | LayerSpec::RmsNormW { .. }
+                )
+        });
     let mut out: Vec<StageSpec> = Vec::new();
     let mut i_attn = 0u32;
     let mut i_ffn = 0u32;
@@ -552,34 +573,62 @@ fn gguf_weight_mapping(graph: &ModelGraph, program: &Program) -> Result<Vec<Stag
                 i_ffn += 1;
             }
             LayerSpec::RmsNormW { .. } => {
-                // The norm weight belongs to the block of the weight layer it
-                // precedes: a norm before an attention (or GDN) is `attn_norm`,
-                // a norm before an FFN is `ffn_norm`. The block index is the
-                // counter the following weight layer will use (the norm itself
-                // does not advance it).
-                let next_is_attn = graph.layers[li + 1..].iter().find_map(|l| match l {
-                    LayerSpec::FusedAttention { .. } | LayerSpec::GatedDeltaNet { .. } => {
-                        Some(true)
-                    }
-                    LayerSpec::Relu2FFN { .. }
-                    | LayerSpec::SwiGLU { .. }
-                    | LayerSpec::BitNetFFN { .. } => Some(false),
-                    _ => None,
-                });
-                let (b, suffix) = match next_is_attn {
-                    Some(true) => (i_attn, "attn_norm"),
-                    Some(false) => (i_ffn, "ffn_norm"),
-                    None => bail!(
-                        "RmsNormW at layer {li}: no following attention/FFN weight layer to \
-                         bind its block index"
-                    ),
-                };
-                out.push(StageSpec {
-                    tensor: find(&format!("wn{li}"))?,
-                    candidates: vec![GgufSource::Vec {
-                        name: format!("blk.{b}.{suffix}.weight"),
-                    }],
-                });
+                // The epilogue's output norm: the graph ends with the LM-head
+                // matmul, so this norm is `output_norm` — a top-level tensor,
+                // not a block's.
+                if head_li == Some(li + 1) {
+                    out.push(StageSpec {
+                        tensor: find(&format!("wn{li}"))?,
+                        candidates: vec![GgufSource::Vec {
+                            name: "output_norm.weight".into(),
+                        }],
+                    });
+                } else {
+                    // The norm weight belongs to the block of the weight layer
+                    // it precedes: a norm before an attention (or GDN) is
+                    // `attn_norm`, a norm before an FFN is `ffn_norm`. The
+                    // block index is the counter the following weight layer
+                    // will use (the norm itself does not advance it).
+                    let next_is_attn = graph.layers[li + 1..].iter().find_map(|l| match l {
+                        LayerSpec::FusedAttention { .. } | LayerSpec::GatedDeltaNet { .. } => {
+                            Some(true)
+                        }
+                        LayerSpec::Relu2FFN { .. }
+                        | LayerSpec::SwiGLU { .. }
+                        | LayerSpec::BitNetFFN { .. } => Some(false),
+                        _ => None,
+                    });
+                    let (b, suffix) = match next_is_attn {
+                        Some(true) => (i_attn, "attn_norm"),
+                        Some(false) => (i_ffn, "ffn_norm"),
+                        None => bail!(
+                            "RmsNormW at layer {li}: no following attention/FFN weight layer to \
+                             bind its block index"
+                        ),
+                    };
+                    out.push(StageSpec {
+                        tensor: find(&format!("wn{li}"))?,
+                        candidates: vec![GgufSource::Vec {
+                            name: format!("blk.{b}.{suffix}.weight"),
+                        }],
+                    });
+                }
+            }
+            LayerSpec::MatMul { .. } => {
+                // The epilogue's LM head (doc §7): the tied `token_embd`
+                // transposed by the `[in, out]` staging convention, or an
+                // explicit `output.weight`. A matmul that is not the epilogue
+                // head carries no GGUF mapping (its weight keeps its seeded
+                // draw).
+                if head_li == Some(li) {
+                    out.push(StageSpec {
+                        tensor: find(&format!("w{li}"))?,
+                        candidates: vec![
+                            GgufSource::Plain("output.weight".into()),
+                            GgufSource::Plain("token_embd.weight".into()),
+                        ],
+                    });
+                }
             }
             // The remaining layers carry no weight tensors.
             _ => {}

@@ -2710,7 +2710,15 @@ some tensors are absent). The mapping: each block's `wq/wk/wv/wo` <-
 `ffn_{gate,up,down}.weight` (plus `ws` <- `ffn_sub_norm.weight` when the
 layer carries the sub-norm — the 1-D `[n_ff]` vector, staged as the
 raw-Int8 `Conv1D(K=1)` operand); the block index `i` counts attention
-and FFN weight layers in graph order. GGUF projection weights are stored
+and FFN weight layers in graph order. The LM-head epilogue (the graph's
+last two layers: a norm + the head matmul — what GGUF extraction emits
+when the file carries `output_norm.weight` and a head table) maps onto
+the top-level tensors: the norm's `wn` <- `output_norm.weight`, the
+head's `w` <- `output.weight` (untied) with the tied `token_embd.weight`
+as fallback — the `[in, out]` staging transpose yields
+`head[i][v] = emb[v][i]`, i.e. `logits = cur · embᵀ` (the tied table
+needs no special orientation). A trailing matmul without a preceding
+norm is not an epilogue; its weight keeps its seeded draw. GGUF projection weights are stored
 as `dims = [in_features, out_features]` with `in_features` fastest (the
 llama.cpp convention — `ir::gguf` stays format-faithful and returns the
 values in storage order); staging validates the dims against the program

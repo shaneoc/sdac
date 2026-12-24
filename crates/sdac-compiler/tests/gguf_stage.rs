@@ -22,7 +22,7 @@
 //! BitNet fork's type 36 (BitNetI2S) carrying every weight.
 
 use sdac_compiler::bundle::Bundle;
-use sdac_compiler::{Program, Tensor, build_plan, fill_ext, golden_run, golden_run_seeded};
+use sdac_compiler::{Domain, Program, Tensor, build_plan, fill_ext, golden_run, golden_run_seeded};
 use sdac_ir::gguf::{GgmlType, GgufBuilder, GgufFile, MetadataValue, requantize};
 use sdac_ir::model::pack_weights;
 use sdac_ir::{HwConfig, Precision};
@@ -185,6 +185,41 @@ fn synth_gguf_with_norms() -> GgufFile {
         &weights(16, 12),
     )
     .expect("ffn_norm");
+    GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses")
+}
+
+/// The synthetic model plus the epilogue: the final `output_norm.weight`
+/// (F32, 1-D) and the tied LM head `token_embd.weight` (F32, [d, vocab]
+/// with d fastest — the projection convention, so the staging transpose
+/// yields `head[i][v] = emb[v][i]`). The extracted graph carries the
+/// `RmsNormW` + head-matmul epilogue producing logits.
+fn synth_gguf_with_epilogue() -> GgufFile {
+    let mut b = GgufBuilder::new();
+    set_meta(&mut b);
+    add_synth_proj_tensors(&mut b);
+    b.add_tensor_quantized(
+        "blk.0.attn_norm.weight",
+        &[16],
+        GgmlType::F32,
+        &weights(16, 11),
+    )
+    .expect("attn_norm");
+    b.add_tensor_quantized(
+        "blk.0.ffn_norm.weight",
+        &[16],
+        GgmlType::F32,
+        &weights(16, 12),
+    )
+    .expect("ffn_norm");
+    b.add_tensor_quantized("output_norm.weight", &[16], GgmlType::F32, &weights(16, 14))
+        .expect("output_norm");
+    b.add_tensor_quantized(
+        "token_embd.weight",
+        &[16, 32],
+        GgmlType::F32,
+        &weights(16 * 32, 15),
+    )
+    .expect("token_embd");
     GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses")
 }
 
@@ -431,6 +466,109 @@ fn gguf_norm_weights_stage_bit_exact() {
         .tensor(bundle.program.output())
         .expect("output");
     assert_eq!(out.len(), (out_t.rows * out_t.cols) as usize);
+}
+
+/// The LM-head epilogue stages through the same machinery: the output norm
+/// as a `1 x d` Dense region and the tied `token_embd` as the head matmul's
+/// dense weight (the `[in, out]` transpose yields `head[i][v] = emb[v][i]`,
+/// i.e. `logits = cur · embᵀ`); the model output is the vocab-wide Int32
+/// logits region, and the image-backed golden runs on the staged image.
+#[test]
+fn gguf_lm_head_epilogue_stages_bit_exact() {
+    let gguf = synth_gguf_with_epilogue();
+    let graph = gguf.extract_model_graph(8).expect("graph");
+    // The epilogue extends the graph to logits: the last two layers are the
+    // output norm + the head matmul (m x 32, k = 16).
+    let last = graph.layers.len() - 1;
+    assert!(matches!(
+        graph.layers[last],
+        sdac_ir::model::LayerSpec::MatMul {
+            m: 8,
+            n: 32,
+            k: 16,
+            ..
+        }
+    ));
+    assert!(matches!(
+        graph.layers[last - 1],
+        sdac_ir::model::LayerSpec::RmsNormW { m: 8, n: 16, .. }
+    ));
+    assert_eq!(graph.output_shape(), (8, 32));
+
+    let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
+    assert_eq!(
+        report.staged, 11,
+        "7 projections + 2 block norms + norm + head"
+    );
+    assert_eq!(report.total, 11);
+    assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+
+    // wn8 = output_norm: a 1 x 16 Dense region of the requantized values.
+    let wn8 = tensor(&bundle.program, "wn8");
+    assert_eq!((wn8.rows, wn8.cols), (1, 16));
+    let region = bundle.plan.region(wn8.id).expect("region");
+    let deq = gguf
+        .dequantize_named("output_norm.weight")
+        .expect("dequantizes")
+        .expect("tensor present");
+    let want = packed(1, 16, &requantize(&deq, Precision::Int8));
+    let base = region.ext_addr as usize;
+    assert_eq!(&bundle.ext_image[base..base + want.len()], &want[..], "wn8");
+
+    // w9 = the tied head: a 16 x 32 Dense region, the transposed
+    // `token_embd` (head[i][v] = emb[v][i]).
+    let w9 = tensor(&bundle.program, "w9");
+    assert_eq!((w9.rows, w9.cols), (16, 32));
+    let region = bundle.plan.region(w9.id).expect("region");
+    let want = packed(16, 32, &program_matrix(&gguf, "token_embd.weight", 16, 32));
+    let base = region.ext_addr as usize;
+    assert_eq!(&bundle.ext_image[base..base + want.len()], &want[..], "w9");
+
+    // The output is the vocab-wide logits region (the head matmul's Int32 C
+    // tensor), and the image-backed golden runs on the staged image.
+    let out_t = bundle
+        .program
+        .tensor(bundle.program.output())
+        .expect("output");
+    assert_eq!((out_t.rows, out_t.cols), (8, 32));
+    let mut img = bundle.ext_image.clone();
+    let out = golden_run(&bundle.program, &bundle.plan, &mut img, 0).expect("golden");
+    assert_eq!(out.len(), (8 * 32) as usize);
+}
+
+/// The epilogue survives the cached (prefill + decode) lowering: both
+/// subroutines end at the head matmul — prefill produces
+/// `(prefill_len, vocab)` logits, decode `(1, vocab)` — and the head weight
+/// interns once (the weight-seed invariant: both subroutines consume the
+/// same W id).
+#[test]
+fn gguf_lm_head_epilogue_cached_lowering() {
+    let gguf = synth_gguf_with_epilogue();
+    let mut graph = gguf.extract_model_graph(8).expect("graph");
+    graph.max_seq_len = Some(8);
+    let program = sdac_compiler::lower_dispatch(&graph, &cfg()).expect("lowers");
+    assert_eq!(program.subroutines.len(), 2);
+    let prefill_out = program
+        .tensor(program.subroutines[0].output)
+        .expect("prefill output");
+    let decode_out = program
+        .tensor(program.subroutines[1].output)
+        .expect("decode output");
+    assert_eq!((prefill_out.rows, prefill_out.cols), (8, 32));
+    assert_eq!((decode_out.rows, decode_out.cols), (1, 32));
+    // One shared head weight tensor (and one shared output norm).
+    assert_eq!(
+        program.tensors.iter().filter(|t| t.name == "w9").count(),
+        1,
+        "the head weight interns once"
+    );
+    assert_eq!(
+        program.tensors.iter().filter(|t| t.name == "wn8").count(),
+        1,
+        "the output norm weight interns once"
+    );
+    let w9 = tensor(&program, "w9");
+    assert_eq!(w9.domain, Domain::W);
 }
 
 /// The staged values must land exactly on the ternary set {0, ±127}:
