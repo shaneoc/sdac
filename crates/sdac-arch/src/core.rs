@@ -31,6 +31,7 @@ use anyhow::{Result, ensure};
 use sdac_hdl::build::{ModuleBuilder, RegHandle, addr_bits};
 use sdac_hdl::word::Word;
 use sdac_hdl::{Context, FifoWires, InstanceHandle, SramHandle, SramWires, Src};
+use sdac_ir::microcode::FLAG_KV_MASK;
 use sdac_ir::{HwConfig, fp};
 
 use crate::pe::{build_pe, pe_module_name};
@@ -628,17 +629,25 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
 
     // Wide-strip mode flags (one-hot; 0 = legacy single-shot). `*_now` use
     // the input at the launch edge, the latched value otherwise (the
-    // op_now trick).
+    // op_now trick). `FLAG_KV_MASK` (vec_flags[5]) ORs onto the mode bits
+    // (the uop validator admits any mode + the KV bound), so every mode
+    // discrimination masks it off: a legacy (mode 0) softmax carrying the KV
+    // bound stays legacy (the full P1→P2→DIV→P3 flow, launch reset included)
+    // and a wide strip's mode matches its one-hot value. The KV mask itself
+    // reads the unmasked latch (`kv_flag`).
     let fl_now = b.mux("v_fl_now", &vec_launch, &vec_flags, &v_fl)?;
+    let c_nokv = b.const_("v_fnokv", Word::from_u64(u64::from(!FLAG_KV_MASK), 8))?;
+    let fl_mode = b.and_("v_flmode", &fl_now, &c_nokv)?;
+    let v_fl_mode = b.and_("v_flmodeq", &v_fl, &c_nokv)?;
     let fl_z8 = b.const_("v_fl0", Word::from_u64(0, 8))?;
-    let m0_now = b.eq("v_m0n", &fl_now, &fl_z8)?;
-    let m_rst_now = onehot(&mut b, "v_rstn", &fl_now, 1)?;
-    let m_acc_now = onehot(&mut b, "v_accn", &fl_now, 2)?;
-    let m_accse_now = onehot(&mut b, "v_asen", &fl_now, 4)?;
-    let m_comp_now = onehot(&mut b, "v_cpnn", &fl_now, 8)?;
-    let m_apply_now = onehot(&mut b, "v_apln", &fl_now, 16)?;
-    let m0_q = b.eq("v_m0q", &v_fl, &fl_z8)?;
-    let m_comp_q = onehot(&mut b, "v_cpqn", &v_fl, 8)?;
+    let m0_now = b.eq("v_m0n", &fl_mode, &fl_z8)?;
+    let m_rst_now = onehot(&mut b, "v_rstn", &fl_mode, 1)?;
+    let m_acc_now = onehot(&mut b, "v_accn", &fl_mode, 2)?;
+    let m_accse_now = onehot(&mut b, "v_asen", &fl_mode, 4)?;
+    let m_comp_now = onehot(&mut b, "v_cpnn", &fl_mode, 8)?;
+    let m_apply_now = onehot(&mut b, "v_apln", &fl_mode, 16)?;
+    let m0_q = b.eq("v_m0q", &v_fl_mode, &fl_z8)?;
+    let m_comp_q = onehot(&mut b, "v_cpqn", &v_fl_mode, 8)?;
 
     let dst_now = b.mux("v_dst_now", &vec_launch, &vec_dst, &v_dst)?;
     let src_now = b.mux("v_src_now", &vec_launch, &vec_src, &v_src)?;
@@ -4574,6 +4583,46 @@ mod tests {
             for j in 0..8u32 {
                 assert_eq!(row[j as usize], want[j as usize] as i8, "smx A[{i}][{j}]");
             }
+        }
+    }
+
+    /// The decode softmax shape: a legacy single-shot Softmax whose `flags`
+    /// carry `FLAG_KV_MASK` ALONE (mode 0 + the KV bound — the form the uop
+    /// validator admits). The mode discriminators must mask the KV bit off
+    /// before comparing: the uop has to run the full legacy flow (launch
+    /// row-state reset included, then P1 -> P2 -> DIV -> P3 with the A
+    /// write) and land `fp::softmax_row` over the row whose unpopulated
+    /// columns (`>= pos_offset + m`) read as the `i32::MIN` sentinel.
+    /// Classifying `flags = 0x20` as wide-strip mode instead exits the FSM
+    /// after P1 (no `se`, no divider, no write), which silently corrupts
+    /// every downstream consumer of the attention weights.
+    #[test]
+    fn core_vec_softmax_kv_mask() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        v_setup_c(&mut sim, &mut ext, bus, &cfg);
+        // A decode-shaped score row in C0 row 0: a varied pattern with a
+        // tail the KV bound must drop.
+        let row: [i32; 8] = [96, -128, 64, 0, 31, -64, 127, -127];
+        v_c_write_row(&mut sim, &mut ext, bus, 0, 0, &row);
+        // Golden: the masked columns (j >= pos_offset + m = 6) read as the
+        // pipe's `i32::MIN` sentinel.
+        let mut rowin: Vec<i32> = row.to_vec();
+        rowin[6] = i32::MIN;
+        rowin[7] = i32::MIN;
+        let want = fp::softmax_row(&rowin, 6);
+        // Legacy Softmax (op 3) with the KV bound at pos_offset 5
+        // (kv_bound = 5 + m 1 = 6), C0 -> A0, 1 row x 8 cols.
+        sim.set_input_u64("pos_offset", 5).expect("pos_offset");
+        v_run_vec_mode(&mut sim, &mut ext, bus, 3, FLAG_KV_MASK, 6, 1, 8, 2, 4);
+        let got = v_a_row(&mut sim, &mut ext, bus, 0, 0);
+        for j in 0..8u32 {
+            assert_eq!(got[j as usize] as i32, want[j as usize], "smx kv A[0][{j}]");
         }
     }
 

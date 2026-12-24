@@ -585,6 +585,16 @@ the attention score softmaxes set it (the decode subroutine, doc §5.1); the
 standalone `Softmax { m, n }` layer and prefill never do, so masking is
 flag-gated and every pre-existing VEC uop keeps the bit clear.
 
+Every mode discriminator masks the KV bit off before comparing
+(`flags & !FLAG_KV_MASK`): the uop validator admits any mode together with
+the KV bound, and a legacy single-shot `Softmax` carrying `FLAG_KV_MASK`
+alone (mode 0 + the bound — the decode softmax's form) must stay legacy: the
+full row max/sum/divide/write flow, launch row-state reset included.
+Misclassifying `flags = 0x20` as wide-strip exits the FSM after the max
+pass (no `se`, no divider, no A write), silently corrupting every downstream
+consumer of the attention weights. The lane mask (`kv_flag`) reads the
+unmasked latch by design — the mask is active exactly when the bit is set.
+
 The vector pipe's restoring divider runs a fixed `VEC_DIV_STEPS = 54` steps
 (RmsNorm dividend `n·2^40`, which needs all 54 bits for `n < 2^14`; the
 L2Norm dividend `2^40` fits with room to spare), the integer square root a
